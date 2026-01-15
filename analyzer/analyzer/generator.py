@@ -83,8 +83,23 @@ class PythonAppGenerator:
             "version": "1.0.0",
             "description": self.workflow.get("description", "Generated app"),
             "main": "src/main/index.js",
-            "scripts": {"start": "electron ."},
-            "dependencies": {"electron": "^28.0.0"}
+            "author": "Innervision",
+            "scripts": {
+                "start": "electron .",
+                "build": "electron-builder",
+                "build:mac": "electron-builder --mac",
+                "build:win": "electron-builder --win"
+            },
+            "devDependencies": {
+                "electron": "^28.0.0",
+                "electron-builder": "^24.9.1"
+            },
+            "build": {
+                "appId": f"com.innervision.synth.{name}",
+                "productName": self.workflow.get("name", "Synth App"),
+                "mac": {"category": "public.app-category.business"},
+                "win": {"target": ["nsis", "portable"]}
+            }
         }
         
         (self.output_dir / "package.json").write_text(json.dumps(pkg, indent=2))

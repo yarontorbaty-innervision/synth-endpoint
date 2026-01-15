@@ -103,15 +103,22 @@ export class ElectronAppGenerator {
       version: '1.0.0',
       description: this.workflow.description || `Generated from workflow: ${this.workflow.name}`,
       main: 'src/main/index.js',
+      author: 'Innervision',
       scripts: {
         start: 'electron .',
-        build: 'electron-builder'
-      },
-      dependencies: {
-        electron: '^28.0.0'
+        build: 'electron-builder',
+        'build:mac': 'electron-builder --mac',
+        'build:win': 'electron-builder --win'
       },
       devDependencies: {
+        electron: '^28.0.0',
         'electron-builder': '^24.9.1'
+      },
+      build: {
+        appId: `com.innervision.synth.${appName}`,
+        productName: this.workflow.name,
+        mac: { category: 'public.app-category.business' },
+        win: { target: ['nsis', 'portable'] }
       }
     };
     
@@ -1146,7 +1153,7 @@ httpx>=0.26.0
     );
 
     // Generate README for orchestrator
-    const readme = \`# Orchestrator - Real Mouse/Keyboard Playback
+    const readme = `# Orchestrator - Real Mouse/Keyboard Playback
 
 This orchestrator uses real OS-level mouse and keyboard control to play back
 the workflow, making it indistinguishable from actual user input.
@@ -1155,27 +1162,27 @@ the workflow, making it indistinguishable from actual user input.
 
 1. Install Python 3.8+
 2. Install dependencies:
-   \\\`\\\`\\\`
+   \`\`\`
    pip install -r requirements.txt
-   \\\`\\\`\\\`
+   \`\`\`
 
 3. On macOS, grant accessibility permissions to your terminal app:
    System Preferences > Security & Privacy > Privacy > Accessibility
 
 ## Usage
 
-The orchestrator is automatically started when you click the ▶ button in the app.
+The orchestrator is automatically started when you click the Play button in the app.
 
 To run manually:
-\\\`\\\`\\\`
+\`\`\`
 python orchestrator_bundle.py --workflow ../src/renderer/workflow.json
-\\\`\\\`\\\`
+\`\`\`
 
 Options:
-- \\\`--app-url\\\`: URL of the Electron app (default: http://localhost:3456)
-- \\\`--speed\\\`: Playback speed multiplier (default: 1.0)
-- \\\`--delay\\\`: Seconds to wait before starting (default: 0)
-\`;
+- \`--app-url\`: URL of the Electron app (default: http://localhost:3456)
+- \`--speed\`: Playback speed multiplier (default: 1.0)
+- \`--delay\`: Seconds to wait before starting (default: 0)
+`;
 
     fs.writeFileSync(
       path.join(this.outputDir, 'orchestrator', 'README.md'),
@@ -1200,4 +1207,4 @@ if (require.main === module) {
   generator.generate();
 }
 
-export { ElectronAppGenerator };
+// ElectronAppGenerator is already exported via the class declaration

@@ -685,7 +685,7 @@ def from_prompt(
         click.echo(f"\n🏗️  Generating Electron app...")
         
         try:
-            result_path = asyncio.run(generate_electron_app(output, app_output))
+            result_path = generate_electron_app(output, app_output)
             click.echo(f"✅ App generated at: {result_path}")
             click.echo("\n   To run the app:")
             click.echo(f"   cd {result_path} && npm install && npm start")
@@ -831,7 +831,7 @@ def extend_video(
         click.echo(f"\n🏗️  Generating Electron app at: {app_output}")
         
         try:
-            result_path = asyncio.run(generate_electron_app(output, app_output))
+            result_path = generate_electron_app(output, app_output)
             click.echo(f"✅ App generated at: {result_path}")
         except Exception as e:
             click.echo(f"⚠️  App generation failed: {e}", err=True)
