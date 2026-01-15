@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Synth Endpoint Studio</title>
+    <link rel="stylesheet" href="styles.css">
+    <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="app">
+        <!-- Sidebar -->
+        <aside class="sidebar">
+            <div class="logo">
+                <div class="logo-icon">◈</div>
+                <div class="logo-text">
+                    <span class="logo-title">SYNTH</span>
+                    <span class="logo-subtitle">ENDPOINT</span>
+                </div>
+            </div>
+            
+            <nav class="nav">
+                <button class="nav-item active" data-section="generate">
+                    <span class="nav-icon">⚡</span>
+                    Generate
+                </button>
+                <button class="nav-item" data-section="history">
+                    <span class="nav-icon">◷</span>
+                    History
+                </button>
+                <button class="nav-item" data-section="settings">
+                    <span class="nav-icon">⚙</span>
+                    Settings
+                </button>
+            </nav>
+            
+            <div class="sidebar-footer">
+                <div class="status-indicator" id="status">
+                    <span class="status-dot"></span>
+                    <span class="status-text">Checking...</span>
+                </div>
+            </div>
+        </aside>
+        
+        <!-- Main Content -->
+        <main class="main">
+            <!-- Generate Section -->
+            <section class="section active" id="section-generate">
+                <header class="section-header">
+                    <h1>Generate Session</h1>
+                    <p>Create synthetic workflow sessions from videos or prompts</p>
+                </header>
+                
+                <!-- Mode Selection -->
+                <div class="card mode-selector">
+                    <h2>Generation Mode</h2>
+                    <div class="mode-grid">
+                        <button class="mode-card active" data-mode="prompt-only">
+                            <div class="mode-icon">✎</div>
+                            <div class="mode-title">Prompt Only</div>
+                            <div class="mode-desc">Generate from text description</div>
+                        </button>
+                        <button class="mode-card" data-mode="video-only">
+                            <div class="mode-icon">▶</div>
+                            <div class="mode-title">Video Analysis</div>
+                            <div class="mode-desc">Extract workflow from recording</div>
+                        </button>
+                        <button class="mode-card" data-mode="video-extend">
+                            <div class="mode-icon">∞</div>
+                            <div class="mode-title">Video + Extend</div>
+                            <div class="mode-desc">Analyze and create long sessions</div>
+                        </button>
+                    </div>
+                </div>
+                
+                <!-- Prompt Section -->
+                <div class="card" id="prompt-section">
+                    <h2>Workflow Description</h2>
+                    
+                    <!-- Business Type Presets -->
+                    <div class="preset-section">
+                        <label>Business Type</label>
+                        <div class="preset-chips" id="business-presets">
+                            <button class="chip active" data-business="restaurant">🍽️ Restaurant</button>
+                            <button class="chip" data-business="medical">🏥 Medical Clinic</button>
+                            <button class="chip" data-business="retail">🛒 Retail Store</button>
+                            <button class="chip" data-business="manufacturing">🏭 Manufacturing</button>
+                            <button class="chip" data-business="finance">🏦 Finance/Banking</button>
+                            <button class="chip" data-business="logistics">🚚 Logistics</button>
+                            <button class="chip" data-business="hospitality">🏨 Hospitality</button>
+                            <button class="chip" data-business="legal">⚖️ Legal Services</button>
+                            <button class="chip" data-business="construction">🏗️ Construction</button>
+                            <button class="chip" data-business="education">📚 Education</button>
+                        </div>
+                    </div>
+                    
+                    <!-- Software Aesthetic Presets -->
+                    <div class="preset-section">
+                        <label>Software Style</label>
+                        <div class="preset-chips" id="style-presets">
+                            <button class="chip" data-style="dos">█ DOS Terminal (80s)</button>
+                            <button class="chip" data-style="win31">🪟 Windows 3.1 (90s)</button>
+                            <button class="chip" data-style="win95">💾 Windows 95/98</button>
+                            <button class="chip active" data-style="win2k">🖥️ Windows 2000/XP</button>
+                            <button class="chip" data-style="sap">📊 SAP/ERP Classic</button>
+                            <button class="chip" data-style="office">📋 MS Office Style</button>
+                            <button class="chip" data-style="web2000">🌐 Web 2000s</button>
+                            <button class="chip" data-style="modern">✨ Modern Web</button>
+                            <button class="chip" data-style="material">🎨 Material Design</button>
+                            <button class="chip" data-style="terminal">⌨️ Terminal/CLI</button>
+                        </div>
+                    </div>
+                    
+                    <!-- Workflow Type Presets -->
+                    <div class="preset-section">
+                        <label>Workflow Type</label>
+                        <div class="preset-chips" id="workflow-presets">
+                            <button class="chip active" data-workflow="payment">💳 Payment Processing</button>
+                            <button class="chip" data-workflow="inventory">📦 Inventory Management</button>
+                            <button class="chip" data-workflow="customer">👤 Customer Management</button>
+                            <button class="chip" data-workflow="order">🛍️ Order Entry</button>
+                            <button class="chip" data-workflow="invoice">📄 Invoicing</button>
+                            <button class="chip" data-workflow="hr">👥 HR/Employee</button>
+                            <button class="chip" data-workflow="report">📈 Reporting</button>
+                            <button class="chip" data-workflow="scheduling">📅 Scheduling</button>
+                        </div>
+                    </div>
+                    
+                    <!-- Custom Prompt -->
+                    <div class="input-group">
+                        <label for="custom-prompt">Custom Prompt (or let presets build it)</label>
+                        <textarea id="custom-prompt" rows="4" placeholder="Login to payment system, search for vendor, enter payment amount, process credit card transaction, print receipt..."></textarea>
+                    </div>
+                    
+                    <div class="input-row">
+                        <div class="input-group">
+                            <label for="app-name">App/Session Name</label>
+                            <input type="text" id="app-name" value="Generated Workflow" placeholder="My Workflow">
+                        </div>
+                        <div class="input-group">
+                            <label for="iterations">Iterations</label>
+                            <input type="number" id="iterations" value="5" min="1" max="100">
+                        </div>
+                    </div>
+                    
+                    <div class="checkbox-group">
+                        <label class="checkbox">
+                            <input type="checkbox" id="llm-structure">
+                            <span class="checkmark"></span>
+                            Let AI design workflow structure (screens & fields)
+                        </label>
+                    </div>
+                </div>
+                
+                <!-- Video Section -->
+                <div class="card hidden" id="video-section">
+                    <h2>Video Input</h2>
+                    
+                    <div class="file-drop" id="video-drop">
+                        <div class="file-drop-icon">📹</div>
+                        <div class="file-drop-text">Click to select video or drag & drop</div>
+                        <div class="file-drop-hint">Supports .mov, .mp4, .avi, .mkv</div>
+                        <input type="file" id="video-input" accept="video/*" hidden>
+                    </div>
+                    
+                    <div class="selected-file hidden" id="selected-video">
+                        <span class="file-icon">🎬</span>
+                        <span class="file-name"></span>
+                        <button class="file-remove">✕</button>
+                    </div>
+                </div>
+                
+                <!-- Extend Options -->
+                <div class="card hidden" id="extend-section">
+                    <h2>Session Extension</h2>
+                    
+                    <div class="input-row">
+                        <div class="input-group">
+                            <label for="duration">Duration (hours)</label>
+                            <input type="number" id="duration" value="1" min="0.5" max="24" step="0.5">
+                        </div>
+                        <div class="input-group">
+                            <label for="variation">Variation Level</label>
+                            <input type="range" id="variation" min="0" max="100" value="30">
+                            <span class="range-value">30%</span>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- AI Settings -->
+                <div class="card">
+                    <h2>AI Settings</h2>
+                    
+                    <div class="input-row">
+                        <div class="input-group">
+                            <label for="provider">VLM Provider</label>
+                            <select id="provider">
+                                <option value="gemini">Gemini (Cloud)</option>
+                                <option value="ollama">Ollama (Local)</option>
+                                <option value="openai">OpenAI (Cloud)</option>
+                            </select>
+                        </div>
+                        <div class="input-group">
+                            <label for="gemini-key">Gemini API Key</label>
+                            <input type="password" id="gemini-key" placeholder="AIza...">
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Output Options -->
+                <div class="card">
+                    <h2>Output</h2>
+                    
+                    <div class="checkbox-group">
+                        <label class="checkbox">
+                            <input type="checkbox" id="generate-app" checked>
+                            <span class="checkmark"></span>
+                            Generate Electron app for playback
+                        </label>
+                    </div>
+                </div>
+                
+                <!-- Generate Button -->
+                <div class="action-bar">
+                    <button class="btn btn-primary btn-large" id="generate-btn">
+                        <span class="btn-icon">⚡</span>
+                        Generate Session
+                    </button>
+                </div>
+                
+                <!-- Progress -->
+                <div class="card hidden" id="progress-section">
+                    <h2>Generation Progress</h2>
+                    <div class="progress-bar">
+                        <div class="progress-fill"></div>
+                    </div>
+                    <div class="console" id="console"></div>
+                </div>
+            </section>
+            
+            <!-- History Section -->
+            <section class="section" id="section-history">
+                <header class="section-header">
+                    <h1>Generation History</h1>
+                    <p>Previously generated sessions and workflows</p>
+                </header>
+                <div class="card">
+                    <p class="empty-state">No generation history yet</p>
+                </div>
+            </section>
+            
+            <!-- Settings Section -->
+            <section class="section" id="section-settings">
+                <header class="section-header">
+                    <h1>Settings</h1>
+                    <p>Configure your Synth Endpoint Studio</p>
+                </header>
+                
+                <div class="card">
+                    <h2>API Keys</h2>
+                    <div class="input-group">
+                        <label for="settings-gemini">Gemini API Key</label>
+                        <input type="password" id="settings-gemini" placeholder="AIza...">
+                    </div>
+                    <div class="input-group">
+                        <label for="settings-openai">OpenAI API Key</label>
+                        <input type="password" id="settings-openai" placeholder="sk-...">
+                    </div>
+                </div>
+                
+                <div class="card">
+                    <h2>Local Models</h2>
+                    <p>Ollama Status: <span id="ollama-status">Checking...</span></p>
+                </div>
+            </section>
+        </main>
+    </div>
+    
+    <script src="presets.js"></script>
+    <script src="renderer.js"></script>
+</body>
+</html>
