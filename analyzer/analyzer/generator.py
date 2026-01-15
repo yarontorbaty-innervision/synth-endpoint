@@ -1407,6 +1407,22 @@ class VerifiedOrchestrator:
         
         if self.distractor:
             self.distractor.print_summary()
+    
+    def cleanup_screenshots(self, keep_failures: bool = True):
+        """Remove screenshots after session. Optionally keep failure screenshots."""
+        import glob
+        files = glob.glob(os.path.join(self.screenshots_dir, "*.png"))
+        removed = 0
+        for f in files:
+            if keep_failures and "_fail" in f:
+                continue
+            try:
+                os.remove(f)
+                removed += 1
+            except:
+                pass
+        if removed:
+            print(f"   🧹 Cleaned up {removed} screenshots")
 
 
 # =============================================================================
@@ -1570,6 +1586,8 @@ async def run(args):
     
     if args.verify:
         player.print_summary()
+        if args.cleanup:
+            player.cleanup_screenshots(keep_failures=True)
     
     print("\\n✅ Complete!")
     return True
@@ -1585,6 +1603,7 @@ def main():
     parser.add_argument('--api-key', '-k', help='Gemini API key')
     parser.add_argument('--retries', '-r', type=int, default=3, help='Max retries per action')
     parser.add_argument('--screenshots', default='./screenshots', help='Screenshots directory')
+    parser.add_argument('--cleanup', '-c', action='store_true', help='Clean up screenshots after session (keeps failures)')
     # Distraction options
     parser.add_argument('--distractions', '-d', action='store_true', help='Enable random distractions')
     parser.add_argument('--distraction-freq', '-f', type=float, default=0.2, help='Distraction frequency 0.0-1.0')
