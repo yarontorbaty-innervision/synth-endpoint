@@ -254,7 +254,18 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   }}
   
   const speed = options.speed || 1.0;
-  const workflowPath = path.join(__dirname, '../renderer/workflow.json');
+  const os = require('os');
+  
+  // Get workflow - need to copy to temp because ASAR files can't be read by external processes
+  const asarWorkflowPath = path.join(__dirname, '../renderer/workflow.json');
+  const tempWorkflowPath = path.join(os.tmpdir(), 'synth-workflow-' + Date.now() + '.json');
+  
+  try {{
+    const workflowContent = fs.readFileSync(asarWorkflowPath, 'utf8');
+    fs.writeFileSync(tempWorkflowPath, workflowContent);
+  }} catch (err) {{
+    return {{ success: false, error: 'Cannot read workflow: ' + err.message }};
+  }}
   
   // Find orchestrator - check multiple locations for dev vs packaged
   let orchestratorDir;
@@ -264,6 +275,8 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const resourcesPath = process.resourcesPath || path.join(__dirname, '../../..');
   const packagedOrchDir = path.join(resourcesPath, 'orchestrator');
   const devOrchDir = path.join(__dirname, '../../orchestrator');
+  
+  console.log('Looking for orchestrator in:', packagedOrchDir, 'or', devOrchDir);
   
   if (fs.existsSync(packagedOrchDir)) {{
     orchestratorDir = packagedOrchDir;
@@ -275,35 +288,62 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     ? path.join(orchestratorDir, 'orchestrator.exe')
     : path.join(orchestratorDir, 'orchestrator');
   
+  console.log('Orchestrator executable:', bundledExe, 'exists:', fs.existsSync(bundledExe));
+  
   let cmd, args;
   if (fs.existsSync(bundledExe)) {{
+    // Make executable on macOS
+    if (process.platform === 'darwin') {{
+      try {{ fs.chmodSync(bundledExe, '755'); }} catch (e) {{}}
+    }}
     cmd = bundledExe;
-    args = ['--workflow', workflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
+    args = ['--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
     cmd = 'python3';
-    args = [pythonScript, '--workflow', workflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
+    args = [pythonScript, '--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
   }}
   
+  console.log('Starting orchestrator:', cmd, args.join(' '));
+  
   try {{
-    orchestratorProcess = spawn(cmd, args, {{ stdio: 'pipe' }});
+    orchestratorProcess = spawn(cmd, args, {{ 
+      stdio: 'pipe',
+      env: {{ ...process.env, PATH: process.env.PATH + ':/usr/local/bin:/opt/homebrew/bin' }}
+    }});
     
     orchestratorProcess.stdout.on('data', (data) => {{
+      console.log('[Orchestrator]', data.toString());
       mainWindow.webContents.send('orchestrator-output', data.toString());
     }});
     
     orchestratorProcess.stderr.on('data', (data) => {{
+      console.error('[Orchestrator ERR]', data.toString());
       mainWindow.webContents.send('orchestrator-output', data.toString());
     }});
     
+    orchestratorProcess.on('error', (err) => {{
+      console.error('[Orchestrator spawn error]', err);
+      mainWindow.webContents.send('orchestrator-output', 'Spawn error: ' + err.message);
+      mainWindow.webContents.send('orchestrator-stopped', 1);
+      orchestratorProcess = null;
+      // Clean up temp file
+      try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
+    }});
+    
     orchestratorProcess.on('close', (code) => {{
+      console.log('[Orchestrator] exited with code', code);
       orchestratorProcess = null;
       mainWindow.webContents.send('orchestrator-stopped', code);
+      // Clean up temp file
+      try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
     }});
     
     return {{ success: true }};
   }} catch (err) {{
+    console.error('[Orchestrator] Failed to start:', err);
+    try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
     return {{ success: false, error: err.message }};
   }}
 }});
@@ -446,10 +486,18 @@ stopBtn?.addEventListener('click', async () => {{
 
 resetBtn?.addEventListener('click', () => renderScreen('{start_screen}'));
 
-ipcRenderer.on('orchestrator-output', (e, text) => console.log('[Orchestrator]', text));
+ipcRenderer.on('orchestrator-output', (e, text) => {{
+  console.log('[Orchestrator]', text);
+  // Show last line in status
+  const lines = text.trim().split('\\n');
+  const lastLine = lines[lines.length - 1];
+  if (lastLine && statusEl) {{
+    statusEl.textContent = lastLine.substring(0, 50);
+  }}
+}});
 ipcRenderer.on('orchestrator-stopped', (e, code) => {{
-  statusEl.textContent = code === 0 ? 'Complete!' : 'Stopped (code ' + code + ')';
-  statusEl.className = code === 0 ? 'complete' : '';
+  statusEl.textContent = code === 0 ? '✅ Complete!' : '❌ Stopped (code ' + code + ')';
+  statusEl.className = code === 0 ? 'complete' : 'error';
   playBtn.disabled = false;
   stopBtn.disabled = true;
 }});
