@@ -180,7 +180,7 @@ def validate(workflow: Path):
     "--model", "-m",
     type=str,
     default=None,
-    help="Model name (default: llava:13b for ollama, gpt-4o for openai, gemini-1.5-pro for gemini)"
+    help="Model name (default: llava:13b for ollama, gpt-4o for openai, gemini-2.0-flash for gemini)"
 )
 @click.option(
     "--api-key", "-k",
@@ -454,6 +454,332 @@ def check_playback():
     
     click.echo("\n💡 Note: On macOS, you may need to grant accessibility permissions")
     click.echo("   to your terminal app for mouse/keyboard control to work.")
+
+
+# =============================================================================
+# Session Generation Commands
+# =============================================================================
+
+@main.command()
+@click.option(
+    "--workflow", "-w",
+    type=click.Path(exists=True, path_type=Path),
+    required=True,
+    help="Path to base workflow definition file"
+)
+@click.option(
+    "--output", "-o",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Path to output extended workflow file"
+)
+@click.option(
+    "--duration", "-d",
+    type=float,
+    default=1.0,
+    help="Target duration in hours"
+)
+@click.option(
+    "--variation", "-V",
+    type=float,
+    default=0.3,
+    help="Variation level 0-1 (0=exact repeat, 1=high variation)"
+)
+@click.option(
+    "--no-breaks",
+    is_flag=True,
+    help="Don't include breaks between iterations"
+)
+def extend(
+    workflow: Path,
+    output: Path,
+    duration: float,
+    variation: float,
+    no_breaks: bool
+):
+    """
+    Extend a base workflow into a multi-hour session.
+    
+    Takes an existing workflow and creates an extended session by repeating
+    the workflow with variations - different data, timing, etc.
+    
+    Example:
+        analyzer extend -w credit-card-workflow.json -o 8h-session.json -d 8
+    """
+    from analyzer.session_generator import WorkflowExtender
+    import json
+    
+    click.echo(f"📼 Loading base workflow: {workflow}")
+    
+    with open(workflow) as f:
+        base = json.load(f)
+    
+    base_name = base.get("name", workflow.stem)
+    click.echo(f"   Name: {base_name}")
+    click.echo(f"   Screens: {len(base.get('screens', []))}")
+    click.echo(f"   Actions: {len(base.get('actions', []))}")
+    
+    click.echo(f"\n⏱️  Generating {duration}h extended session...")
+    click.echo(f"   Variation level: {variation:.0%}")
+    click.echo(f"   Include breaks: {not no_breaks}")
+    
+    extender = WorkflowExtender(base)
+    extended = extender.generate(
+        duration_hours=duration,
+        variation_level=variation,
+        include_breaks=not no_breaks
+    )
+    
+    with open(output, "w") as f:
+        json.dump(extended, f, indent=2)
+    
+    click.echo(f"\n✅ Extended workflow saved to: {output}")
+    click.echo(f"   Total iterations: {extended.get('iterations', 1)}")
+    click.echo(f"   Total actions: {len(extended.get('actions', []))}")
+
+
+@main.command("from-prompt")
+@click.option(
+    "--prompt", "-p",
+    type=str,
+    required=True,
+    help="Natural language description of the workflow"
+)
+@click.option(
+    "--output", "-o",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Path to output workflow file"
+)
+@click.option(
+    "--name", "-n",
+    type=str,
+    default="Generated Workflow",
+    help="Name for the generated workflow/app"
+)
+@click.option(
+    "--iterations", "-i",
+    type=int,
+    default=3,
+    help="Number of workflow iterations with varied data"
+)
+@click.option(
+    "--generate-app", "-g",
+    is_flag=True,
+    help="Also generate an Electron app from the workflow"
+)
+@click.option(
+    "--app-output", "-a",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output directory for generated app (default: output/<name>-app)"
+)
+def from_prompt(
+    prompt: str,
+    output: Path,
+    name: str,
+    iterations: int,
+    generate_app: bool,
+    app_output: Optional[Path]
+):
+    """
+    Generate a complete workflow from a text prompt.
+    
+    No video needed - describe what workflow you want and get a complete
+    workflow definition with realistic mock data.
+    
+    Examples:
+        analyzer from-prompt -p "Login, search for customer, create invoice" -o invoice.json
+        
+        analyzer from-prompt -p "Payment processing workflow with credit card entry" \\
+            -o payment.json --generate-app
+        
+        analyzer from-prompt -p "ERP login, navigate to inventory, update stock levels" \\
+            -o inventory.json -n "Inventory Management" -i 10
+    """
+    from analyzer.session_generator import PromptWorkflowGenerator
+    import json
+    
+    click.echo(f"✨ Generating workflow from prompt:")
+    click.echo(f"   \"{prompt[:80]}{'...' if len(prompt) > 80 else ''}\"")
+    click.echo(f"\n   Name: {name}")
+    click.echo(f"   Iterations: {iterations}")
+    
+    generator = PromptWorkflowGenerator()
+    workflow = asyncio.run(generator.generate(
+        prompt=prompt,
+        app_name=name,
+        num_iterations=iterations
+    ))
+    
+    with open(output, "w") as f:
+        json.dump(workflow, f, indent=2)
+    
+    click.echo(f"\n✅ Workflow saved to: {output}")
+    click.echo(f"   Screens: {len(workflow.get('screens', []))}")
+    click.echo(f"   Actions: {len(workflow.get('actions', []))}")
+    
+    # Generate app if requested
+    if generate_app:
+        from analyzer.generator import generate_electron_app
+        
+        if app_output is None:
+            app_name_slug = name.lower().replace(" ", "-")
+            app_output = Path(f"../output/{app_name_slug}-app")
+        
+        click.echo(f"\n🏗️  Generating Electron app...")
+        
+        try:
+            result_path = asyncio.run(generate_electron_app(output, app_output))
+            click.echo(f"✅ App generated at: {result_path}")
+            click.echo("\n   To run the app:")
+            click.echo(f"   cd {result_path} && npm install && npm start")
+        except Exception as e:
+            click.echo(f"⚠️  App generation failed: {e}", err=True)
+            click.echo("   You can generate it manually with: npm run generate -- <workflow.json>")
+
+
+@main.command()
+@click.option(
+    "--video", "-v",
+    type=click.Path(exists=True, path_type=Path),
+    required=True,
+    help="Path to base video file"
+)
+@click.option(
+    "--output", "-o",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Path to output extended workflow file"
+)
+@click.option(
+    "--duration", "-d",
+    type=float,
+    default=1.0,
+    help="Target duration in hours"
+)
+@click.option(
+    "--variation", "-V",
+    type=float,
+    default=0.3,
+    help="Variation level 0-1 (0=exact repeat, 1=high variation)"
+)
+@click.option(
+    "--provider", "-p",
+    type=click.Choice(["ollama", "openai", "gemini"]),
+    default="ollama",
+    help="VLM provider for video analysis"
+)
+@click.option(
+    "--model", "-m",
+    type=str,
+    default=None,
+    help="Model name for VLM"
+)
+@click.option(
+    "--api-key", "-k",
+    type=str,
+    default=None,
+    help="API key for cloud providers"
+)
+@click.option(
+    "--generate-app", "-g",
+    is_flag=True,
+    help="Also generate an Electron app"
+)
+def extend_video(
+    video: Path,
+    output: Path,
+    duration: float,
+    variation: float,
+    provider: str,
+    model: Optional[str],
+    api_key: Optional[str],
+    generate_app: bool
+):
+    """
+    Analyze a video and extend it into a multi-hour session.
+    
+    Combines video analysis with session extension in one command.
+    
+    Example:
+        analyzer extend-video -v recording.mov -o 4h-session.json -d 4 --generate-app
+    """
+    from analyzer.vlm import VLMClient, VLMConfig, VLMAnalyzer
+    from analyzer.extractors.frame_extractor import FrameExtractor
+    from analyzer.config import FrameExtractionConfig
+    from analyzer.session_generator import WorkflowExtender
+    import json
+    
+    click.echo(f"🎬 Analyzing video: {video}")
+    
+    # Configure VLM
+    if provider == "ollama":
+        if not VLMClient.check_ollama_available():
+            click.echo("❌ Ollama is not running. Start it with: ollama serve", err=True)
+            raise SystemExit(1)
+        
+        available_models = VLMClient.list_ollama_models()
+        vision_models = [m for m in available_models if any(v in m.lower() for v in ["llava", "moondream"])]
+        model = model or (vision_models[0] if vision_models else "moondream")
+        config = VLMConfig.local(model)
+        click.echo(f"   Using local model: {model}")
+        
+    elif provider == "openai":
+        api_key = api_key or os.environ.get("OPENAI_API_KEY")
+        if not api_key:
+            click.echo("❌ OpenAI API key required", err=True)
+            raise SystemExit(1)
+        model = model or "gpt-4o"
+        config = VLMConfig.openai(api_key, model)
+        
+    elif provider == "gemini":
+        api_key = api_key or os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            click.echo("❌ Gemini API key required", err=True)
+            raise SystemExit(1)
+        model = model or "gemini-2.0-flash"
+        config = VLMConfig.gemini(api_key, model)
+    
+    # Extract and analyze
+    click.echo("\n📽️  Extracting frames...")
+    extractor = FrameExtractor(FrameExtractionConfig(interval=2.0))
+    frames = extractor.extract(video)
+    click.echo(f"   Extracted {len(frames)} frames")
+    
+    click.echo("\n🧠 Running VLM analysis...")
+    analyzer = VLMAnalyzer(config)
+    base_workflow = asyncio.run(analyzer.analyze_workflow(frames))
+    
+    click.echo(f"   Base workflow: {len(base_workflow.screens)} screens, {len(base_workflow.actions)} actions")
+    
+    # Extend
+    click.echo(f"\n⏱️  Extending to {duration}h session...")
+    base_dict = base_workflow.model_dump()
+    extender = WorkflowExtender(base_dict)
+    extended = extender.generate(
+        duration_hours=duration,
+        variation_level=variation
+    )
+    
+    with open(output, "w") as f:
+        json.dump(extended, f, indent=2)
+    
+    click.echo(f"\n✅ Extended workflow saved to: {output}")
+    click.echo(f"   Total iterations: {extended.get('iterations', 1)}")
+    click.echo(f"   Total actions: {len(extended.get('actions', []))}")
+    
+    if generate_app:
+        from analyzer.generator import generate_electron_app
+        
+        app_output = Path(f"../output/{video.stem}-extended-app")
+        click.echo(f"\n🏗️  Generating Electron app at: {app_output}")
+        
+        try:
+            result_path = asyncio.run(generate_electron_app(output, app_output))
+            click.echo(f"✅ App generated at: {result_path}")
+        except Exception as e:
+            click.echo(f"⚠️  App generation failed: {e}", err=True)
 
 
 if __name__ == "__main__":

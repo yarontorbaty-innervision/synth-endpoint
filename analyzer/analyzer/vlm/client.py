@@ -47,7 +47,7 @@ class VLMConfig:
         return cls(provider=VLMProvider.OPENAI, model=model, api_key=api_key)
     
     @classmethod
-    def gemini(cls, api_key: str, model: str = "gemini-1.5-pro") -> VLMConfig:
+    def gemini(cls, api_key: str, model: str = "gemini-2.0-flash") -> VLMConfig:
         """Create config for Google Gemini."""
         return cls(provider=VLMProvider.GEMINI, model=model, api_key=api_key)
 
@@ -254,10 +254,14 @@ class GeminiClient(BaseVLMClient):
             }
         }
         
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "X-goog-api-key": self.api_key
+        }
         
         async with httpx.AsyncClient(timeout=self.config.timeout) as client:
-            response = await client.post(url, json=payload)
+            response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             result = response.json()
             return result["candidates"][0]["content"]["parts"][0]["text"]
@@ -285,10 +289,14 @@ class GeminiClient(BaseVLMClient):
             }
         }
         
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "X-goog-api-key": self.api_key
+        }
         
         async with httpx.AsyncClient(timeout=self.config.timeout) as client:
-            response = await client.post(url, json=payload)
+            response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             result = response.json()
             return result["candidates"][0]["content"]["parts"][0]["text"]

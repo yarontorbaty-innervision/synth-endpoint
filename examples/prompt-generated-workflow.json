@@ -1,0 +1,679 @@
+{
+  "id": "prompt_workflow_fc2841f6",
+  "name": "Prompt Payment Workflow",
+  "description": "Generated from prompt: Payment processing workflow: Login to payment portal, search for vendor by name, enter credit card details including amount and reference number, process payment and confirm",
+  "created_at": "2026-01-14T18:26:22.609894",
+  "source": "prompt",
+  "prompt": "Payment processing workflow: Login to payment portal, search for vendor by name, enter credit card details including amount and reference number, process payment and confirm",
+  "screens": [
+    {
+      "id": "login_screen_0",
+      "name": "Login",
+      "elements": [
+        {
+          "id": "username_0",
+          "type": "text",
+          "label": "Username/Email"
+        },
+        {
+          "id": "password_0",
+          "type": "password",
+          "label": "Password"
+        },
+        {
+          "id": "login_btn_0",
+          "type": "button",
+          "label": "Sign In"
+        }
+      ]
+    },
+    {
+      "id": "payment_screen_1",
+      "name": "Payment Entry",
+      "elements": [
+        {
+          "id": "amount_1",
+          "type": "text",
+          "label": "Amount"
+        },
+        {
+          "id": "card_1",
+          "type": "select",
+          "label": "Payment Card",
+          "options": [
+            "VISA 4521",
+            "MC 8832",
+            "AMEX 1001"
+          ]
+        },
+        {
+          "id": "description_1",
+          "type": "text",
+          "label": "Description"
+        },
+        {
+          "id": "pay_btn_1",
+          "type": "button",
+          "label": "Process Payment"
+        }
+      ]
+    },
+    {
+      "id": "list_screen_2",
+      "name": "List View",
+      "elements": [
+        {
+          "id": "search_2",
+          "type": "text",
+          "label": "Search"
+        },
+        {
+          "id": "filter_2",
+          "type": "select",
+          "label": "Filter",
+          "options": [
+            "All",
+            "Active",
+            "Pending",
+            "Completed"
+          ]
+        },
+        {
+          "id": "new_btn_2",
+          "type": "button",
+          "label": "New Item"
+        },
+        {
+          "id": "item_1_2",
+          "type": "button",
+          "label": "Item 1"
+        }
+      ]
+    },
+    {
+      "id": "detail_screen_3",
+      "name": "Detail View",
+      "elements": [
+        {
+          "id": "edit_btn_3",
+          "type": "button",
+          "label": "Edit"
+        },
+        {
+          "id": "delete_btn_3",
+          "type": "button",
+          "label": "Delete"
+        },
+        {
+          "id": "back_btn_3",
+          "type": "button",
+          "label": "Back"
+        }
+      ]
+    },
+    {
+      "id": "confirm_screen_4",
+      "name": "Confirmation",
+      "elements": [
+        {
+          "id": "confirm_btn_4",
+          "type": "button",
+          "label": "Confirm"
+        },
+        {
+          "id": "cancel_btn_4",
+          "type": "button",
+          "label": "Cancel"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "type": "click",
+      "element_id": "username_0",
+      "id": "action_0",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "linda.li@enterprise.com",
+      "id": "action_1",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "password_0",
+      "id": "action_2",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "AccessP@ss841!",
+      "id": "action_3",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "login_btn_0",
+      "id": "action_4",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "amount_1",
+      "id": "action_5",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "38014.21",
+      "id": "action_6",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "select",
+      "element_id": "card_1",
+      "value": "MC 5037 - 11/27",
+      "id": "action_7",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "description_1",
+      "id": "action_8",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "Payment for INV-2026-7521",
+      "id": "action_9",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "pay_btn_1",
+      "id": "action_10",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "search_3",
+      "id": "action_11",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "type",
+      "value": "Summit Ind",
+      "id": "action_12",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "item_1_3",
+      "id": "action_13",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 1000,
+      "id": "action_14",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "back_btn_3",
+      "id": "action_15",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 500,
+      "id": "action_16",
+      "screen_id": "confirm_screen_4"
+    },
+    {
+      "type": "click",
+      "element_id": "confirm_btn_4",
+      "id": "action_17",
+      "screen_id": "confirm_screen_4"
+    },
+    {
+      "type": "click",
+      "element_id": "username_0",
+      "id": "action_0_iter1",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "susan.rodriguez@business.net",
+      "id": "action_1_iter1",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "password_0",
+      "id": "action_2_iter1",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "patricia.wang@company.com",
+      "id": "action_3_iter1",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "login_btn_0",
+      "id": "action_4_iter1",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "amount_1",
+      "id": "action_5_iter1",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "13648.45",
+      "id": "action_6_iter1",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "select",
+      "element_id": "card_1",
+      "value": "MC 5037 - 11/27",
+      "id": "action_7_iter1",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "description_1",
+      "id": "action_8_iter1",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "Payment for INV-2026-7521",
+      "id": "action_9_iter1",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "pay_btn_1",
+      "id": "action_10_iter1",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "search_3",
+      "id": "action_11_iter1",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "type",
+      "value": "Summit Ind",
+      "id": "action_12_iter1",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "item_1_3",
+      "id": "action_13_iter1",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 1000,
+      "id": "action_14_iter1",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "back_btn_3",
+      "id": "action_15_iter1",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 500,
+      "id": "action_16_iter1",
+      "screen_id": "confirm_screen_4"
+    },
+    {
+      "type": "click",
+      "element_id": "confirm_btn_4",
+      "id": "action_17_iter1",
+      "screen_id": "confirm_screen_4"
+    },
+    {
+      "type": "click",
+      "element_id": "username_0",
+      "id": "action_0_iter2",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "raj.davis@business.net",
+      "id": "action_1_iter2",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "password_0",
+      "id": "action_2_iter2",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "mary.brown@work.org",
+      "id": "action_3_iter2",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "login_btn_0",
+      "id": "action_4_iter2",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "amount_1",
+      "id": "action_5_iter2",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "11324.13",
+      "id": "action_6_iter2",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "select",
+      "element_id": "card_1",
+      "value": "MC 5037 - 11/27",
+      "id": "action_7_iter2",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "description_1",
+      "id": "action_8_iter2",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "Payment for INV-2026-7521",
+      "id": "action_9_iter2",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "pay_btn_1",
+      "id": "action_10_iter2",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "search_3",
+      "id": "action_11_iter2",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "type",
+      "value": "Summit Ind",
+      "id": "action_12_iter2",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "item_1_3",
+      "id": "action_13_iter2",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 1000,
+      "id": "action_14_iter2",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "back_btn_3",
+      "id": "action_15_iter2",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 500,
+      "id": "action_16_iter2",
+      "screen_id": "confirm_screen_4"
+    },
+    {
+      "type": "click",
+      "element_id": "confirm_btn_4",
+      "id": "action_17_iter2",
+      "screen_id": "confirm_screen_4"
+    },
+    {
+      "type": "click",
+      "element_id": "username_0",
+      "id": "action_0_iter3",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "michael.garcia@business.net",
+      "id": "action_1_iter3",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "password_0",
+      "id": "action_2_iter3",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "william.wang@business.net",
+      "id": "action_3_iter3",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "login_btn_0",
+      "id": "action_4_iter3",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "amount_1",
+      "id": "action_5_iter3",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "44795.53",
+      "id": "action_6_iter3",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "select",
+      "element_id": "card_1",
+      "value": "MC 5037 - 11/27",
+      "id": "action_7_iter3",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "description_1",
+      "id": "action_8_iter3",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "Payment for INV-2026-7521",
+      "id": "action_9_iter3",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "pay_btn_1",
+      "id": "action_10_iter3",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "search_3",
+      "id": "action_11_iter3",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "type",
+      "value": "Summit Ind",
+      "id": "action_12_iter3",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "item_1_3",
+      "id": "action_13_iter3",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 1000,
+      "id": "action_14_iter3",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "back_btn_3",
+      "id": "action_15_iter3",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 500,
+      "id": "action_16_iter3",
+      "screen_id": "confirm_screen_4"
+    },
+    {
+      "type": "click",
+      "element_id": "confirm_btn_4",
+      "id": "action_17_iter3",
+      "screen_id": "confirm_screen_4"
+    },
+    {
+      "type": "click",
+      "element_id": "username_0",
+      "id": "action_0_iter4",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "yuki.brown@company.com",
+      "id": "action_1_iter4",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "password_0",
+      "id": "action_2_iter4",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "type",
+      "value": "fatima.martinez@enterprise.com",
+      "id": "action_3_iter4",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "login_btn_0",
+      "id": "action_4_iter4",
+      "screen_id": "login_screen_0"
+    },
+    {
+      "type": "click",
+      "element_id": "amount_1",
+      "id": "action_5_iter4",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "34486.69",
+      "id": "action_6_iter4",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "select",
+      "element_id": "card_1",
+      "value": "MC 5037 - 11/27",
+      "id": "action_7_iter4",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "description_1",
+      "id": "action_8_iter4",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "type",
+      "value": "Payment for INV-2026-7521",
+      "id": "action_9_iter4",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "pay_btn_1",
+      "id": "action_10_iter4",
+      "screen_id": "payment_screen_1"
+    },
+    {
+      "type": "click",
+      "element_id": "search_3",
+      "id": "action_11_iter4",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "type",
+      "value": "Summit Ind",
+      "id": "action_12_iter4",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "item_1_3",
+      "id": "action_13_iter4",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 1000,
+      "id": "action_14_iter4",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "click",
+      "element_id": "back_btn_3",
+      "id": "action_15_iter4",
+      "screen_id": "detail_screen_3"
+    },
+    {
+      "type": "wait",
+      "duration": 500,
+      "id": "action_16_iter4",
+      "screen_id": "confirm_screen_4"
+    },
+    {
+      "type": "click",
+      "element_id": "confirm_btn_4",
+      "id": "action_17_iter4",
+      "screen_id": "confirm_screen_4"
+    }
+  ],
+  "start_screen_id": "login_screen_0"
+}
