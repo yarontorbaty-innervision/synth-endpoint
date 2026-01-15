@@ -256,6 +256,8 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const speed = options.speed || 1.0;
   const verify = options.verify || false;
   const provider = options.provider || 'local';
+  const distractions = options.distractions || false;
+  const distractionFreq = options.distractionFreq || 0.2;
   const os = require('os');
   
   // Get workflow - need to copy to temp because ASAR files can't be read by external processes
@@ -304,6 +306,10 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       args.push('--verify');
       args.push('--provider', provider);
     }}
+    if (distractions) {{
+      args.push('--distractions');
+      args.push('--distraction-freq', String(distractionFreq));
+    }}
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
@@ -312,6 +318,10 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     if (verify) {{
       args.push('--verify');
       args.push('--provider', provider);
+    }}
+    if (distractions) {{
+      args.push('--distractions');
+      args.push('--distraction-freq', String(distractionFreq));
     }}
   }}
   
@@ -392,8 +402,15 @@ app.on('window-all-closed', () => {{
     <button id="stop-btn" title="Stop playback" disabled>■ Stop</button>
     <button id="reset-btn" title="Reset to first screen">↺ Reset</button>
     <label id="verify-label"><input type="checkbox" id="verify-cb"> 🔍 Verify</label>
+    <label id="distract-label"><input type="checkbox" id="distract-cb"> 💭 Distractions</label>
+    <select id="distract-freq" title="Distraction frequency">
+      <option value="0.1">10%</option>
+      <option value="0.2" selected>20%</option>
+      <option value="0.3">30%</option>
+      <option value="0.5">50%</option>
+    </select>
     <select id="provider-select" title="VLM Provider">
-      <option value="local">Local (moondream)</option>
+      <option value="local">Local</option>
       <option value="gemini">Gemini</option>
     </select>
     <span id="status">Ready</span>
@@ -481,12 +498,21 @@ playBtn?.addEventListener('click', async () => {{
   playBtn.disabled = true;
   stopBtn.disabled = false;
   const verifyCb = document.getElementById('verify-cb');
+  const distractCb = document.getElementById('distract-cb');
+  const distractFreq = document.getElementById('distract-freq');
   const providerSelect = document.getElementById('provider-select');
   const verify = verifyCb ? verifyCb.checked : false;
+  const distractions = distractCb ? distractCb.checked : false;
+  const distractionFreq = distractFreq ? parseFloat(distractFreq.value) : 0.2;
   const provider = providerSelect ? providerSelect.value : 'local';
-  statusEl.textContent = verify ? `Running (${provider})...` : 'Running...';
+  let status = 'Running';
+  if (verify) status += ' + Verify';
+  if (distractions) status += ' + Distractions';
+  statusEl.textContent = status + '...';
   statusEl.className = 'running';
-  const result = await ipcRenderer.invoke('start-orchestrator', {{ speed: 0.8, verify, provider }});
+  const result = await ipcRenderer.invoke('start-orchestrator', {{ 
+    speed: 0.8, verify, provider, distractions, distractionFreq 
+  }});
   if (!result.success) {{
     statusEl.textContent = 'Error: ' + result.error;
     statusEl.className = 'error';
@@ -604,11 +630,12 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
 #reset-btn { background: #3b82f6; color: white; }
 #reset-btn:hover { background: #2563eb; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
-#verify-label { font-size: 13px; color: #888; display: flex; align-items: center; gap: 4px; cursor: pointer; }
-#verify-label:hover { color: #fff; }
-#verify-cb { cursor: pointer; }
-#provider-select { padding: 4px 8px; font-size: 12px; background: #333; color: #fff; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
-#provider-select:hover { border-color: #888; }
+#verify-label, #distract-label { font-size: 13px; color: #888; display: flex; align-items: center; gap: 4px; cursor: pointer; }
+#verify-label:hover, #distract-label:hover { color: #fff; }
+#verify-cb, #distract-cb { cursor: pointer; }
+#provider-select, #distract-freq { padding: 4px 8px; font-size: 12px; background: #333; color: #fff; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
+#provider-select:hover, #distract-freq:hover { border-color: #888; }
+#distract-freq { width: 60px; }
 #status { margin-left: auto; font-size: 13px; color: #888; }
 #status.running { color: #22c55e; }
 #status.complete { color: #22c55e; font-weight: bold; }
@@ -885,6 +912,287 @@ If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, 
             return data.get("success", True), data.get("confidence", 0.5), data.get("recovery_action")
         except:
             return "success" in response.lower(), 0.5, None
+    
+    async def generate_distractions(self, workflow_desc: str, count: int = 5) -> list:
+        """Use LLM to generate contextual distractions based on workflow."""
+        prompt = f"""Generate {count} realistic workplace distractions for someone doing: {workflow_desc}
+
+Return JSON array of distractions. Each should have:
+- type: browser, pdf, email, calculator, notes, finder
+- action: what to do (e.g., "check exchange rate", "look up invoice")
+- url: for browser type, a realistic URL
+- duration: seconds (5-30)
+
+Example:
+[{{"type": "browser", "action": "check exchange rate", "url": "https://xe.com", "duration": 10}}]
+
+Return ONLY the JSON array, no explanation."""
+
+        try:
+            if self.provider == "gemini" and self.api_key:
+                resp = await self.client.post(
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+                    headers={"X-goog-api-key": self.api_key},
+                    json={"contents": [{"parts": [{"text": prompt}]}]}
+                )
+                response = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+            else:
+                resp = await self.client.post(
+                    f"{self.ollama_url}/api/generate",
+                    json={"model": "moondream", "prompt": prompt, "stream": False}
+                )
+                response = resp.json().get("response", "[]")
+            
+            response = response.strip()
+            if response.startswith("```"):
+                response = "\\n".join(response.split("\\n")[1:-1])
+            return json.loads(response)
+        except Exception as e:
+            print(f"   ⚠️  LLM distraction generation failed: {e}")
+            return []
+
+
+# =============================================================================
+# Distraction Agent
+# =============================================================================
+class DistractionAgent:
+    """Generates realistic workplace distractions to simulate real user behavior."""
+    
+    # Predefined distraction templates
+    TEMPLATES = {
+        "browser": [
+            {"action": "check weather", "url": "https://weather.com", "duration": 8},
+            {"action": "quick search", "url": "https://google.com", "duration": 12},
+            {"action": "check news", "url": "https://news.ycombinator.com", "duration": 15},
+            {"action": "look up information", "url": "https://wikipedia.org", "duration": 10},
+            {"action": "check stock price", "url": "https://finance.yahoo.com", "duration": 8},
+        ],
+        "pdf": [
+            {"action": "review document", "file": "~/Documents", "duration": 15},
+            {"action": "check reference", "file": "~/Downloads", "duration": 10},
+        ],
+        "email": [
+            {"action": "check inbox", "duration": 12},
+            {"action": "read message", "duration": 8},
+        ],
+        "calculator": [
+            {"action": "quick calculation", "duration": 5},
+        ],
+        "notes": [
+            {"action": "jot down note", "duration": 8},
+        ],
+        "finder": [
+            {"action": "browse files", "path": "~/Documents", "duration": 10},
+            {"action": "search for file", "path": "~/Downloads", "duration": 12},
+        ],
+    }
+    
+    def __init__(self, os_ctrl: 'OSController', frequency: float = 0.2, 
+                 smart: bool = False, vlm: 'VLMVerifier' = None):
+        self.os = os_ctrl
+        self.frequency = frequency  # Probability of distraction after each action
+        self.smart = smart  # Use LLM for context-aware distractions
+        self.vlm = vlm
+        self.distractions_performed = []
+        self.workflow_context = ""
+        self.generated_distractions = []
+        self.distraction_index = 0
+    
+    async def setup(self, workflow_name: str, workflow_desc: str = ""):
+        """Setup context and generate smart distractions if enabled."""
+        self.workflow_context = workflow_desc or workflow_name
+        if self.smart and self.vlm:
+            print("   💭 Generating context-aware distractions...")
+            self.generated_distractions = await self.vlm.generate_distractions(
+                self.workflow_context, count=10
+            )
+            if self.generated_distractions:
+                print(f"   💭 Generated {len(self.generated_distractions)} smart distractions")
+    
+    def should_distract(self) -> bool:
+        """Randomly decide if we should perform a distraction."""
+        import random
+        return random.random() < self.frequency
+    
+    def get_next_distraction(self) -> dict:
+        """Get next distraction (smart or random template)."""
+        import random
+        
+        if self.smart and self.generated_distractions:
+            # Use LLM-generated distractions
+            if self.distraction_index < len(self.generated_distractions):
+                d = self.generated_distractions[self.distraction_index]
+                self.distraction_index += 1
+                return d
+        
+        # Fall back to random template
+        dist_type = random.choice(list(self.TEMPLATES.keys()))
+        template = random.choice(self.TEMPLATES[dist_type])
+        return {"type": dist_type, **template}
+    
+    async def perform_distraction(self, distraction: dict = None) -> bool:
+        """Execute a distraction action."""
+        if distraction is None:
+            distraction = self.get_next_distraction()
+        
+        dist_type = distraction.get("type", "browser")
+        action = distraction.get("action", "checking something")
+        duration = distraction.get("duration", 10)
+        
+        print(f"\\n   💭 DISTRACTION: {action}")
+        
+        try:
+            if dist_type == "browser":
+                await self._open_browser(distraction)
+            elif dist_type == "pdf":
+                await self._open_pdf(distraction)
+            elif dist_type == "email":
+                await self._check_email(distraction)
+            elif dist_type == "calculator":
+                await self._use_calculator(distraction)
+            elif dist_type == "notes":
+                await self._open_notes(distraction)
+            elif dist_type == "finder":
+                await self._browse_finder(distraction)
+            
+            # Record
+            self.distractions_performed.append({
+                "type": dist_type,
+                "action": action,
+                "timestamp": datetime.now().isoformat()
+            })
+            
+            return True
+        except Exception as e:
+            print(f"   ⚠️  Distraction failed: {e}")
+            return False
+    
+    async def _open_browser(self, d: dict):
+        url = d.get("url", "https://google.com")
+        duration = d.get("duration", 10)
+        
+        # Open browser with URL (Cmd+Space, type browser, enter, Cmd+L, type URL)
+        if sys.platform == "darwin":
+            # macOS: Open Safari/default browser
+            import subprocess
+            subprocess.Popen(["open", url])
+            await asyncio.sleep(2)
+            
+            # Simulate reading
+            for _ in range(int(duration / 3)):
+                pyautogui.scroll(-2)  # Scroll down
+                await asyncio.sleep(1)
+            
+            # Close tab (Cmd+W)
+            pyautogui.hotkey("command", "w")
+            await asyncio.sleep(0.5)
+        else:
+            # Windows: open URL
+            import subprocess
+            subprocess.Popen(["start", url], shell=True)
+            await asyncio.sleep(duration)
+            pyautogui.hotkey("alt", "F4")
+    
+    async def _open_pdf(self, d: dict):
+        duration = d.get("duration", 10)
+        
+        if sys.platform == "darwin":
+            # Open a random PDF from Downloads or Documents
+            import subprocess
+            import glob
+            pdfs = glob.glob(os.path.expanduser("~/Downloads/*.pdf")) + \\
+                   glob.glob(os.path.expanduser("~/Documents/*.pdf"))
+            if pdfs:
+                import random
+                pdf = random.choice(pdfs)
+                subprocess.Popen(["open", pdf])
+                await asyncio.sleep(2)
+                
+                # Scroll through
+                for _ in range(int(duration / 2)):
+                    pyautogui.scroll(-3)
+                    await asyncio.sleep(0.5)
+                
+                # Close (Cmd+W)
+                pyautogui.hotkey("command", "w")
+            else:
+                print("   (No PDFs found, skipping)")
+    
+    async def _check_email(self, d: dict):
+        duration = d.get("duration", 10)
+        
+        if sys.platform == "darwin":
+            import subprocess
+            # Open Mail app
+            subprocess.Popen(["open", "-a", "Mail"])
+            await asyncio.sleep(3)
+            
+            # Look around
+            await asyncio.sleep(duration - 3)
+            
+            # Close/minimize (Cmd+H to hide)
+            pyautogui.hotkey("command", "h")
+    
+    async def _use_calculator(self, d: dict):
+        duration = d.get("duration", 5)
+        
+        if sys.platform == "darwin":
+            import subprocess
+            subprocess.Popen(["open", "-a", "Calculator"])
+            await asyncio.sleep(1)
+            
+            # Type some numbers
+            import random
+            nums = [str(random.randint(1, 999)) for _ in range(3)]
+            ops = ["+", "-", "*"]
+            for i, num in enumerate(nums):
+                pyautogui.typewrite(num)
+                if i < len(nums) - 1:
+                    pyautogui.press(random.choice(ops))
+            pyautogui.press("enter")
+            
+            await asyncio.sleep(duration)
+            pyautogui.hotkey("command", "w")
+    
+    async def _open_notes(self, d: dict):
+        duration = d.get("duration", 8)
+        
+        if sys.platform == "darwin":
+            import subprocess
+            subprocess.Popen(["open", "-a", "Notes"])
+            await asyncio.sleep(2)
+            
+            # Type a quick note
+            pyautogui.hotkey("command", "n")  # New note
+            await asyncio.sleep(0.5)
+            note = f"TODO: {d.get('action', 'follow up')}"
+            pyautogui.typewrite(note, interval=0.05)
+            
+            await asyncio.sleep(duration - 3)
+            pyautogui.hotkey("command", "h")  # Hide
+    
+    async def _browse_finder(self, d: dict):
+        path = d.get("path", "~/Documents")
+        duration = d.get("duration", 10)
+        
+        if sys.platform == "darwin":
+            import subprocess
+            subprocess.Popen(["open", os.path.expanduser(path)])
+            await asyncio.sleep(2)
+            
+            # Browse around
+            for _ in range(int(duration / 2)):
+                pyautogui.press("down")
+                await asyncio.sleep(0.3)
+            
+            await asyncio.sleep(1)
+            pyautogui.hotkey("command", "w")
+    
+    def print_summary(self):
+        if self.distractions_performed:
+            print(f"\\n💭 Distractions performed: {len(self.distractions_performed)}")
+            for d in self.distractions_performed:
+                print(f"   - {d['type']}: {d['action']}")
 
 
 # =============================================================================
@@ -893,7 +1201,9 @@ If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, 
 class VerifiedOrchestrator:
     def __init__(self, workflow: dict, app_url: str, speed: float = 1.0,
                  provider: str = "local", api_key: str = None, max_retries: int = 3,
-                 screenshots_dir: str = "./screenshots"):
+                 screenshots_dir: str = "./screenshots",
+                 distractions: bool = False, distraction_freq: float = 0.2,
+                 smart_distractions: bool = False):
         self.workflow = workflow
         self.app_url = app_url.rstrip('/')
         self.speed = speed
@@ -905,8 +1215,16 @@ class VerifiedOrchestrator:
         self.client = httpx.AsyncClient(timeout=10.0)
         self.window_offset = (0, 0)
         
+        # Distraction agent
+        self.distractor = None
+        if distractions:
+            self.distractor = DistractionAgent(
+                self.os, frequency=distraction_freq,
+                smart=smart_distractions, vlm=self.verifier if smart_distractions else None
+            )
+        
         os.makedirs(screenshots_dir, exist_ok=True)
-        self.stats = {"total": 0, "success": 0, "failed": 0, "retried": 0}
+        self.stats = {"total": 0, "success": 0, "failed": 0, "retried": 0, "distractions": 0}
     
     async def connect(self):
         resp = await self.client.get(f"{self.app_url}/status")
@@ -1029,6 +1347,13 @@ class VerifiedOrchestrator:
         screens = self.workflow.get('screens', [])
         actions = self.workflow.get('actions', [])
         
+        # Setup distractions if enabled
+        if self.distractor:
+            await self.distractor.setup(
+                self.workflow.get('name', 'Workflow'),
+                self.workflow.get('description', '')
+            )
+        
         for i, screen in enumerate(screens):
             screen_id = screen['id']
             print(f"\\n📺 Screen {i+1}/{len(screens)}: {screen.get('name', screen_id)}")
@@ -1044,39 +1369,68 @@ class VerifiedOrchestrator:
             
             for action in screen_actions:
                 await self.execute_verified(action, elements)
+                
+                # Maybe do a distraction after action
+                if self.distractor and self.distractor.should_distract():
+                    await self.distractor.perform_distraction()
+                    self.stats["distractions"] += 1
+                    # Re-focus main app
+                    await self.focus_window()
             
             if not screen_actions:
                 for elem_id, elem in elements.items():
                     if 'btn' in elem_id or 'button' in elem_id:
                         await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
                         break
+            
+            # Maybe distract between screens
+            if self.distractor and i < len(screens) - 1 and self.distractor.should_distract():
+                await self.distractor.perform_distraction()
+                self.stats["distractions"] += 1
+                await self.focus_window()
     
     def print_summary(self):
         print("\\n" + "=" * 50)
-        print("📊 VERIFICATION SUMMARY")
+        print("📊 SESSION SUMMARY")
         print("=" * 50)
         print(f"   Total actions: {self.stats['total']}")
         print(f"   ✅ Successful: {self.stats['success']}")
         print(f"   ❌ Failed: {self.stats['failed']}")
         print(f"   🔄 Retried: {self.stats['retried']}")
+        if self.stats.get('distractions', 0) > 0:
+            print(f"   💭 Distractions: {self.stats['distractions']}")
         if self.stats['total'] > 0:
             rate = self.stats['success'] / self.stats['total'] * 100
             print(f"   📈 Success rate: {rate:.1f}%")
         print(f"   📁 Screenshots: {self.screenshots_dir}")
         print("=" * 50)
+        
+        if self.distractor:
+            self.distractor.print_summary()
 
 
 # =============================================================================
 # Simple Player (no verification)
 # =============================================================================
 class SimplePlayer:
-    def __init__(self, workflow: dict, app_url: str, speed: float = 1.0):
+    def __init__(self, workflow: dict, app_url: str, speed: float = 1.0,
+                 distractions: bool = False, distraction_freq: float = 0.2,
+                 smart_distractions: bool = False, api_key: str = None):
         self.workflow = workflow
         self.app_url = app_url.rstrip('/')
         self.speed = speed
         self.os = OSController(speed)
         self.client = httpx.AsyncClient(timeout=10.0)
         self.window_offset = (0, 0)
+        
+        # Distraction agent
+        self.distractor = None
+        if distractions:
+            vlm = VLMVerifier("gemini", api_key) if smart_distractions and api_key else None
+            self.distractor = DistractionAgent(
+                self.os, frequency=distraction_freq,
+                smart=smart_distractions, vlm=vlm
+            )
     
     async def connect(self):
         resp = await self.client.get(f"{self.app_url}/status")
@@ -1099,6 +1453,13 @@ class SimplePlayer:
     async def play(self):
         screens = self.workflow.get('screens', [])
         actions = self.workflow.get('actions', [])
+        
+        # Setup distractions if enabled
+        if self.distractor:
+            await self.distractor.setup(
+                self.workflow.get('name', 'Workflow'),
+                self.workflow.get('description', '')
+            )
         
         for i, screen in enumerate(screens):
             screen_id = screen['id']
@@ -1134,6 +1495,11 @@ class SimplePlayer:
                         self.os.click()
                     
                     await asyncio.sleep(0.3 / self.speed)
+                    
+                    # Maybe distract after action
+                    if self.distractor and self.distractor.should_distract():
+                        await self.distractor.perform_distraction()
+                        await self.focus_window()
             
             if not screen_actions:
                 for elem_id, elem in elements.items():
@@ -1143,6 +1509,14 @@ class SimplePlayer:
                         self.os.move_to(x, y, 0.3)
                         self.os.click()
                         break
+            
+            # Maybe distract between screens
+            if self.distractor and i < len(screens) - 1 and self.distractor.should_distract():
+                await self.distractor.perform_distraction()
+                await self.focus_window()
+        
+        if self.distractor:
+            self.distractor.print_summary()
 
 
 # =============================================================================
@@ -1155,6 +1529,9 @@ async def run(args):
     print(f"   Mode: {'VERIFIED' if args.verify else 'SIMPLE'}")
     if args.verify:
         print(f"   Provider: {args.provider}")
+    if args.distractions:
+        mode = "SMART" if args.smart_distractions else "RANDOM"
+        print(f"   💭 Distractions: {mode} ({int(args.distraction_freq * 100)}% chance)")
     
     with open(args.workflow) as f:
         workflow = json.load(f)
@@ -1165,10 +1542,14 @@ async def run(args):
     if args.verify:
         player = VerifiedOrchestrator(
             workflow, args.app_url, args.speed,
-            args.provider, args.api_key, args.retries, args.screenshots
+            args.provider, args.api_key, args.retries, args.screenshots,
+            args.distractions, args.distraction_freq, args.smart_distractions
         )
     else:
-        player = SimplePlayer(workflow, args.app_url, args.speed)
+        player = SimplePlayer(
+            workflow, args.app_url, args.speed,
+            args.distractions, args.distraction_freq, args.smart_distractions, args.api_key
+        )
     
     print("\\n🔌 Connecting...")
     try:
@@ -1195,7 +1576,7 @@ async def run(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Synth Orchestrator with VLM Verification')
+    parser = argparse.ArgumentParser(description='Synth Orchestrator with VLM Verification & Distractions')
     parser.add_argument('--workflow', '-w', required=True, help='Workflow JSON file')
     parser.add_argument('--app-url', '-u', default='http://localhost:9876')
     parser.add_argument('--speed', '-s', type=float, default=1.0)
@@ -1204,6 +1585,10 @@ def main():
     parser.add_argument('--api-key', '-k', help='Gemini API key')
     parser.add_argument('--retries', '-r', type=int, default=3, help='Max retries per action')
     parser.add_argument('--screenshots', default='./screenshots', help='Screenshots directory')
+    # Distraction options
+    parser.add_argument('--distractions', '-d', action='store_true', help='Enable random distractions')
+    parser.add_argument('--distraction-freq', '-f', type=float, default=0.2, help='Distraction frequency 0.0-1.0')
+    parser.add_argument('--smart-distractions', action='store_true', help='Use LLM for context-aware distractions')
     args = parser.parse_args()
     
     success = asyncio.run(run(args))
