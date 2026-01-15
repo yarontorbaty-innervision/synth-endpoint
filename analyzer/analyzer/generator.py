@@ -418,6 +418,14 @@ app.on('window-all-closed', () => {{
     </select>
     <label id="cleanup-label"><input type="checkbox" id="cleanup-cb" checked> 🧹 Cleanup</label>
     <span id="status">Ready</span>
+    <button id="toggle-logs" title="Toggle log panel">📋</button>
+  </div>
+  <div id="log-panel" class="hidden">
+    <div id="log-header">
+      <span>Orchestrator Logs</span>
+      <button id="clear-logs">Clear</button>
+    </div>
+    <pre id="log-content"></pre>
   </div>
   <script src="renderer.js"></script>
 </body>
@@ -537,8 +545,30 @@ stopBtn?.addEventListener('click', async () => {{
 
 resetBtn?.addEventListener('click', () => renderScreen('{start_screen}'));
 
+// Log panel
+const logPanel = document.getElementById('log-panel');
+const logContent = document.getElementById('log-content');
+const toggleLogsBtn = document.getElementById('toggle-logs');
+const clearLogsBtn = document.getElementById('clear-logs');
+
+toggleLogsBtn?.addEventListener('click', () => {{
+  logPanel?.classList.toggle('hidden');
+  toggleLogsBtn.textContent = logPanel?.classList.contains('hidden') ? '📋' : '✕';
+}});
+clearLogsBtn?.addEventListener('click', () => {{
+  if (logContent) logContent.textContent = '';
+}});
+
+function appendLog(text) {{
+  if (logContent) {{
+    logContent.textContent += text;
+    logContent.scrollTop = logContent.scrollHeight;
+  }}
+}}
+
 ipcRenderer.on('orchestrator-output', (e, text) => {{
   console.log('[Orchestrator]', text);
+  appendLog(text);
   // Show last line in status
   const lines = text.trim().split('\\n');
   const lastLine = lines[lines.length - 1];
@@ -547,8 +577,10 @@ ipcRenderer.on('orchestrator-output', (e, text) => {{
   }}
 }});
 ipcRenderer.on('orchestrator-stopped', (e, code) => {{
-  statusEl.textContent = code === 0 ? '✅ Complete!' : '❌ Stopped (code ' + code + ')';
+  const msg = code === 0 ? '✅ Complete!' : '❌ Stopped (code ' + code + ')';
+  statusEl.textContent = msg;
   statusEl.className = code === 0 ? 'complete' : 'error';
+  appendLog('\\n' + msg + '\\n');
   playBtn.disabled = false;
   stopBtn.disabled = true;
 }});
@@ -646,6 +678,29 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 #status.running { color: #22c55e; }
 #status.complete { color: #22c55e; font-weight: bold; }
 #status.error { color: #ef4444; }
+#toggle-logs { background: #444; color: #fff; padding: 6px 10px !important; font-size: 12px !important; }
+#toggle-logs:hover { background: #555; }
+
+/* Log Panel */
+#log-panel {
+  position: fixed; bottom: 52px; left: 0; right: 0;
+  height: 200px; background: rgba(0,0,0,0.95);
+  border-top: 1px solid #333; z-index: 9998;
+  display: flex; flex-direction: column;
+}
+#log-panel.hidden { display: none; }
+#log-header {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 8px 12px; background: #222; border-bottom: 1px solid #333;
+  font-size: 12px; color: #888;
+}
+#log-header button { background: #333; color: #888; border: none; padding: 4px 8px; font-size: 11px; cursor: pointer; border-radius: 3px; }
+#log-header button:hover { background: #444; color: #fff; }
+#log-content {
+  flex: 1; overflow-y: auto; padding: 10px 12px;
+  font-family: 'Monaco', 'Consolas', monospace; font-size: 11px;
+  color: #0f0; background: #111; margin: 0; white-space: pre-wrap; word-break: break-all;
+}
 '''
     
     def _get_style_css(self, style: str) -> str:
@@ -1256,13 +1311,24 @@ class VerifiedOrchestrator:
         os.makedirs(screenshots_dir, exist_ok=True)
         self.stats = {"total": 0, "success": 0, "failed": 0, "retried": 0, "distractions": 0}
     
-    async def connect(self):
-        resp = await self.client.get(f"{self.app_url}/status")
-        data = resp.json()
-        if not data.get('ready'):
-            raise Exception("App not ready")
-        if data.get('window'):
-            self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+    async def connect(self, max_retries: int = 10, delay: float = 1.0):
+        """Connect to the Electron app with retries."""
+        for attempt in range(max_retries):
+            try:
+                resp = await self.client.get(f"{self.app_url}/status")
+                data = resp.json()
+                if not data.get('ready'):
+                    raise Exception("App not ready")
+                if data.get('window'):
+                    self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+                print(f"   ✓ Connected on attempt {attempt + 1}")
+                return
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    print(f"   Retry {attempt + 1}/{max_retries}: {e}")
+                    await asyncio.sleep(delay)
+                else:
+                    raise Exception(f"All connection attempts failed: {e}")
     
     async def focus_window(self):
         await self.client.post(f"{self.app_url}/focus-window")
@@ -1479,11 +1545,22 @@ class SimplePlayer:
                 smart=smart_distractions, vlm=vlm
             )
     
-    async def connect(self):
-        resp = await self.client.get(f"{self.app_url}/status")
-        data = resp.json()
-        if data.get('window'):
-            self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+    async def connect(self, max_retries: int = 10, delay: float = 1.0):
+        """Connect to the Electron app with retries."""
+        for attempt in range(max_retries):
+            try:
+                resp = await self.client.get(f"{self.app_url}/status")
+                data = resp.json()
+                if data.get('window'):
+                    self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+                print(f"   ✓ Connected on attempt {attempt + 1}")
+                return
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    print(f"   Retry {attempt + 1}/{max_retries}: {e}")
+                    await asyncio.sleep(delay)
+                else:
+                    raise Exception(f"All connection attempts failed: {e}")
     
     async def focus_window(self):
         await self.client.post(f"{self.app_url}/focus-window")
