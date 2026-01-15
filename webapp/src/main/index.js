@@ -211,86 +211,144 @@ ipcMain.handle('download-workflow', async (event, workflowPath) => {
     }
 });
 
+// Bundle orchestrator into standalone executable
+async function bundleOrchestrator(appPath, sendProgress) {
+    const orchestratorDir = path.join(appPath, 'orchestrator');
+    const scriptPath = path.join(orchestratorDir, 'orchestrator_bundle.py');
+    
+    if (!fs.existsSync(scriptPath)) {
+        sendProgress('stdout', '   ⚠️  No orchestrator script found, skipping bundle\n');
+        return false;
+    }
+    
+    sendProgress('stdout', '🔧 Bundling orchestrator executable...\n');
+    
+    const exeName = process.platform === 'win32' ? 'orchestrator.exe' : 'orchestrator';
+    
+    return new Promise((resolve) => {
+        const pyinstaller = spawn('pyinstaller', [
+            '--onefile',
+            '--clean',
+            '--noconfirm',
+            '--distpath', orchestratorDir,
+            '--workpath', path.join(orchestratorDir, 'build'),
+            '--specpath', path.join(orchestratorDir, 'build'),
+            '--name', exeName.replace('.exe', ''),
+            scriptPath
+        ], { cwd: orchestratorDir });
+        
+        pyinstaller.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
+        pyinstaller.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
+        
+        pyinstaller.on('close', (code) => {
+            const exePath = path.join(orchestratorDir, exeName);
+            if (code === 0 && fs.existsSync(exePath)) {
+                sendProgress('stdout', `   ✓ Bundled: ${exePath}\n`);
+                // Clean up build artifacts
+                const buildDir = path.join(orchestratorDir, 'build');
+                if (fs.existsSync(buildDir)) {
+                    fs.rmSync(buildDir, { recursive: true });
+                }
+                resolve(true);
+            } else {
+                sendProgress('stdout', '   ⚠️  Orchestrator bundling failed (Python script still available)\n');
+                resolve(false);
+            }
+        });
+        
+        pyinstaller.on('error', () => {
+            sendProgress('stdout', '   ⚠️  PyInstaller not found. Install with: pip install pyinstaller\n');
+            resolve(false);
+        });
+    });
+}
+
 // Package Electron app for distribution
 ipcMain.handle('package-app', async (event, { appPath, platform }) => {
-    return new Promise((resolve, reject) => {
+    return new Promise(async (resolve, reject) => {
         sendProgress('stdout', `\n📦 Packaging app for ${platform}...\n`);
         
-        // First, ensure electron-builder is available
-        const builderCheck = spawn('npx', ['--version'], { cwd: appPath });
+        // First, bundle the orchestrator
+        await bundleOrchestrator(appPath, sendProgress);
         
-        builderCheck.on('close', () => {
-            // Create a simple package script
-            const packageJson = path.join(appPath, 'package.json');
-            
-            if (!fs.existsSync(packageJson)) {
-                reject(new Error('No package.json found in app directory'));
+        // Create a simple package script
+        const packageJson = path.join(appPath, 'package.json');
+        
+        if (!fs.existsSync(packageJson)) {
+            reject(new Error('No package.json found in app directory'));
+            return;
+        }
+        
+        // Read and update package.json with build config
+        const pkg = JSON.parse(fs.readFileSync(packageJson, 'utf8'));
+        pkg.build = {
+            appId: `com.innervision.synth.${pkg.name || 'app'}`,
+            productName: pkg.name || 'Synth App',
+            directories: {
+                output: 'dist'
+            },
+            mac: {
+                category: 'public.app-category.business',
+                target: ['dmg', 'zip']
+            },
+            win: {
+                target: ['nsis', 'portable']
+            },
+            // Include orchestrator in the package
+            extraResources: [
+                {
+                    from: 'orchestrator',
+                    to: 'orchestrator',
+                    filter: ['**/*', '!build/**', '!*.spec']
+                }
+            ]
+        };
+        
+        // Add build scripts
+        pkg.scripts = pkg.scripts || {};
+        pkg.scripts['build:mac'] = 'electron-builder --mac';
+        pkg.scripts['build:win'] = 'electron-builder --win';
+        pkg.scripts['build'] = 'electron-builder';
+        
+        // Add electron-builder as dev dependency
+        pkg.devDependencies = pkg.devDependencies || {};
+        pkg.devDependencies['electron-builder'] = '^24.0.0';
+        
+        fs.writeFileSync(packageJson, JSON.stringify(pkg, null, 2));
+        
+        sendProgress('stdout', 'Installing electron-builder...\n');
+        
+        // Install dependencies
+        const install = spawn('npm', ['install'], { cwd: appPath });
+        
+        install.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
+        install.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
+        
+        install.on('close', (installCode) => {
+            if (installCode !== 0) {
+                reject(new Error('Failed to install dependencies'));
                 return;
             }
             
-            // Read and update package.json with build config
-            const pkg = JSON.parse(fs.readFileSync(packageJson, 'utf8'));
-            pkg.build = {
-                appId: `com.innervision.synth.${pkg.name || 'app'}`,
-                productName: pkg.name || 'Synth App',
-                directories: {
-                    output: 'dist'
-                },
-                mac: {
-                    category: 'public.app-category.business',
-                    target: ['dmg', 'zip']
-                },
-                win: {
-                    target: ['nsis', 'portable']
+            sendProgress('stdout', `\nBuilding for ${platform}...\n`);
+            
+            // Build
+            const buildScript = platform === 'mac' ? 'build:mac' : 'build:win';
+            const build = spawn('npm', ['run', buildScript], { 
+                cwd: appPath,
+                env: { ...process.env }
+            });
+            
+            build.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
+            build.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
+            
+            build.on('close', (buildCode) => {
+                if (buildCode === 0) {
+                    const distPath = path.join(appPath, 'dist');
+                    resolve({ success: true, distPath });
+                } else {
+                    reject(new Error('Build failed'));
                 }
-            };
-            
-            // Add build scripts
-            pkg.scripts = pkg.scripts || {};
-            pkg.scripts['build:mac'] = 'electron-builder --mac';
-            pkg.scripts['build:win'] = 'electron-builder --win';
-            pkg.scripts['build'] = 'electron-builder';
-            
-            // Add electron-builder as dev dependency
-            pkg.devDependencies = pkg.devDependencies || {};
-            pkg.devDependencies['electron-builder'] = '^24.0.0';
-            
-            fs.writeFileSync(packageJson, JSON.stringify(pkg, null, 2));
-            
-            sendProgress('stdout', 'Installing electron-builder...\n');
-            
-            // Install dependencies
-            const install = spawn('npm', ['install'], { cwd: appPath });
-            
-            install.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
-            install.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
-            
-            install.on('close', (installCode) => {
-                if (installCode !== 0) {
-                    reject(new Error('Failed to install dependencies'));
-                    return;
-                }
-                
-                sendProgress('stdout', `\nBuilding for ${platform}...\n`);
-                
-                // Build
-                const buildScript = platform === 'mac' ? 'build:mac' : 'build:win';
-                const build = spawn('npm', ['run', buildScript], { 
-                    cwd: appPath,
-                    env: { ...process.env }
-                });
-                
-                build.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
-                build.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
-                
-                build.on('close', (buildCode) => {
-                    if (buildCode === 0) {
-                        const distPath = path.join(appPath, 'dist');
-                        resolve({ success: true, distPath });
-                    } else {
-                        reject(new Error('Build failed'));
-                    }
-                });
             });
         });
     });

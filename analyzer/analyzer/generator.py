@@ -16,7 +16,8 @@ from typing import Optional
 def generate_electron_app(
     workflow_path: Path,
     output_dir: Path,
-    install_deps: bool = True
+    install_deps: bool = True,
+    bundle_orchestrator: bool = True
 ) -> Path:
     """
     Generate an Electron app from a workflow definition.
@@ -25,6 +26,7 @@ def generate_electron_app(
         workflow_path: Path to workflow JSON file
         output_dir: Directory to generate app in
         install_deps: Whether to run npm install
+        bundle_orchestrator: Whether to create bundled orchestrator executable
         
     Returns:
         Path to generated app directory
@@ -49,8 +51,70 @@ def generate_electron_app(
             capture_output=True
         )
     
+    # Bundle orchestrator
+    if bundle_orchestrator:
+        print("🔧 Bundling orchestrator...")
+        bundle_orchestrator_executable(output_dir / "orchestrator")
+    
     print(f"✅ App generated: {output_dir}")
     return output_dir
+
+
+def bundle_orchestrator_executable(orchestrator_dir: Path) -> Optional[Path]:
+    """
+    Bundle the orchestrator Python script into a standalone executable.
+    
+    Args:
+        orchestrator_dir: Directory containing orchestrator_bundle.py
+        
+    Returns:
+        Path to bundled executable, or None if bundling failed
+    """
+    script_path = orchestrator_dir / "orchestrator_bundle.py"
+    if not script_path.exists():
+        print("   ⚠️  No orchestrator script found")
+        return None
+    
+    import platform
+    exe_name = "orchestrator.exe" if platform.system() == "Windows" else "orchestrator"
+    output_exe = orchestrator_dir / exe_name
+    
+    try:
+        # Run PyInstaller
+        result = subprocess.run(
+            [
+                "pyinstaller",
+                "--onefile",
+                "--clean",
+                "--noconfirm",
+                "--distpath", str(orchestrator_dir),
+                "--workpath", str(orchestrator_dir / "build"),
+                "--specpath", str(orchestrator_dir / "build"),
+                "--name", exe_name.replace(".exe", ""),
+                str(script_path)
+            ],
+            cwd=orchestrator_dir,
+            capture_output=True,
+            text=True
+        )
+        
+        if result.returncode == 0 and output_exe.exists():
+            print(f"   ✓ Bundled: {output_exe}")
+            # Clean up build artifacts
+            build_dir = orchestrator_dir / "build"
+            if build_dir.exists():
+                shutil.rmtree(build_dir)
+            return output_exe
+        else:
+            print(f"   ⚠️  PyInstaller failed: {result.stderr[:200] if result.stderr else 'Unknown error'}")
+            return None
+            
+    except FileNotFoundError:
+        print("   ⚠️  PyInstaller not installed. Run: pip install pyinstaller")
+        return None
+    except Exception as e:
+        print(f"   ⚠️  Bundling error: {e}")
+        return None
 
 
 class PythonAppGenerator:
@@ -192,9 +256,22 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const speed = options.speed || 1.0;
   const workflowPath = path.join(__dirname, '../renderer/workflow.json');
   
-  // Try bundled executable first, then fall back to Python
-  const orchestratorDir = path.join(__dirname, '../../orchestrator');
-  const bundledExe = process.platform === 'win32' 
+  // Find orchestrator - check multiple locations for dev vs packaged
+  let orchestratorDir;
+  let bundledExe;
+  
+  // Check if we're running in a packaged app (Resources folder exists)
+  const resourcesPath = process.resourcesPath || path.join(__dirname, '../../..');
+  const packagedOrchDir = path.join(resourcesPath, 'orchestrator');
+  const devOrchDir = path.join(__dirname, '../../orchestrator');
+  
+  if (fs.existsSync(packagedOrchDir)) {{
+    orchestratorDir = packagedOrchDir;
+  }} else {{
+    orchestratorDir = devOrchDir;
+  }}
+  
+  bundledExe = process.platform === 'win32' 
     ? path.join(orchestratorDir, 'orchestrator.exe')
     : path.join(orchestratorDir, 'orchestrator');
   
@@ -589,3 +666,234 @@ input:focus, select:focus { border-color: var(--accent); }
         (self.output_dir / "src" / "renderer" / "workflow.json").write_text(
             json.dumps(self.workflow, indent=2)
         )
+    
+    def _write_orchestrator(self) -> None:
+        """Write orchestrator files for bundled playback."""
+        orch_dir = self.output_dir / "orchestrator"
+        orch_dir.mkdir(exist_ok=True)
+        
+        # Write the main orchestrator script
+        orchestrator_code = '''#!/usr/bin/env python3
+"""
+Synth Endpoint Orchestrator - Automated workflow playback
+Uses real mouse movements and keyboard input.
+
+Requirements: pip install pyautogui pynput httpx
+"""
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+import httpx
+
+# Check dependencies
+try:
+    import pyautogui
+    from pynput.keyboard import Key, Controller as KeyboardController
+except ImportError as e:
+    print(f"ERROR: {e.name} not installed. Run: pip install pyautogui pynput httpx")
+    sys.exit(1)
+
+
+class OSController:
+    """Controls mouse and keyboard at OS level."""
+    
+    def __init__(self, speed: float = 1.0):
+        self.speed = speed
+        self.keyboard = KeyboardController()
+        pyautogui.FAILSAFE = True
+        pyautogui.PAUSE = 0.05
+    
+    def move_to(self, x: int, y: int, duration: float = 0.5):
+        pyautogui.moveTo(x, y, duration=duration / self.speed)
+    
+    def click(self, x: int = None, y: int = None):
+        if x and y:
+            pyautogui.click(x, y)
+        else:
+            pyautogui.click()
+    
+    def type_text(self, text: str, interval: float = 0.05):
+        pyautogui.typewrite(text, interval=interval / self.speed)
+    
+    def press_key(self, key: str):
+        key_map = {'tab': Key.tab, 'enter': Key.enter, 'escape': Key.esc}
+        k = key_map.get(key.lower(), key)
+        self.keyboard.press(k)
+        self.keyboard.release(k)
+
+
+class CoordinatedPlayer:
+    """Plays workflow with coordination from Electron app."""
+    
+    def __init__(self, workflow: dict, app_url: str, speed: float = 1.0):
+        self.workflow = workflow
+        self.app_url = app_url.rstrip('/')
+        self.speed = speed
+        self.os = OSController(speed)
+        self.client = httpx.AsyncClient(timeout=10.0)
+        self.window_offset = (0, 0)
+    
+    async def connect(self):
+        resp = await self.client.get(f"{self.app_url}/status")
+        data = resp.json()
+        if not data.get('ready'):
+            raise Exception("App not ready")
+        if data.get('window'):
+            self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+    
+    async def focus_window(self):
+        await self.client.post(f"{self.app_url}/focus-window")
+        await asyncio.sleep(0.3)
+    
+    async def get_elements(self) -> dict:
+        resp = await self.client.get(f"{self.app_url}/elements")
+        return resp.json()
+    
+    async def navigate_to(self, screen_id: str):
+        await self.client.post(f"{self.app_url}/navigate/{screen_id}")
+        await asyncio.sleep(0.3)
+    
+    async def play_workflow(self):
+        screens = self.workflow.get('screens', [])
+        actions = self.workflow.get('actions', [])
+        
+        for i, screen in enumerate(screens):
+            screen_id = screen['id']
+            print(f"\\n📺 Screen {i+1}/{len(screens)}: {screen.get('name', screen_id)}")
+            
+            # Get current state
+            state = await self.get_elements()
+            if state.get('screen') != screen_id:
+                await self.navigate_to(screen_id)
+                await asyncio.sleep(0.2)
+                state = await self.get_elements()
+            
+            elements = state.get('elements', {})
+            
+            # Get actions for this screen
+            screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
+            
+            for action in screen_actions:
+                await self._execute_action(action, elements)
+            
+            # If no actions, just click continue
+            if not screen_actions:
+                for elem_id, elem in elements.items():
+                    if 'btn' in elem_id or 'button' in elem_id:
+                        await self._click_element(elem)
+                        break
+    
+    async def _execute_action(self, action: dict, elements: dict):
+        action_type = action.get('type', '')
+        target = action.get('target_element_id') or action.get('element_id')
+        
+        if target and target in elements:
+            elem = elements[target]
+            
+            if action_type in ('type', 'input', 'text_input'):
+                await self._click_element(elem)
+                await asyncio.sleep(0.1)
+                text = action.get('value') or action.get('text', 'test')
+                print(f"   ⌨️  Typing: {text}")
+                self.os.type_text(str(text))
+                self.os.press_key('tab')
+            
+            elif action_type in ('click', 'button_click'):
+                await self._click_element(elem)
+            
+            elif action_type == 'select':
+                await self._click_element(elem)
+                await asyncio.sleep(0.1)
+                self.os.press_key('enter')
+        
+        await asyncio.sleep(0.3 / self.speed)
+    
+    async def _click_element(self, elem: dict):
+        x = self.window_offset[0] + elem['centerX']
+        y = self.window_offset[1] + elem['centerY'] + 28  # Title bar offset
+        print(f"   🖱️  Click: {elem['id']} at ({x}, {y})")
+        self.os.move_to(x, y, duration=0.3)
+        await asyncio.sleep(0.1)
+        self.os.click()
+
+
+async def run(workflow_path: str, app_url: str, speed: float):
+    print(f"🎮 Synth Endpoint Orchestrator")
+    print(f"   Workflow: {workflow_path}")
+    print(f"   Speed: {speed}x")
+    
+    with open(workflow_path) as f:
+        workflow = json.load(f)
+    
+    print(f"\\n📋 {workflow.get('name', 'Workflow')}")
+    print(f"   Screens: {len(workflow.get('screens', []))}")
+    
+    player = CoordinatedPlayer(workflow, app_url, speed)
+    
+    print("\\n🔌 Connecting...")
+    try:
+        await player.connect()
+    except Exception as e:
+        print(f"❌ Cannot connect to {app_url}")
+        print("   Make sure the app is running!")
+        return False
+    
+    await player.focus_window()
+    
+    print("\\n⏱️  Starting in 3...")
+    for i in range(3, 0, -1):
+        print(f"   {i}...")
+        time.sleep(1)
+    
+    print("\\n▶️  Playing...")
+    await player.play_workflow()
+    print("\\n✅ Complete!")
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Orchestrator')
+    parser.add_argument('--workflow', '-w', required=True)
+    parser.add_argument('--app-url', '-u', default='http://localhost:9876')
+    parser.add_argument('--speed', '-s', type=float, default=1.0)
+    args = parser.parse_args()
+    
+    success = asyncio.run(run(args.workflow, args.app_url, args.speed))
+    sys.exit(0 if success else 1)
+
+
+if __name__ == '__main__':
+    main()
+'''
+        (orch_dir / "orchestrator_bundle.py").write_text(orchestrator_code)
+        
+        # Write requirements
+        (orch_dir / "requirements.txt").write_text("pyautogui>=0.9.54\npynput>=1.7.6\nhttpx>=0.25.0\n")
+        
+        # Write README
+        readme = """# Orchestrator
+
+Automated workflow playback using real mouse and keyboard control.
+
+## Quick Start
+
+```bash
+# Install dependencies (first time)
+pip install -r requirements.txt
+
+# Run orchestrator (app must be running first)
+python orchestrator_bundle.py --workflow ../src/renderer/workflow.json --speed 0.8
+```
+
+## Options
+- `--speed 0.5` = slower, `--speed 2.0` = faster
+- `--app-url http://localhost:9876` = default port
+
+## macOS Permissions
+Grant Terminal accessibility permissions:
+System Settings → Privacy & Security → Accessibility → Terminal ✓
+"""
+        (orch_dir / "README.md").write_text(readme)
