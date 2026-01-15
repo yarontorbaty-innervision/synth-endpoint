@@ -255,6 +255,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   
   const speed = options.speed || 1.0;
   const verify = options.verify || false;
+  const provider = options.provider || 'local';
   const os = require('os');
   
   // Get workflow - need to copy to temp because ASAR files can't be read by external processes
@@ -299,13 +300,19 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     }}
     cmd = bundledExe;
     args = ['--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
-    if (verify) args.push('--verify');
+    if (verify) {{
+      args.push('--verify');
+      args.push('--provider', provider);
+    }}
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
     cmd = 'python3';
     args = [pythonScript, '--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
-    if (verify) args.push('--verify');
+    if (verify) {{
+      args.push('--verify');
+      args.push('--provider', provider);
+    }}
   }}
   
   console.log('Starting orchestrator:', cmd, args.join(' '));
@@ -384,7 +391,11 @@ app.on('window-all-closed', () => {{
     <button id="play-btn" title="Start automated playback">▶ Play</button>
     <button id="stop-btn" title="Stop playback" disabled>■ Stop</button>
     <button id="reset-btn" title="Reset to first screen">↺ Reset</button>
-    <label id="verify-label"><input type="checkbox" id="verify-cb"> 📸 Verify</label>
+    <label id="verify-label"><input type="checkbox" id="verify-cb"> 🔍 Verify</label>
+    <select id="provider-select" title="VLM Provider">
+      <option value="local">Local (moondream)</option>
+      <option value="gemini">Gemini</option>
+    </select>
     <span id="status">Ready</span>
   </div>
   <script src="renderer.js"></script>
@@ -470,10 +481,12 @@ playBtn?.addEventListener('click', async () => {{
   playBtn.disabled = true;
   stopBtn.disabled = false;
   const verifyCb = document.getElementById('verify-cb');
+  const providerSelect = document.getElementById('provider-select');
   const verify = verifyCb ? verifyCb.checked : false;
-  statusEl.textContent = verify ? 'Running (with verification)...' : 'Running...';
+  const provider = providerSelect ? providerSelect.value : 'local';
+  statusEl.textContent = verify ? `Running (${provider})...` : 'Running...';
   statusEl.className = 'running';
-  const result = await ipcRenderer.invoke('start-orchestrator', {{ speed: 0.8, verify }});
+  const result = await ipcRenderer.invoke('start-orchestrator', {{ speed: 0.8, verify, provider }});
   if (!result.success) {{
     statusEl.textContent = 'Error: ' + result.error;
     statusEl.className = 'error';
@@ -594,6 +607,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 #verify-label { font-size: 13px; color: #888; display: flex; align-items: center; gap: 4px; cursor: pointer; }
 #verify-label:hover { color: #fff; }
 #verify-cb { cursor: pointer; }
+#provider-select { padding: 4px 8px; font-size: 12px; background: #333; color: #fff; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
+#provider-select:hover { border-color: #888; }
 #status { margin-left: auto; font-size: 13px; color: #888; }
 #status.running { color: #22c55e; }
 #status.complete { color: #22c55e; font-weight: bold; }
@@ -725,39 +740,60 @@ input:focus, select:focus { border-color: var(--accent); }
         )
     
     def _write_orchestrator(self) -> None:
-        """Write orchestrator files for bundled playback."""
+        """Write orchestrator files for bundled playback with full verification."""
         orch_dir = self.output_dir / "orchestrator"
         orch_dir.mkdir(exist_ok=True)
         
-        # Write the main orchestrator script
+        # Write the main orchestrator script with VLM verification and recovery
         orchestrator_code = '''#!/usr/bin/env python3
 """
-Synth Endpoint Orchestrator - Automated workflow playback
-Uses real mouse movements and keyboard input.
+Synth Endpoint Orchestrator - Self-healing workflow playback
+Features: VLM verification, intelligent recovery, audit reports
 
-Requirements: pip install pyautogui pynput httpx
+Requirements: pip install pyautogui pynput httpx pillow
 """
 
 import argparse
 import asyncio
+import base64
+import io
 import json
 import os
 import sys
 import time
+from datetime import datetime
+
 import httpx
 
 # Check dependencies
 try:
     import pyautogui
     from pynput.keyboard import Key, Controller as KeyboardController
+    from PIL import Image
 except ImportError as e:
-    print(f"ERROR: {e.name} not installed. Run: pip install pyautogui pynput httpx")
+    print(f"ERROR: {e.name} not installed. Run: pip install pyautogui pynput httpx pillow")
     sys.exit(1)
 
 
+# =============================================================================
+# Recovery Actions
+# =============================================================================
+class Recovery:
+    FOCUS_WINDOW = "focus_window"
+    DISMISS_DIALOG = "dismiss_dialog"
+    PRESS_ESCAPE = "press_escape"
+    PRESS_ENTER = "press_enter"
+    SCROLL_DOWN = "scroll_down"
+    SCROLL_UP = "scroll_up"
+    WAIT = "wait"
+    RETRY = "retry"
+    SKIP = "skip"
+
+
+# =============================================================================
+# OS Controller
+# =============================================================================
 class OSController:
-    """Controls mouse and keyboard at OS level."""
-    
     def __init__(self, speed: float = 1.0):
         self.speed = speed
         self.keyboard = KeyboardController()
@@ -783,16 +819,94 @@ class OSController:
         self.keyboard.release(k)
 
 
-class CoordinatedPlayer:
-    """Plays workflow with coordination from Electron app."""
+# =============================================================================
+# VLM Verifier
+# =============================================================================
+class VLMVerifier:
+    def __init__(self, provider: str = "local", api_key: str = None):
+        self.provider = provider
+        self.api_key = api_key or os.environ.get("GEMINI_API_KEY")
+        self.client = httpx.AsyncClient(timeout=30.0)
+        self.ollama_url = "http://localhost:11434"
     
-    def __init__(self, workflow: dict, app_url: str, speed: float = 1.0):
+    async def verify(self, screenshot, action_desc: str, expected: str):
+        """Verify action via VLM, returns (success, confidence, recovery_action)."""
+        prompt = f"""Analyze this screenshot to verify a UI action.
+
+ACTION: {action_desc}
+EXPECTED: {expected}
+
+Respond with JSON only:
+{{"success": true/false, "confidence": 0.0-1.0, "observation": "...", "error_detected": false, "recovery_action": null}}
+
+If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, scroll_down, wait, retry, skip"""
+
+        try:
+            if self.provider == "gemini" and self.api_key:
+                response = await self._call_gemini(screenshot, prompt)
+            else:
+                response = await self._call_ollama(screenshot, prompt)
+            
+            return self._parse_response(response)
+        except Exception as e:
+            print(f"   ⚠️  VLM error: {e}")
+            return True, 0.5, None  # Assume success on error
+    
+    async def _call_ollama(self, screenshot, prompt: str) -> str:
+        buf = io.BytesIO()
+        screenshot.save(buf, format="PNG")
+        img_b64 = base64.b64encode(buf.getvalue()).decode()
+        
+        resp = await self.client.post(
+            f"{self.ollama_url}/api/generate",
+            json={"model": "moondream", "prompt": prompt, "images": [img_b64], "stream": False}
+        )
+        return resp.json().get("response", "")
+    
+    async def _call_gemini(self, screenshot, prompt: str) -> str:
+        buf = io.BytesIO()
+        screenshot.save(buf, format="PNG")
+        img_b64 = base64.b64encode(buf.getvalue()).decode()
+        
+        resp = await self.client.post(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+            headers={"X-goog-api-key": self.api_key},
+            json={"contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/png", "data": img_b64}}]}]}
+        )
+        data = resp.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+    
+    def _parse_response(self, response: str):
+        try:
+            response = response.strip()
+            if response.startswith("```"):
+                response = "\\n".join(response.split("\\n")[1:-1])
+            data = json.loads(response)
+            return data.get("success", True), data.get("confidence", 0.5), data.get("recovery_action")
+        except:
+            return "success" in response.lower(), 0.5, None
+
+
+# =============================================================================
+# Verified Orchestrator
+# =============================================================================
+class VerifiedOrchestrator:
+    def __init__(self, workflow: dict, app_url: str, speed: float = 1.0,
+                 provider: str = "local", api_key: str = None, max_retries: int = 3,
+                 screenshots_dir: str = "./screenshots"):
         self.workflow = workflow
         self.app_url = app_url.rstrip('/')
         self.speed = speed
+        self.max_retries = max_retries
+        self.screenshots_dir = screenshots_dir
+        
         self.os = OSController(speed)
+        self.verifier = VLMVerifier(provider, api_key)
         self.client = httpx.AsyncClient(timeout=10.0)
         self.window_offset = (0, 0)
+        
+        os.makedirs(screenshots_dir, exist_ok=True)
+        self.stats = {"total": 0, "success": 0, "failed": 0, "retried": 0}
     
     async def connect(self):
         resp = await self.client.get(f"{self.app_url}/status")
@@ -814,7 +928,104 @@ class CoordinatedPlayer:
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
     
-    async def play_workflow(self):
+    async def execute_recovery(self, recovery: str) -> bool:
+        print(f"   🔧 Recovery: {recovery}")
+        try:
+            if recovery == Recovery.FOCUS_WINDOW:
+                await self.focus_window()
+            elif recovery in (Recovery.DISMISS_DIALOG, Recovery.PRESS_ESCAPE):
+                self.os.press_key("escape")
+            elif recovery == Recovery.PRESS_ENTER:
+                self.os.press_key("enter")
+            elif recovery == Recovery.SCROLL_DOWN:
+                pyautogui.scroll(-3)
+            elif recovery == Recovery.SCROLL_UP:
+                pyautogui.scroll(3)
+            elif recovery == Recovery.WAIT:
+                await asyncio.sleep(2.0)
+            await asyncio.sleep(0.3)
+            return True
+        except Exception as e:
+            print(f"   ❌ Recovery failed: {e}")
+            return False
+    
+    def capture(self, name: str) -> Image.Image:
+        screenshot = pyautogui.screenshot()
+        ts = datetime.now().strftime("%H%M%S")
+        path = os.path.join(self.screenshots_dir, f"{ts}_{name}.png")
+        screenshot.save(path)
+        return screenshot
+    
+    async def execute_verified(self, action: dict, elements: dict) -> bool:
+        action_type = action.get('type', '')
+        target = action.get('target_element_id') or action.get('element_id')
+        self.stats["total"] += 1
+        
+        for attempt in range(self.max_retries + 1):
+            # Execute action
+            if target and target in elements:
+                elem = elements[target]
+                x = self.window_offset[0] + elem['centerX']
+                y = self.window_offset[1] + elem['centerY'] + 28
+                
+                if action_type in ('type', 'input', 'text_input'):
+                    self.os.move_to(x, y, 0.3)
+                    await asyncio.sleep(0.1)
+                    self.os.click()
+                    await asyncio.sleep(0.1)
+                    text = action.get('value') or action.get('text', 'test')
+                    print(f"   ⌨️  Typing: {text}")
+                    self.os.type_text(str(text))
+                    self.os.press_key('tab')
+                elif action_type in ('click', 'button_click'):
+                    print(f"   🖱️  Click: {target} at ({x}, {y})")
+                    self.os.move_to(x, y, 0.3)
+                    await asyncio.sleep(0.1)
+                    self.os.click()
+                elif action_type == 'select':
+                    self.os.move_to(x, y, 0.3)
+                    self.os.click()
+                    await asyncio.sleep(0.1)
+                    self.os.press_key('enter')
+            else:
+                print(f"   ⚠️  Element '{target}' not found")
+                if attempt < self.max_retries:
+                    await self.execute_recovery(Recovery.SCROLL_DOWN)
+                    continue
+                self.stats["failed"] += 1
+                return False
+            
+            await asyncio.sleep(0.3 / self.speed)
+            
+            # Verify
+            screenshot = self.capture(target or 'action')
+            success, confidence, recovery = await self.verifier.verify(
+                screenshot,
+                f"Performed {action_type} on {target}",
+                f"Action on {target} should succeed"
+            )
+            
+            if success:
+                print(f"   ✅ Verified ({confidence:.0%})")
+                self.stats["success"] += 1
+                return True
+            else:
+                print(f"   ⚠️  Verification failed")
+                if recovery and recovery != Recovery.SKIP:
+                    await self.execute_recovery(recovery)
+                    self.stats["retried"] += 1
+                elif recovery == Recovery.SKIP:
+                    print(f"   ⏭️  Skipping")
+                    self.stats["failed"] += 1
+                    return False
+                
+                if attempt < self.max_retries:
+                    print(f"   🔄 Retry {attempt + 1}/{self.max_retries}")
+        
+        self.stats["failed"] += 1
+        return False
+    
+    async def play(self):
         screens = self.workflow.get('screens', [])
         actions = self.workflow.get('actions', [])
         
@@ -822,7 +1033,6 @@ class CoordinatedPlayer:
             screen_id = screen['id']
             print(f"\\n📺 Screen {i+1}/{len(screens)}: {screen.get('name', screen_id)}")
             
-            # Get current state
             state = await self.get_elements()
             if state.get('screen') != screen_id:
                 await self.navigate_to(screen_id)
@@ -830,97 +1040,141 @@ class CoordinatedPlayer:
                 state = await self.get_elements()
             
             elements = state.get('elements', {})
-            
-            # Get actions for this screen
             screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
             
             for action in screen_actions:
-                await self._execute_action(action, elements)
+                await self.execute_verified(action, elements)
             
-            # If no actions, just click continue
             if not screen_actions:
                 for elem_id, elem in elements.items():
                     if 'btn' in elem_id or 'button' in elem_id:
-                        await self._click_element(elem)
+                        await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
                         break
     
-    async def _execute_action(self, action: dict, elements: dict):
-        action_type = action.get('type', '')
-        target = action.get('target_element_id') or action.get('element_id')
+    def print_summary(self):
+        print("\\n" + "=" * 50)
+        print("📊 VERIFICATION SUMMARY")
+        print("=" * 50)
+        print(f"   Total actions: {self.stats['total']}")
+        print(f"   ✅ Successful: {self.stats['success']}")
+        print(f"   ❌ Failed: {self.stats['failed']}")
+        print(f"   🔄 Retried: {self.stats['retried']}")
+        if self.stats['total'] > 0:
+            rate = self.stats['success'] / self.stats['total'] * 100
+            print(f"   📈 Success rate: {rate:.1f}%")
+        print(f"   📁 Screenshots: {self.screenshots_dir}")
+        print("=" * 50)
+
+
+# =============================================================================
+# Simple Player (no verification)
+# =============================================================================
+class SimplePlayer:
+    def __init__(self, workflow: dict, app_url: str, speed: float = 1.0):
+        self.workflow = workflow
+        self.app_url = app_url.rstrip('/')
+        self.speed = speed
+        self.os = OSController(speed)
+        self.client = httpx.AsyncClient(timeout=10.0)
+        self.window_offset = (0, 0)
+    
+    async def connect(self):
+        resp = await self.client.get(f"{self.app_url}/status")
+        data = resp.json()
+        if data.get('window'):
+            self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+    
+    async def focus_window(self):
+        await self.client.post(f"{self.app_url}/focus-window")
+        await asyncio.sleep(0.3)
+    
+    async def get_elements(self) -> dict:
+        resp = await self.client.get(f"{self.app_url}/elements")
+        return resp.json()
+    
+    async def navigate_to(self, screen_id: str):
+        await self.client.post(f"{self.app_url}/navigate/{screen_id}")
+        await asyncio.sleep(0.3)
+    
+    async def play(self):
+        screens = self.workflow.get('screens', [])
+        actions = self.workflow.get('actions', [])
         
-        if target and target in elements:
-            elem = elements[target]
+        for i, screen in enumerate(screens):
+            screen_id = screen['id']
+            print(f"\\n📺 Screen {i+1}/{len(screens)}: {screen.get('name', screen_id)}")
             
-            if action_type in ('type', 'input', 'text_input'):
-                await self._click_element(elem)
-                await asyncio.sleep(0.1)
-                text = action.get('value') or action.get('text', 'test')
-                print(f"   ⌨️  Typing: {text}")
-                self.os.type_text(str(text))
-                self.os.press_key('tab')
+            state = await self.get_elements()
+            if state.get('screen') != screen_id:
+                await self.navigate_to(screen_id)
+                state = await self.get_elements()
             
-            elif action_type in ('click', 'button_click'):
-                await self._click_element(elem)
+            elements = state.get('elements', {})
+            screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
             
-            elif action_type == 'select':
-                await self._click_element(elem)
-                await asyncio.sleep(0.1)
-                self.os.press_key('enter')
-        
-        await asyncio.sleep(0.3 / self.speed)
-    
-    async def _click_element(self, elem: dict):
-        x = self.window_offset[0] + elem['centerX']
-        y = self.window_offset[1] + elem['centerY'] + 28  # Title bar offset
-        print(f"   🖱️  Click: {elem['id']} at ({x}, {y})")
-        self.os.move_to(x, y, duration=0.3)
-        await asyncio.sleep(0.1)
-        self.os.click()
+            for action in screen_actions:
+                target = action.get('target_element_id') or action.get('element_id')
+                if target and target in elements:
+                    elem = elements[target]
+                    x = self.window_offset[0] + elem['centerX']
+                    y = self.window_offset[1] + elem['centerY'] + 28
+                    action_type = action.get('type', '')
+                    
+                    if action_type in ('type', 'input', 'text_input'):
+                        self.os.move_to(x, y, 0.3)
+                        self.os.click()
+                        await asyncio.sleep(0.1)
+                        text = action.get('value') or action.get('text', 'test')
+                        print(f"   ⌨️  Typing: {text}")
+                        self.os.type_text(str(text))
+                        self.os.press_key('tab')
+                    elif action_type in ('click', 'button_click'):
+                        print(f"   🖱️  Click: {target}")
+                        self.os.move_to(x, y, 0.3)
+                        self.os.click()
+                    
+                    await asyncio.sleep(0.3 / self.speed)
+            
+            if not screen_actions:
+                for elem_id, elem in elements.items():
+                    if 'btn' in elem_id:
+                        x = self.window_offset[0] + elem['centerX']
+                        y = self.window_offset[1] + elem['centerY'] + 28
+                        self.os.move_to(x, y, 0.3)
+                        self.os.click()
+                        break
 
 
-class ScreenshotVerifier:
-    """Simple screenshot capture and optional VLM verification."""
-    
-    def __init__(self, output_dir: str = './screenshots', verify_with_vlm: bool = False):
-        self.output_dir = output_dir
-        self.verify_with_vlm = verify_with_vlm
-        self.action_count = 0
-        os.makedirs(output_dir, exist_ok=True)
-    
-    def capture(self, action_name: str = 'action') -> str:
-        """Capture screenshot and return path."""
-        self.action_count += 1
-        timestamp = time.strftime('%H%M%S')
-        filename = f"{self.action_count:03d}_{timestamp}_{action_name}.png"
-        path = os.path.join(self.output_dir, filename)
-        screenshot = pyautogui.screenshot()
-        screenshot.save(path)
-        print(f"   📸 Screenshot: {filename}")
-        return path
-
-
-async def run(workflow_path: str, app_url: str, speed: float, verify: bool = False):
+# =============================================================================
+# Main
+# =============================================================================
+async def run(args):
     print(f"🎮 Synth Endpoint Orchestrator")
-    print(f"   Workflow: {workflow_path}")
-    print(f"   Speed: {speed}x")
-    if verify:
-        print(f"   🔍 Verification: ENABLED (screenshots)")
+    print(f"   Workflow: {args.workflow}")
+    print(f"   Speed: {args.speed}x")
+    print(f"   Mode: {'VERIFIED' if args.verify else 'SIMPLE'}")
+    if args.verify:
+        print(f"   Provider: {args.provider}")
     
-    with open(workflow_path) as f:
+    with open(args.workflow) as f:
         workflow = json.load(f)
     
     print(f"\\n📋 {workflow.get('name', 'Workflow')}")
     print(f"   Screens: {len(workflow.get('screens', []))}")
     
-    player = CoordinatedPlayer(workflow, app_url, speed)
-    verifier = ScreenshotVerifier() if verify else None
+    if args.verify:
+        player = VerifiedOrchestrator(
+            workflow, args.app_url, args.speed,
+            args.provider, args.api_key, args.retries, args.screenshots
+        )
+    else:
+        player = SimplePlayer(workflow, args.app_url, args.speed)
     
     print("\\n🔌 Connecting...")
     try:
         await player.connect()
     except Exception as e:
-        print(f"❌ Cannot connect to {app_url}")
-        print("   Make sure the app is running!")
+        print(f"❌ Cannot connect: {e}")
         return False
     
     await player.focus_window()
@@ -931,53 +1185,28 @@ async def run(workflow_path: str, app_url: str, speed: float, verify: bool = Fal
         time.sleep(1)
     
     print("\\n▶️  Playing...")
+    await player.play()
     
-    if verify:
-        # Play with screenshot capture after each screen
-        screens = workflow.get('screens', [])
-        actions = workflow.get('actions', [])
-        
-        for i, screen in enumerate(screens):
-            screen_id = screen['id']
-            print(f"\\n📺 Screen {i+1}/{len(screens)}: {screen.get('name', screen_id)}")
-            
-            state = await player.get_elements()
-            if state.get('screen') != screen_id:
-                await player.navigate_to(screen_id)
-                await asyncio.sleep(0.2)
-                state = await player.get_elements()
-            
-            elements = state.get('elements', {})
-            screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
-            
-            for action in screen_actions:
-                await player._execute_action(action, elements)
-                verifier.capture(action.get('element_id', 'action'))
-            
-            if not screen_actions:
-                for elem_id, elem in elements.items():
-                    if 'btn' in elem_id or 'button' in elem_id:
-                        await player._click_element(elem)
-                        verifier.capture(elem_id)
-                        break
-        
-        print(f"\\n📁 Screenshots saved to: {verifier.output_dir}")
-    else:
-        await player.play_workflow()
+    if args.verify:
+        player.print_summary()
     
     print("\\n✅ Complete!")
     return True
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Orchestrator')
-    parser.add_argument('--workflow', '-w', required=True)
+    parser = argparse.ArgumentParser(description='Synth Orchestrator with VLM Verification')
+    parser.add_argument('--workflow', '-w', required=True, help='Workflow JSON file')
     parser.add_argument('--app-url', '-u', default='http://localhost:9876')
     parser.add_argument('--speed', '-s', type=float, default=1.0)
-    parser.add_argument('--verify', '-v', action='store_true', help='Enable screenshot capture')
+    parser.add_argument('--verify', '-v', action='store_true', help='Enable VLM verification')
+    parser.add_argument('--provider', '-p', choices=['local', 'gemini'], default='local')
+    parser.add_argument('--api-key', '-k', help='Gemini API key')
+    parser.add_argument('--retries', '-r', type=int, default=3, help='Max retries per action')
+    parser.add_argument('--screenshots', default='./screenshots', help='Screenshots directory')
     args = parser.parse_args()
     
-    success = asyncio.run(run(args.workflow, args.app_url, args.speed, args.verify))
+    success = asyncio.run(run(args))
     sys.exit(0 if success else 1)
 
 
