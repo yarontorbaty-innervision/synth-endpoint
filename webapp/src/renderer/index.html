@@ -170,19 +170,28 @@
                     </div>
                 </div>
                 
-                <!-- Extend Options -->
-                <div class="card hidden" id="extend-section">
-                    <h2>Session Extension</h2>
+                <!-- Session Duration (for all modes) -->
+                <div class="card" id="duration-section">
+                    <h2>Session Duration</h2>
                     
                     <div class="input-row">
                         <div class="input-group">
-                            <label for="duration">Duration (hours)</label>
-                            <input type="number" id="duration" value="1" min="0.5" max="24" step="0.5">
+                            <label for="duration">Target Duration (hours)</label>
+                            <div class="duration-presets">
+                                <button class="duration-btn" data-hours="0.5">30 min</button>
+                                <button class="duration-btn active" data-hours="1">1 hour</button>
+                                <button class="duration-btn" data-hours="2">2 hours</button>
+                                <button class="duration-btn" data-hours="4">4 hours</button>
+                                <button class="duration-btn" data-hours="8">8 hours</button>
+                                <button class="duration-btn" data-hours="24">24 hours</button>
+                            </div>
+                            <input type="number" id="duration" value="1" min="0.1" max="168" step="0.5">
                         </div>
                         <div class="input-group">
-                            <label for="variation">Variation Level</label>
+                            <label for="variation">Data Variation Level</label>
                             <input type="range" id="variation" min="0" max="100" value="30">
                             <span class="range-value">30%</span>
+                            <div class="range-hint">Higher = more variation in generated data</div>
                         </div>
                     </div>
                 </div>
@@ -209,7 +218,7 @@
                 
                 <!-- Output Options -->
                 <div class="card">
-                    <h2>Output</h2>
+                    <h2>Output Options</h2>
                     
                     <div class="checkbox-group">
                         <label class="checkbox">
@@ -236,6 +245,102 @@
                     </div>
                     <div class="console" id="console"></div>
                 </div>
+                
+                <!-- Results -->
+                <div class="card hidden" id="results-section">
+                    <h2>Generation Complete</h2>
+                    
+                    <div class="results-summary">
+                        <div class="result-stat">
+                            <span class="result-value" id="result-screens">0</span>
+                            <span class="result-label">Screens</span>
+                        </div>
+                        <div class="result-stat">
+                            <span class="result-value" id="result-actions">0</span>
+                            <span class="result-label">Actions</span>
+                        </div>
+                        <div class="result-stat">
+                            <span class="result-value" id="result-duration">0h</span>
+                            <span class="result-label">Duration</span>
+                        </div>
+                    </div>
+                    
+                    <div class="results-actions">
+                        <h3>Download</h3>
+                        <div class="action-buttons">
+                            <button class="btn btn-secondary" id="download-json">
+                                <span class="btn-icon">📄</span>
+                                Workflow JSON
+                            </button>
+                            <button class="btn btn-secondary" id="open-folder">
+                                <span class="btn-icon">📂</span>
+                                Open Folder
+                            </button>
+                        </div>
+                        
+                        <h3>Package App</h3>
+                        <div class="action-buttons">
+                            <button class="btn btn-secondary" id="package-mac">
+                                <span class="btn-icon">🍎</span>
+                                Build for macOS
+                            </button>
+                            <button class="btn btn-secondary" id="package-win">
+                                <span class="btn-icon">🪟</span>
+                                Build for Windows
+                            </button>
+                        </div>
+                        
+                        <h3>Deploy</h3>
+                        <div class="action-buttons">
+                            <button class="btn btn-secondary" id="deploy-aws">
+                                <span class="btn-icon">☁️</span>
+                                Deploy to AWS
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- AWS Modal -->
+                <div class="modal hidden" id="aws-modal">
+                    <div class="modal-content">
+                        <div class="modal-header">
+                            <h2>Deploy to AWS</h2>
+                            <button class="modal-close" id="aws-modal-close">✕</button>
+                        </div>
+                        <div class="modal-body">
+                            <div class="input-group">
+                                <label for="aws-region">AWS Region</label>
+                                <select id="aws-region">
+                                    <option value="us-east-1">US East (N. Virginia)</option>
+                                    <option value="us-west-2">US West (Oregon)</option>
+                                    <option value="eu-west-1">EU (Ireland)</option>
+                                    <option value="ap-northeast-1">Asia Pacific (Tokyo)</option>
+                                </select>
+                            </div>
+                            <div class="input-group">
+                                <label for="aws-instance">Instance Type</label>
+                                <select id="aws-instance">
+                                    <option value="t3.micro">t3.micro (1 vCPU, 1GB) - Free tier</option>
+                                    <option value="t3.small">t3.small (2 vCPU, 2GB)</option>
+                                    <option value="t3.medium" selected>t3.medium (2 vCPU, 4GB)</option>
+                                    <option value="t3.large">t3.large (2 vCPU, 8GB)</option>
+                                </select>
+                            </div>
+                            <div class="input-group">
+                                <label for="aws-key">SSH Key Name</label>
+                                <input type="text" id="aws-key" value="synth-endpoint-key" placeholder="your-key-name">
+                                <div class="input-hint">Must exist in your AWS account</div>
+                            </div>
+                        </div>
+                        <div class="modal-footer">
+                            <button class="btn btn-secondary" id="aws-cancel">Cancel</button>
+                            <button class="btn btn-primary" id="aws-deploy">
+                                <span class="btn-icon">🚀</span>
+                                Launch Instance
+                            </button>
+                        </div>
+                    </div>
+                </div>
             </section>
             
             <!-- History Section -->
@@ -244,8 +349,11 @@
                     <h1>Generation History</h1>
                     <p>Previously generated sessions and workflows</p>
                 </header>
+                
                 <div class="card">
-                    <p class="empty-state">No generation history yet</p>
+                    <div id="history-list">
+                        <p class="empty-state">Loading...</p>
+                    </div>
                 </div>
             </section>
             
@@ -271,6 +379,12 @@
                 <div class="card">
                     <h2>Local Models</h2>
                     <p>Ollama Status: <span id="ollama-status">Checking...</span></p>
+                </div>
+                
+                <div class="card">
+                    <h2>AWS Configuration</h2>
+                    <p>AWS CLI Status: <span id="aws-status">Checking...</span></p>
+                    <div class="input-hint">Run <code>aws configure</code> in terminal to set up</div>
                 </div>
             </section>
         </main>

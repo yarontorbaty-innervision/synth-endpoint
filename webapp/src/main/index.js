@@ -1,7 +1,9 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, exec } = require('child_process');
 const fs = require('fs');
+const https = require('https');
+const http = require('http');
 
 let mainWindow;
 
@@ -37,9 +39,28 @@ app.on('activate', () => {
     }
 });
 
-// IPC Handlers
+// ============================================
+// Utility Functions
+// ============================================
 
-// Select video file
+function getAnalyzerPath() {
+    return path.join(__dirname, '..', '..', '..', 'analyzer');
+}
+
+function getOutputPath() {
+    return path.join(__dirname, '..', '..', '..', 'output');
+}
+
+function sendProgress(type, data) {
+    if (mainWindow && mainWindow.webContents) {
+        mainWindow.webContents.send('generation-progress', { type, data });
+    }
+}
+
+// ============================================
+// File Selection Handlers
+// ============================================
+
 ipcMain.handle('select-video', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
         properties: ['openFile'],
@@ -50,7 +71,6 @@ ipcMain.handle('select-video', async () => {
     return result.filePaths[0] || null;
 });
 
-// Select output directory
 ipcMain.handle('select-output-dir', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
         properties: ['openDirectory', 'createDirectory']
@@ -58,20 +78,24 @@ ipcMain.handle('select-output-dir', async () => {
     return result.filePaths[0] || null;
 });
 
-// Get analyzer path
-function getAnalyzerPath() {
-    // Navigate from webapp to analyzer
-    return path.join(__dirname, '..', '..', '..', 'analyzer');
-}
+// ============================================
+// Session Generation
+// ============================================
 
-// Generate session
 ipcMain.handle('generate-session', async (event, options) => {
     return new Promise((resolve, reject) => {
         const analyzerPath = getAnalyzerPath();
         const venvPython = path.join(analyzerPath, 'venv', 'bin', 'python');
         
+        const timestamp = Date.now();
+        const sessionName = (options.appName || 'session').toLowerCase().replace(/[^a-z0-9]/g, '-');
+        const outputDir = path.join(getOutputPath(), `${sessionName}-${timestamp}`);
+        const outputPath = path.join(outputDir, 'workflow.json');
+        
+        // Create output directory
+        fs.mkdirSync(outputDir, { recursive: true });
+        
         let args = ['-m', 'analyzer.cli'];
-        let outputPath = options.outputPath || path.join(analyzerPath, '..', 'output', `session-${Date.now()}.json`);
         
         // Build command based on mode
         if (options.mode === 'video-only' || options.mode === 'video-extend') {
@@ -110,45 +134,342 @@ ipcMain.handle('generate-session', async (event, options) => {
         // Generate app if requested
         if (options.generateApp) {
             args.push('-g');
+            args.push('-a', path.join(outputDir, 'app'));
         }
         
         console.log('Running:', venvPython, args.join(' '));
+        sendProgress('stdout', `📂 Output directory: ${outputDir}\n`);
         
-        const process = spawn(venvPython, args, {
+        const childProcess = spawn(venvPython, args, {
             cwd: analyzerPath,
             env: { ...process.env, PYTHONUNBUFFERED: '1' }
         });
         
         let output = '';
-        let error = '';
+        let errorOutput = '';
         
-        process.stdout.on('data', (data) => {
+        childProcess.stdout.on('data', (data) => {
             const text = data.toString();
             output += text;
-            mainWindow.webContents.send('generation-progress', { type: 'stdout', data: text });
+            sendProgress('stdout', text);
         });
         
-        process.stderr.on('data', (data) => {
+        childProcess.stderr.on('data', (data) => {
             const text = data.toString();
-            error += text;
-            mainWindow.webContents.send('generation-progress', { type: 'stderr', data: text });
+            errorOutput += text;
+            sendProgress('stderr', text);
         });
         
-        process.on('close', (code) => {
+        childProcess.on('close', (code) => {
             if (code === 0) {
-                resolve({ success: true, output, outputPath });
+                resolve({ 
+                    success: true, 
+                    output, 
+                    outputPath,
+                    outputDir,
+                    appPath: options.generateApp ? path.join(outputDir, 'app') : null
+                });
             } else {
-                reject(new Error(`Process exited with code ${code}: ${error}`));
+                reject(new Error(`Process exited with code ${code}: ${errorOutput}`));
             }
         });
         
-        process.on('error', (err) => {
+        childProcess.on('error', (err) => {
             reject(err);
         });
     });
 });
 
-// Check dependencies
+// ============================================
+// Download Handlers
+// ============================================
+
+// Save workflow JSON to user-selected location
+ipcMain.handle('download-workflow', async (event, workflowPath) => {
+    const result = await dialog.showSaveDialog(mainWindow, {
+        title: 'Save Workflow JSON',
+        defaultPath: 'workflow.json',
+        filters: [
+            { name: 'JSON Files', extensions: ['json'] }
+        ]
+    });
+    
+    if (result.canceled || !result.filePath) {
+        return { success: false, canceled: true };
+    }
+    
+    try {
+        fs.copyFileSync(workflowPath, result.filePath);
+        return { success: true, path: result.filePath };
+    } catch (error) {
+        return { success: false, error: error.message };
+    }
+});
+
+// Package Electron app for distribution
+ipcMain.handle('package-app', async (event, { appPath, platform }) => {
+    return new Promise((resolve, reject) => {
+        sendProgress('stdout', `\n📦 Packaging app for ${platform}...\n`);
+        
+        // First, ensure electron-builder is available
+        const builderCheck = spawn('npx', ['--version'], { cwd: appPath });
+        
+        builderCheck.on('close', () => {
+            // Create a simple package script
+            const packageJson = path.join(appPath, 'package.json');
+            
+            if (!fs.existsSync(packageJson)) {
+                reject(new Error('No package.json found in app directory'));
+                return;
+            }
+            
+            // Read and update package.json with build config
+            const pkg = JSON.parse(fs.readFileSync(packageJson, 'utf8'));
+            pkg.build = {
+                appId: `com.innervision.synth.${pkg.name || 'app'}`,
+                productName: pkg.name || 'Synth App',
+                directories: {
+                    output: 'dist'
+                },
+                mac: {
+                    category: 'public.app-category.business',
+                    target: ['dmg', 'zip']
+                },
+                win: {
+                    target: ['nsis', 'portable']
+                }
+            };
+            
+            // Add build scripts
+            pkg.scripts = pkg.scripts || {};
+            pkg.scripts['build:mac'] = 'electron-builder --mac';
+            pkg.scripts['build:win'] = 'electron-builder --win';
+            pkg.scripts['build'] = 'electron-builder';
+            
+            // Add electron-builder as dev dependency
+            pkg.devDependencies = pkg.devDependencies || {};
+            pkg.devDependencies['electron-builder'] = '^24.0.0';
+            
+            fs.writeFileSync(packageJson, JSON.stringify(pkg, null, 2));
+            
+            sendProgress('stdout', 'Installing electron-builder...\n');
+            
+            // Install dependencies
+            const install = spawn('npm', ['install'], { cwd: appPath });
+            
+            install.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
+            install.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
+            
+            install.on('close', (installCode) => {
+                if (installCode !== 0) {
+                    reject(new Error('Failed to install dependencies'));
+                    return;
+                }
+                
+                sendProgress('stdout', `\nBuilding for ${platform}...\n`);
+                
+                // Build
+                const buildScript = platform === 'mac' ? 'build:mac' : 'build:win';
+                const build = spawn('npm', ['run', buildScript], { 
+                    cwd: appPath,
+                    env: { ...process.env }
+                });
+                
+                build.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
+                build.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
+                
+                build.on('close', (buildCode) => {
+                    if (buildCode === 0) {
+                        const distPath = path.join(appPath, 'dist');
+                        resolve({ success: true, distPath });
+                    } else {
+                        reject(new Error('Build failed'));
+                    }
+                });
+            });
+        });
+    });
+});
+
+// Open folder in Finder/Explorer
+ipcMain.handle('open-folder', async (event, folderPath) => {
+    shell.openPath(folderPath);
+    return { success: true };
+});
+
+// ============================================
+// AWS Deployment
+// ============================================
+
+ipcMain.handle('deploy-to-aws', async (event, options) => {
+    return new Promise((resolve, reject) => {
+        const { appPath, awsConfig } = options;
+        
+        sendProgress('stdout', '\n☁️  Starting AWS deployment...\n');
+        
+        // Check AWS CLI
+        const awsCheck = spawn('aws', ['--version']);
+        
+        awsCheck.on('error', () => {
+            reject(new Error('AWS CLI not installed. Please install it from https://aws.amazon.com/cli/'));
+        });
+        
+        awsCheck.on('close', (code) => {
+            if (code !== 0) {
+                reject(new Error('AWS CLI not configured. Run: aws configure'));
+                return;
+            }
+            
+            sendProgress('stdout', '✓ AWS CLI found\n');
+            
+            // Create deployment script
+            const deployScript = `#!/bin/bash
+set -e
+
+APP_PATH="${appPath}"
+INSTANCE_TYPE="${awsConfig.instanceType || 't3.medium'}"
+REGION="${awsConfig.region || 'us-east-1'}"
+KEY_NAME="${awsConfig.keyName || 'synth-endpoint-key'}"
+
+echo "Creating EC2 instance..."
+
+# Get latest Amazon Linux 2 AMI
+AMI_ID=$(aws ec2 describe-images \\
+    --owners amazon \\
+    --filters "Name=name,Values=amzn2-ami-hvm-*-x86_64-gp2" \\
+    --query 'sort_by(Images, &CreationDate)[-1].ImageId' \\
+    --output text \\
+    --region $REGION)
+
+echo "Using AMI: $AMI_ID"
+
+# Create security group if needed
+SG_ID=$(aws ec2 describe-security-groups \\
+    --filters "Name=group-name,Values=synth-endpoint-sg" \\
+    --query 'SecurityGroups[0].GroupId' \\
+    --output text \\
+    --region $REGION 2>/dev/null || echo "")
+
+if [ "$SG_ID" == "None" ] || [ -z "$SG_ID" ]; then
+    echo "Creating security group..."
+    SG_ID=$(aws ec2 create-security-group \\
+        --group-name synth-endpoint-sg \\
+        --description "Synth Endpoint Security Group" \\
+        --region $REGION \\
+        --output text)
+    
+    aws ec2 authorize-security-group-ingress \\
+        --group-id $SG_ID \\
+        --protocol tcp \\
+        --port 22 \\
+        --cidr 0.0.0.0/0 \\
+        --region $REGION
+    
+    aws ec2 authorize-security-group-ingress \\
+        --group-id $SG_ID \\
+        --protocol tcp \\
+        --port 3456 \\
+        --cidr 0.0.0.0/0 \\
+        --region $REGION
+fi
+
+echo "Security Group: $SG_ID"
+
+# Launch instance
+INSTANCE_ID=$(aws ec2 run-instances \\
+    --image-id $AMI_ID \\
+    --instance-type $INSTANCE_TYPE \\
+    --key-name $KEY_NAME \\
+    --security-group-ids $SG_ID \\
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=SynthEndpoint-$(date +%Y%m%d-%H%M%S)}]" \\
+    --region $REGION \\
+    --query 'Instances[0].InstanceId' \\
+    --output text)
+
+echo "Instance ID: $INSTANCE_ID"
+echo "Waiting for instance to be running..."
+
+aws ec2 wait instance-running --instance-ids $INSTANCE_ID --region $REGION
+
+PUBLIC_IP=$(aws ec2 describe-instances \\
+    --instance-ids $INSTANCE_ID \\
+    --query 'Reservations[0].Instances[0].PublicIpAddress' \\
+    --output text \\
+    --region $REGION)
+
+echo "Instance Public IP: $PUBLIC_IP"
+echo ""
+echo "============================================"
+echo "AWS Deployment Complete!"
+echo "============================================"
+echo "Instance ID: $INSTANCE_ID"
+echo "Public IP: $PUBLIC_IP"
+echo ""
+echo "To connect: ssh -i ~/.ssh/$KEY_NAME.pem ec2-user@$PUBLIC_IP"
+echo ""
+`;
+            
+            const scriptPath = path.join(appPath, 'deploy-aws.sh');
+            fs.writeFileSync(scriptPath, deployScript);
+            fs.chmodSync(scriptPath, '755');
+            
+            sendProgress('stdout', 'Running deployment script...\n\n');
+            
+            const deploy = spawn('bash', [scriptPath], {
+                env: { ...process.env }
+            });
+            
+            let instanceInfo = {};
+            
+            deploy.stdout.on('data', (data) => {
+                const text = data.toString();
+                sendProgress('stdout', text);
+                
+                // Parse instance info
+                if (text.includes('Instance ID:')) {
+                    const match = text.match(/Instance ID: (i-[a-z0-9]+)/);
+                    if (match) instanceInfo.instanceId = match[1];
+                }
+                if (text.includes('Public IP:')) {
+                    const match = text.match(/Public IP: ([0-9.]+)/);
+                    if (match) instanceInfo.publicIp = match[1];
+                }
+            });
+            
+            deploy.stderr.on('data', (data) => {
+                sendProgress('stderr', data.toString());
+            });
+            
+            deploy.on('close', (code) => {
+                if (code === 0) {
+                    resolve({ success: true, ...instanceInfo });
+                } else {
+                    reject(new Error('AWS deployment failed'));
+                }
+            });
+        });
+    });
+});
+
+// Get AWS configuration
+ipcMain.handle('get-aws-config', async () => {
+    return new Promise((resolve) => {
+        exec('aws configure list', (error, stdout) => {
+            if (error) {
+                resolve({ configured: false });
+                return;
+            }
+            
+            const hasAccessKey = stdout.includes('access_key') && !stdout.includes('<not set>');
+            resolve({ configured: hasAccessKey });
+        });
+    });
+});
+
+// ============================================
+// Dependency Check
+// ============================================
+
 ipcMain.handle('check-dependencies', async () => {
     const analyzerPath = getAnalyzerPath();
     const venvPath = path.join(analyzerPath, 'venv');
@@ -156,13 +477,13 @@ ipcMain.handle('check-dependencies', async () => {
     const checks = {
         venv: fs.existsSync(venvPath),
         geminiKey: !!process.env.GEMINI_API_KEY,
-        ollamaRunning: false
+        ollamaRunning: false,
+        awsConfigured: false
     };
     
     // Check Ollama
     try {
-        const http = require('http');
-        await new Promise((resolve, reject) => {
+        await new Promise((resolve) => {
             const req = http.get('http://localhost:11434/api/tags', (res) => {
                 checks.ollamaRunning = res.statusCode === 200;
                 resolve();
@@ -174,5 +495,59 @@ ipcMain.handle('check-dependencies', async () => {
         // Ollama not running
     }
     
+    // Check AWS
+    try {
+        await new Promise((resolve) => {
+            exec('aws sts get-caller-identity', (error) => {
+                checks.awsConfigured = !error;
+                resolve();
+            });
+        });
+    } catch (e) {
+        // AWS not configured
+    }
+    
     return checks;
+});
+
+// ============================================
+// Recent Sessions
+// ============================================
+
+ipcMain.handle('get-recent-sessions', async () => {
+    const outputDir = getOutputPath();
+    
+    if (!fs.existsSync(outputDir)) {
+        return [];
+    }
+    
+    const sessions = [];
+    const dirs = fs.readdirSync(outputDir, { withFileTypes: true });
+    
+    for (const dir of dirs) {
+        if (dir.isDirectory()) {
+            const workflowPath = path.join(outputDir, dir.name, 'workflow.json');
+            if (fs.existsSync(workflowPath)) {
+                try {
+                    const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
+                    const stat = fs.statSync(workflowPath);
+                    sessions.push({
+                        name: workflow.name || dir.name,
+                        path: path.join(outputDir, dir.name),
+                        workflowPath,
+                        createdAt: stat.mtime,
+                        screens: workflow.screens?.length || 0,
+                        actions: workflow.actions?.length || 0
+                    });
+                } catch (e) {
+                    // Skip invalid files
+                }
+            }
+        }
+    }
+    
+    // Sort by creation date, newest first
+    sessions.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    
+    return sessions.slice(0, 20); // Return last 20
 });

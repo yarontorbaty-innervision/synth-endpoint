@@ -1,11 +1,26 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('synth', {
+    // File selection
     selectVideo: () => ipcRenderer.invoke('select-video'),
     selectOutputDir: () => ipcRenderer.invoke('select-output-dir'),
+    
+    // Generation
     generateSession: (options) => ipcRenderer.invoke('generate-session', options),
-    checkDependencies: () => ipcRenderer.invoke('check-dependencies'),
     onProgress: (callback) => {
         ipcRenderer.on('generation-progress', (event, data) => callback(data));
-    }
+    },
+    
+    // Downloads
+    downloadWorkflow: (workflowPath) => ipcRenderer.invoke('download-workflow', workflowPath),
+    packageApp: (options) => ipcRenderer.invoke('package-app', options),
+    openFolder: (folderPath) => ipcRenderer.invoke('open-folder', folderPath),
+    
+    // AWS
+    deployToAws: (options) => ipcRenderer.invoke('deploy-to-aws', options),
+    getAwsConfig: () => ipcRenderer.invoke('get-aws-config'),
+    
+    // Status
+    checkDependencies: () => ipcRenderer.invoke('check-dependencies'),
+    getRecentSessions: () => ipcRenderer.invoke('get-recent-sessions')
 });

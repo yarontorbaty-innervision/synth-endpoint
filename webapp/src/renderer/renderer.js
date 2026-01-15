@@ -9,7 +9,8 @@ const state = {
     style: 'win2k',
     workflow: 'payment',
     videoPath: null,
-    isGenerating: false
+    isGenerating: false,
+    lastResult: null
 };
 
 // DOM Elements
@@ -22,12 +23,13 @@ const elements = {
     modeCards: document.querySelectorAll('.mode-card'),
     promptSection: document.getElementById('prompt-section'),
     videoSection: document.getElementById('video-section'),
-    extendSection: document.getElementById('extend-section'),
+    durationSection: document.getElementById('duration-section'),
     
     // Presets
     businessChips: document.querySelectorAll('#business-presets .chip'),
     styleChips: document.querySelectorAll('#style-presets .chip'),
     workflowChips: document.querySelectorAll('#workflow-presets .chip'),
+    durationBtns: document.querySelectorAll('.duration-btn'),
     
     // Form inputs
     customPrompt: document.getElementById('custom-prompt'),
@@ -51,9 +53,30 @@ const elements = {
     progressFill: document.querySelector('.progress-fill'),
     console: document.getElementById('console'),
     
+    // Results
+    resultsSection: document.getElementById('results-section'),
+    resultScreens: document.getElementById('result-screens'),
+    resultActions: document.getElementById('result-actions'),
+    resultDuration: document.getElementById('result-duration'),
+    downloadJson: document.getElementById('download-json'),
+    openFolder: document.getElementById('open-folder'),
+    packageMac: document.getElementById('package-mac'),
+    packageWin: document.getElementById('package-win'),
+    deployAws: document.getElementById('deploy-aws'),
+    
+    // AWS Modal
+    awsModal: document.getElementById('aws-modal'),
+    awsModalClose: document.getElementById('aws-modal-close'),
+    awsCancel: document.getElementById('aws-cancel'),
+    awsDeploy: document.getElementById('aws-deploy'),
+    awsRegion: document.getElementById('aws-region'),
+    awsInstance: document.getElementById('aws-instance'),
+    awsKey: document.getElementById('aws-key'),
+    
     // Status
     status: document.getElementById('status'),
-    statusText: document.querySelector('.status-text')
+    statusText: document.querySelector('.status-text'),
+    historyList: document.getElementById('history-list')
 };
 
 // ============================================
@@ -71,6 +94,11 @@ elements.navItems.forEach(item => {
         // Update sections
         elements.sections.forEach(s => s.classList.remove('active'));
         document.getElementById(`section-${section}`).classList.add('active');
+        
+        // Load history if needed
+        if (section === 'history') {
+            loadHistory();
+        }
     });
 });
 
@@ -90,7 +118,6 @@ elements.modeCards.forEach(card => {
         // Show/hide sections based on mode
         elements.promptSection.classList.toggle('hidden', mode === 'video-only');
         elements.videoSection.classList.toggle('hidden', mode === 'prompt-only');
-        elements.extendSection.classList.toggle('hidden', mode !== 'video-extend');
     });
 });
 
@@ -125,6 +152,23 @@ function updatePromptFromPresets() {
 
 // Initialize prompt
 updatePromptFromPresets();
+
+// Duration preset buttons
+elements.durationBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+        elements.durationBtns.forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        elements.duration.value = btn.dataset.hours;
+    });
+});
+
+// Sync duration input with buttons
+elements.duration.addEventListener('change', () => {
+    const val = parseFloat(elements.duration.value);
+    elements.durationBtns.forEach(btn => {
+        btn.classList.toggle('active', parseFloat(btn.dataset.hours) === val);
+    });
+});
 
 // ============================================
 // Video Selection
@@ -201,10 +245,12 @@ elements.generateBtn.addEventListener('click', async () => {
     elements.generateBtn.disabled = true;
     elements.generateBtn.innerHTML = '<span class="btn-icon">◌</span> Generating...';
     
-    // Show progress
+    // Show progress, hide results
     elements.progressSection.classList.remove('hidden');
+    elements.resultsSection.classList.add('hidden');
     elements.console.innerHTML = '';
     elements.progressFill.classList.add('indeterminate');
+    elements.progressFill.style.width = '0%';
     
     try {
         const options = {
@@ -223,12 +269,17 @@ elements.generateBtn.addEventListener('click', async () => {
         
         appendToConsole('Starting generation...', 'stdout');
         appendToConsole(`Mode: ${options.mode}`, 'stdout');
+        appendToConsole(`Duration: ${options.duration} hours`, 'stdout');
         appendToConsole(`Provider: ${options.provider}`, 'stdout');
         
         const result = await window.synth.generateSession(options);
         
         appendToConsole('\n✅ Generation complete!', 'stdout');
         appendToConsole(`Output: ${result.outputPath}`, 'stdout');
+        
+        // Store result and show results section
+        state.lastResult = result;
+        showResults(result);
         
     } catch (error) {
         appendToConsole(`\n❌ Error: ${error.message}`, 'stderr');
@@ -241,6 +292,20 @@ elements.generateBtn.addEventListener('click', async () => {
     }
 });
 
+function showResults(result) {
+    elements.resultsSection.classList.remove('hidden');
+    
+    // Try to read workflow for stats
+    try {
+        // Stats will be populated from output
+        elements.resultScreens.textContent = '-';
+        elements.resultActions.textContent = '-';
+        elements.resultDuration.textContent = `${elements.duration.value}h`;
+    } catch (e) {
+        console.error('Could not read workflow stats:', e);
+    }
+}
+
 // Progress updates
 window.synth.onProgress((data) => {
     appendToConsole(data.data, data.type);
@@ -252,6 +317,183 @@ function appendToConsole(text, type = 'stdout') {
     line.textContent = text;
     elements.console.appendChild(line);
     elements.console.scrollTop = elements.console.scrollHeight;
+}
+
+// ============================================
+// Download & Package Actions
+// ============================================
+
+elements.downloadJson.addEventListener('click', async () => {
+    if (!state.lastResult?.outputPath) return;
+    
+    const result = await window.synth.downloadWorkflow(state.lastResult.outputPath);
+    if (result.success) {
+        appendToConsole(`\n📄 Saved workflow to: ${result.path}`, 'stdout');
+    } else if (!result.canceled) {
+        appendToConsole(`\n❌ Failed to save: ${result.error}`, 'stderr');
+    }
+});
+
+elements.openFolder.addEventListener('click', async () => {
+    if (!state.lastResult?.outputDir) return;
+    await window.synth.openFolder(state.lastResult.outputDir);
+});
+
+elements.packageMac.addEventListener('click', async () => {
+    if (!state.lastResult?.appPath) {
+        alert('No app was generated. Enable "Generate Electron app" option.');
+        return;
+    }
+    
+    elements.packageMac.disabled = true;
+    elements.packageMac.innerHTML = '<span class="btn-icon">◌</span> Building...';
+    
+    try {
+        const result = await window.synth.packageApp({
+            appPath: state.lastResult.appPath,
+            platform: 'mac'
+        });
+        
+        if (result.success) {
+            appendToConsole(`\n🍎 macOS build complete: ${result.distPath}`, 'stdout');
+            await window.synth.openFolder(result.distPath);
+        }
+    } catch (error) {
+        appendToConsole(`\n❌ macOS build failed: ${error.message}`, 'stderr');
+    } finally {
+        elements.packageMac.disabled = false;
+        elements.packageMac.innerHTML = '<span class="btn-icon">🍎</span> Build for macOS';
+    }
+});
+
+elements.packageWin.addEventListener('click', async () => {
+    if (!state.lastResult?.appPath) {
+        alert('No app was generated. Enable "Generate Electron app" option.');
+        return;
+    }
+    
+    elements.packageWin.disabled = true;
+    elements.packageWin.innerHTML = '<span class="btn-icon">◌</span> Building...';
+    
+    try {
+        const result = await window.synth.packageApp({
+            appPath: state.lastResult.appPath,
+            platform: 'win'
+        });
+        
+        if (result.success) {
+            appendToConsole(`\n🪟 Windows build complete: ${result.distPath}`, 'stdout');
+            await window.synth.openFolder(result.distPath);
+        }
+    } catch (error) {
+        appendToConsole(`\n❌ Windows build failed: ${error.message}`, 'stderr');
+    } finally {
+        elements.packageWin.disabled = false;
+        elements.packageWin.innerHTML = '<span class="btn-icon">🪟</span> Build for Windows';
+    }
+});
+
+// ============================================
+// AWS Deployment
+// ============================================
+
+elements.deployAws.addEventListener('click', () => {
+    if (!state.lastResult?.appPath) {
+        alert('No app was generated. Enable "Generate Electron app" option.');
+        return;
+    }
+    elements.awsModal.classList.remove('hidden');
+});
+
+elements.awsModalClose.addEventListener('click', () => {
+    elements.awsModal.classList.add('hidden');
+});
+
+elements.awsCancel.addEventListener('click', () => {
+    elements.awsModal.classList.add('hidden');
+});
+
+elements.awsModal.addEventListener('click', (e) => {
+    if (e.target === elements.awsModal) {
+        elements.awsModal.classList.add('hidden');
+    }
+});
+
+elements.awsDeploy.addEventListener('click', async () => {
+    elements.awsModal.classList.add('hidden');
+    
+    elements.deployAws.disabled = true;
+    elements.deployAws.innerHTML = '<span class="btn-icon">◌</span> Deploying...';
+    
+    try {
+        const result = await window.synth.deployToAws({
+            appPath: state.lastResult.appPath,
+            awsConfig: {
+                region: elements.awsRegion.value,
+                instanceType: elements.awsInstance.value,
+                keyName: elements.awsKey.value
+            }
+        });
+        
+        if (result.success) {
+            appendToConsole(`\n☁️ AWS deployment complete!`, 'stdout');
+            appendToConsole(`Instance ID: ${result.instanceId}`, 'stdout');
+            appendToConsole(`Public IP: ${result.publicIp}`, 'stdout');
+        }
+    } catch (error) {
+        appendToConsole(`\n❌ AWS deployment failed: ${error.message}`, 'stderr');
+    } finally {
+        elements.deployAws.disabled = false;
+        elements.deployAws.innerHTML = '<span class="btn-icon">☁️</span> Deploy to AWS';
+    }
+});
+
+// ============================================
+// History
+// ============================================
+
+async function loadHistory() {
+    try {
+        const sessions = await window.synth.getRecentSessions();
+        
+        if (sessions.length === 0) {
+            elements.historyList.innerHTML = '<p class="empty-state">No generation history yet</p>';
+            return;
+        }
+        
+        elements.historyList.innerHTML = sessions.map(session => `
+            <div class="history-item" data-path="${session.path}" data-workflow="${session.workflowPath}">
+                <div class="history-info">
+                    <div class="history-name">${session.name}</div>
+                    <div class="history-meta">
+                        ${session.screens} screens · ${session.actions} actions · 
+                        ${new Date(session.createdAt).toLocaleDateString()}
+                    </div>
+                </div>
+                <div class="history-actions">
+                    <button class="history-btn" data-action="open">📂 Open</button>
+                    <button class="history-btn" data-action="download">📄 JSON</button>
+                </div>
+            </div>
+        `).join('');
+        
+        // Add event listeners
+        elements.historyList.querySelectorAll('.history-btn').forEach(btn => {
+            btn.addEventListener('click', async (e) => {
+                const item = e.target.closest('.history-item');
+                const action = e.target.dataset.action;
+                
+                if (action === 'open') {
+                    await window.synth.openFolder(item.dataset.path);
+                } else if (action === 'download') {
+                    await window.synth.downloadWorkflow(item.dataset.workflow);
+                }
+            });
+        });
+        
+    } catch (error) {
+        elements.historyList.innerHTML = '<p class="empty-state">Failed to load history</p>';
+    }
 }
 
 // ============================================
@@ -282,6 +524,11 @@ async function checkDependencies() {
             ollamaStatus.textContent = deps.ollamaRunning ? '✅ Running' : '❌ Not running';
         }
         
+        const awsStatus = document.getElementById('aws-status');
+        if (awsStatus) {
+            awsStatus.textContent = deps.awsConfigured ? '✅ Configured' : '⚠️ Not configured';
+        }
+        
     } catch (error) {
         elements.status.className = 'status-indicator error';
         elements.statusText.textContent = 'Error';
@@ -307,6 +554,11 @@ document.addEventListener('keydown', (e) => {
         e.preventDefault();
         const index = parseInt(e.key) - 1;
         elements.modeCards[index]?.click();
+    }
+    
+    // Escape to close modal
+    if (e.key === 'Escape') {
+        elements.awsModal.classList.add('hidden');
     }
 });
 
