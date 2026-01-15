@@ -102,6 +102,8 @@ start_app() {
 }
 
 build_app() {
+    local platform="${1:-auto}"
+    
     echo -e "${YELLOW}📦 Building Synth Endpoint Studio...${NC}"
     
     cd "$WEBAPP_DIR"
@@ -111,20 +113,47 @@ build_app() {
         npm install
     fi
     
-    # Build for current platform
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        echo "   Building for macOS..."
-        npm run build:mac 2>/dev/null || npx electron-builder --mac
-    elif [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "win32" ]]; then
-        echo "   Building for Windows..."
-        npm run build:win 2>/dev/null || npx electron-builder --win
-    else
-        echo "   Building for Linux..."
-        npm run build:linux 2>/dev/null || npx electron-builder --linux
+    # Ensure electron-builder is available
+    if ! npm list electron-builder &>/dev/null; then
+        echo "   Installing electron-builder..."
+        npm install --save-dev electron-builder
     fi
     
+    case "$platform" in
+        mac)
+            echo "   Building for macOS..."
+            npx electron-builder --mac
+            ;;
+        win)
+            echo "   Building for Windows..."
+            npx electron-builder --win
+            ;;
+        all)
+            echo "   Building for macOS..."
+            npx electron-builder --mac
+            echo ""
+            echo "   Building for Windows..."
+            npx electron-builder --win
+            ;;
+        auto|*)
+            # Build for current platform
+            if [[ "$OSTYPE" == "darwin"* ]]; then
+                echo "   Building for macOS..."
+                npx electron-builder --mac
+            elif [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "win32" ]]; then
+                echo "   Building for Windows..."
+                npx electron-builder --win
+            else
+                echo "   Building for Linux..."
+                npx electron-builder --linux
+            fi
+            ;;
+    esac
+    
+    echo ""
     echo -e "${GREEN}✓ Build complete!${NC}"
     echo "   Output: $WEBAPP_DIR/dist/"
+    ls -la "$WEBAPP_DIR/dist/" 2>/dev/null | grep -E '\.(dmg|zip|exe|AppImage)$' | awk '{print "   - " $NF}'
 }
 
 clean_install() {
@@ -156,7 +185,25 @@ case "${1:-}" in
         check_dependencies
         setup_python_venv
         setup_webapp
-        build_app
+        build_app "auto"
+        ;;
+    --build-all)
+        check_dependencies
+        setup_python_venv
+        setup_webapp
+        build_app "all"
+        ;;
+    --build-mac)
+        check_dependencies
+        setup_python_venv
+        setup_webapp
+        build_app "mac"
+        ;;
+    --build-win)
+        check_dependencies
+        setup_python_venv
+        setup_webapp
+        build_app "win"
         ;;
     --clean)
         check_dependencies
@@ -166,10 +213,16 @@ case "${1:-}" in
         echo "Usage: $0 [option]"
         echo ""
         echo "Options:"
-        echo "  (none)    Start Synth Endpoint Studio"
-        echo "  --build   Build packaged app for distribution"
-        echo "  --clean   Clean and reinstall all dependencies"
-        echo "  --help    Show this help message"
+        echo "  (none)        Start Synth Endpoint Studio"
+        echo "  --build       Build for current platform"
+        echo "  --build-all   Build for macOS + Windows"
+        echo "  --build-mac   Build for macOS only"
+        echo "  --build-win   Build for Windows only"
+        echo "  --clean       Clean and reinstall all dependencies"
+        echo "  --help        Show this help message"
+        echo ""
+        echo "Note: Cross-compilation from macOS to Windows works."
+        echo "      Cross-compilation from Windows to macOS does NOT work."
         echo ""
         ;;
     *)
