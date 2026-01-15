@@ -97,6 +97,9 @@ ipcMain.handle('generate-session', async (event, options) => {
         
         let args = ['-m', 'analyzer.cli'];
         
+        // Create frames directory for video modes
+        const framesDir = path.join(outputDir, 'frames');
+        
         // Build command based on mode
         if (options.mode === 'video-only' || options.mode === 'video-extend') {
             if (options.mode === 'video-extend') {
@@ -109,6 +112,17 @@ ipcMain.handle('generate-session', async (event, options) => {
                 args.push('analyze-vlm');
                 args.push('-i', options.videoPath);
                 args.push('-o', outputPath);
+            }
+            
+            // Add FPS option
+            if (options.videoFps) {
+                args.push('--fps', String(options.videoFps));
+            }
+            
+            // Save frames if requested
+            if (options.saveFrames) {
+                fs.mkdirSync(framesDir, { recursive: true });
+                args.push('--save-frames', framesDir);
             }
             
             if (options.provider) {
@@ -172,7 +186,8 @@ ipcMain.handle('generate-session', async (event, options) => {
                     output, 
                     outputPath,
                     outputDir,
-                    appPath: options.generateApp ? path.join(outputDir, 'app') : null
+                    appPath: options.generateApp ? path.join(outputDir, 'app') : null,
+                    framesPath: options.saveFrames ? framesDir : null
                 });
             } else {
                 reject(new Error(`Process exited with code ${code}: ${errorOutput}`));

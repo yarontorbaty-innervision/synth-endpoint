@@ -258,6 +258,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const provider = options.provider || 'local';
   const distractions = options.distractions || false;
   const distractionFreq = options.distractionFreq || 0.2;
+  const cleanup = options.cleanup !== false;  // Default true
   const os = require('os');
   
   // Get workflow - need to copy to temp because ASAR files can't be read by external processes
@@ -310,6 +311,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       args.push('--distractions');
       args.push('--distraction-freq', String(distractionFreq));
     }}
+    if (cleanup) args.push('--cleanup');
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
@@ -323,6 +325,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       args.push('--distractions');
       args.push('--distraction-freq', String(distractionFreq));
     }}
+    if (cleanup) args.push('--cleanup');
   }}
   
   console.log('Starting orchestrator:', cmd, args.join(' '));
@@ -413,6 +416,7 @@ app.on('window-all-closed', () => {{
       <option value="local">Local</option>
       <option value="gemini">Gemini</option>
     </select>
+    <label id="cleanup-label"><input type="checkbox" id="cleanup-cb" checked> 🧹 Cleanup</label>
     <span id="status">Ready</span>
   </div>
   <script src="renderer.js"></script>
@@ -501,17 +505,19 @@ playBtn?.addEventListener('click', async () => {{
   const distractCb = document.getElementById('distract-cb');
   const distractFreq = document.getElementById('distract-freq');
   const providerSelect = document.getElementById('provider-select');
+  const cleanupCb = document.getElementById('cleanup-cb');
   const verify = verifyCb ? verifyCb.checked : false;
   const distractions = distractCb ? distractCb.checked : false;
   const distractionFreq = distractFreq ? parseFloat(distractFreq.value) : 0.2;
   const provider = providerSelect ? providerSelect.value : 'local';
+  const cleanup = cleanupCb ? cleanupCb.checked : true;
   let status = 'Running';
   if (verify) status += ' + Verify';
   if (distractions) status += ' + Distractions';
   statusEl.textContent = status + '...';
   statusEl.className = 'running';
   const result = await ipcRenderer.invoke('start-orchestrator', {{ 
-    speed: 0.8, verify, provider, distractions, distractionFreq 
+    speed: 0.8, verify, provider, distractions, distractionFreq, cleanup 
   }});
   if (!result.success) {{
     statusEl.textContent = 'Error: ' + result.error;
@@ -630,9 +636,9 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
 #reset-btn { background: #3b82f6; color: white; }
 #reset-btn:hover { background: #2563eb; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
-#verify-label, #distract-label { font-size: 13px; color: #888; display: flex; align-items: center; gap: 4px; cursor: pointer; }
-#verify-label:hover, #distract-label:hover { color: #fff; }
-#verify-cb, #distract-cb { cursor: pointer; }
+#verify-label, #distract-label, #cleanup-label { font-size: 13px; color: #888; display: flex; align-items: center; gap: 4px; cursor: pointer; }
+#verify-label:hover, #distract-label:hover, #cleanup-label:hover { color: #fff; }
+#verify-cb, #distract-cb, #cleanup-cb { cursor: pointer; }
 #provider-select, #distract-freq { padding: 4px 8px; font-size: 12px; background: #333; color: #fff; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
 #provider-select:hover, #distract-freq:hover { border-color: #888; }
 #distract-freq { width: 60px; }

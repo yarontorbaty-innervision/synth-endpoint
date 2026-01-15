@@ -168,6 +168,28 @@
                         <span class="file-name"></span>
                         <button class="file-remove">✕</button>
                     </div>
+                    
+                    <div class="input-row" id="video-options" style="margin-top: 16px;">
+                        <div class="input-group">
+                            <label for="video-fps">Frame Extraction Rate (FPS)</label>
+                            <select id="video-fps">
+                                <option value="0.2">1 frame / 5 seconds</option>
+                                <option value="0.5">1 frame / 2 seconds</option>
+                                <option value="1" selected>1 FPS (recommended)</option>
+                                <option value="2">2 FPS</option>
+                                <option value="5">5 FPS</option>
+                                <option value="10">10 FPS (slow)</option>
+                            </select>
+                            <div class="input-hint">Higher FPS = more detail, longer processing</div>
+                        </div>
+                        <div class="input-group">
+                            <label class="checkbox">
+                                <input type="checkbox" id="save-frames" checked>
+                                <span class="checkmark"></span>
+                                Save extracted frames as artifacts
+                            </label>
+                        </div>
+                    </div>
                 </div>
                 
                 <!-- Session Duration (for all modes) -->

@@ -191,8 +191,20 @@ def validate(workflow: Path):
 @click.option(
     "--frame-interval", "-f",
     type=float,
-    default=2.0,
-    help="Interval between frames to analyze (seconds)"
+    default=None,
+    help="Interval between frames to analyze (seconds). Ignored if --fps is set."
+)
+@click.option(
+    "--fps",
+    type=float,
+    default=1.0,
+    help="Frames per second to extract (default: 1 FPS)"
+)
+@click.option(
+    "--save-frames",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Directory to save extracted frames as artifacts"
 )
 @click.option(
     "--verbose", "-v",
@@ -205,7 +217,9 @@ def analyze_vlm(
     provider: str,
     model: Optional[str],
     api_key: Optional[str],
-    frame_interval: float,
+    frame_interval: Optional[float],
+    fps: float,
+    save_frames: Optional[Path],
     verbose: bool
 ):
     """Analyze a video using Vision Language Models (VLM)."""
@@ -254,11 +268,26 @@ def analyze_vlm(
         click.echo(f"   Using Gemini: {model}")
         config = VLMConfig.gemini(api_key, model)
     
-    # Extract frames
-    click.echo(f"\n📽️  Extracting frames (every {frame_interval}s)...")
-    extractor = FrameExtractor(FrameExtractionConfig(interval=frame_interval))
+    # Extract frames - FPS takes precedence over interval
+    if frame_interval is not None:
+        config = FrameExtractionConfig(interval=frame_interval)
+        click.echo(f"\n📽️  Extracting frames (every {frame_interval}s)...")
+    else:
+        config = FrameExtractionConfig(fps=fps)
+        click.echo(f"\n📽️  Extracting frames at {fps} FPS...")
+    
+    extractor = FrameExtractor(config)
     frames = extractor.extract(input)
     click.echo(f"   Extracted {len(frames)} frames")
+    
+    # Save frames if requested
+    if save_frames:
+        save_frames.mkdir(parents=True, exist_ok=True)
+        click.echo(f"\n💾 Saving frames to: {save_frames}")
+        for i, frame in enumerate(frames):
+            frame_path = save_frames / f"frame_{i:04d}.jpg"
+            frame.image.save(frame_path, quality=85)
+        click.echo(f"   Saved {len(frames)} frames")
     
     # Run VLM analysis
     click.echo(f"\n🧠 Running VLM analysis...")

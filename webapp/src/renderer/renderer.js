@@ -9,6 +9,8 @@ const state = {
     style: 'win2k',
     workflow: 'payment',
     videoPath: null,
+    videoFps: 1,
+    saveFrames: true,
     isGenerating: false,
     lastResult: null
 };
@@ -46,6 +48,8 @@ const elements = {
     videoDrop: document.getElementById('video-drop'),
     videoInput: document.getElementById('video-input'),
     selectedVideo: document.getElementById('selected-video'),
+    videoFps: document.getElementById('video-fps'),
+    saveFrames: document.getElementById('save-frames'),
     
     // Actions
     generateBtn: document.getElementById('generate-btn'),
@@ -214,6 +218,15 @@ elements.selectedVideo.querySelector('.file-remove').addEventListener('click', (
     elements.selectedVideo.classList.add('hidden');
 });
 
+// Video FPS and save frames
+elements.videoFps?.addEventListener('change', () => {
+    state.videoFps = parseFloat(elements.videoFps.value);
+});
+
+elements.saveFrames?.addEventListener('change', () => {
+    state.saveFrames = elements.saveFrames.checked;
+});
+
 // ============================================
 // Range Slider Value Display
 // ============================================
@@ -261,6 +274,8 @@ elements.generateBtn.addEventListener('click', async () => {
             llmStructure: elements.llmStructure.checked,
             softwareStyle: state.style,  // Pass the selected UI style
             videoPath: state.videoPath,
+            videoFps: state.videoFps,
+            saveFrames: state.saveFrames,
             duration: parseFloat(elements.duration.value),
             variation: parseInt(elements.variation.value) / 100,
             provider: elements.provider.value,
