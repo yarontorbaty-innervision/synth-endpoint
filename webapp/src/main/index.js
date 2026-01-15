@@ -230,7 +230,11 @@ ipcMain.handle('generate-session', async (event, options) => {
         
         const childProcess = spawn(pythonPath, args, {
             cwd: analyzerPath,
-            env: { ...process.env, PYTHONUNBUFFERED: '1' }
+            env: { 
+                ...process.env, 
+                PYTHONUNBUFFERED: '1',
+                PYTHONPATH: analyzerPath  // Add analyzer to Python path
+            }
         });
         
         let output = '';

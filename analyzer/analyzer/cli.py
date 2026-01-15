@@ -211,6 +211,17 @@ def validate(workflow: Path):
     is_flag=True,
     help="Enable verbose output"
 )
+@click.option(
+    "--generate-app", "-g",
+    is_flag=True,
+    help="Also generate an Electron app from the workflow"
+)
+@click.option(
+    "--app-output", "-a",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Output directory for generated app"
+)
 def analyze_vlm(
     input: Path,
     output: Path,
@@ -220,7 +231,9 @@ def analyze_vlm(
     frame_interval: Optional[float],
     fps: float,
     save_frames: Optional[Path],
-    verbose: bool
+    verbose: bool,
+    generate_app: bool,
+    app_output: Optional[Path]
 ):
     """Analyze a video using Vision Language Models (VLM)."""
     from analyzer.vlm import VLMClient, VLMConfig, VLMAnalyzer
@@ -303,6 +316,26 @@ def analyze_vlm(
     click.echo(f"\n✅ Workflow exported to: {output}")
     click.echo(f"   - {len(workflow.screens)} screens detected")
     click.echo(f"   - {len(workflow.actions)} actions captured")
+    
+    # Generate Electron app if requested
+    if generate_app:
+        from analyzer.generator import generate_electron_app
+        
+        if app_output is None:
+            # Default to sibling directory of output
+            app_output = output.parent / "app"
+        
+        click.echo(f"\n🏗️  Generating Electron app...")
+        try:
+            generate_electron_app(
+                workflow_path=output,
+                output_dir=app_output,
+                install_deps=True,
+                bundle_orchestrator=True
+            )
+            click.echo(f"✅ App generated at: {app_output}")
+        except Exception as e:
+            click.echo(f"⚠️  App generation failed: {e}", err=True)
 
 
 @main.command()
