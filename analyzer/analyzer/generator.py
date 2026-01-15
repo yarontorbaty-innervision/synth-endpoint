@@ -69,6 +69,7 @@ class PythonAppGenerator:
         self._write_renderer_js()
         self._write_styles_css()
         self._write_workflow_json()
+        self._write_orchestrator()
         
     def _create_dirs(self) -> None:
         (self.output_dir / "src" / "main").mkdir(parents=True, exist_ok=True)
@@ -109,11 +110,14 @@ class PythonAppGenerator:
                        (self.workflow["screens"][0]["id"] if self.workflow.get("screens") else "screen_1")
         
         code = f'''const {{ app, BrowserWindow, ipcMain }} = require('electron');
+const {{ spawn }} = require('child_process');
 const path = require('path');
 const http = require('http');
+const fs = require('fs');
 
 let mainWindow;
 let controlServer;
+let orchestratorProcess = null;
 let currentScreen = '{start_screen}';
 const pendingResponses = new Map();
 let responseId = 0;
@@ -179,8 +183,69 @@ ipcMain.on('elements-response', (event, id, elements) => {{
 }});
 ipcMain.on('screen-changed', (event, screenId) => {{ currentScreen = screenId; }});
 
+// Orchestrator launch handler
+ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
+  if (orchestratorProcess) {{
+    return {{ success: false, error: 'Orchestrator already running' }};
+  }}
+  
+  const speed = options.speed || 1.0;
+  const workflowPath = path.join(__dirname, '../renderer/workflow.json');
+  
+  // Try bundled executable first, then fall back to Python
+  const orchestratorDir = path.join(__dirname, '../../orchestrator');
+  const bundledExe = process.platform === 'win32' 
+    ? path.join(orchestratorDir, 'orchestrator.exe')
+    : path.join(orchestratorDir, 'orchestrator');
+  
+  let cmd, args;
+  if (fs.existsSync(bundledExe)) {{
+    cmd = bundledExe;
+    args = ['--workflow', workflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
+  }} else {{
+    // Fall back to Python script
+    const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
+    cmd = 'python3';
+    args = [pythonScript, '--workflow', workflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
+  }}
+  
+  try {{
+    orchestratorProcess = spawn(cmd, args, {{ stdio: 'pipe' }});
+    
+    orchestratorProcess.stdout.on('data', (data) => {{
+      mainWindow.webContents.send('orchestrator-output', data.toString());
+    }});
+    
+    orchestratorProcess.stderr.on('data', (data) => {{
+      mainWindow.webContents.send('orchestrator-output', data.toString());
+    }});
+    
+    orchestratorProcess.on('close', (code) => {{
+      orchestratorProcess = null;
+      mainWindow.webContents.send('orchestrator-stopped', code);
+    }});
+    
+    return {{ success: true }};
+  }} catch (err) {{
+    return {{ success: false, error: err.message }};
+  }}
+}});
+
+ipcMain.handle('stop-orchestrator', async () => {{
+  if (orchestratorProcess) {{
+    orchestratorProcess.kill();
+    orchestratorProcess = null;
+    return {{ success: true }};
+  }}
+  return {{ success: false, error: 'Not running' }};
+}});
+
 app.whenReady().then(createWindow);
-app.on('window-all-closed', () => {{ if (controlServer) controlServer.close(); if (process.platform !== 'darwin') app.quit(); }});
+app.on('window-all-closed', () => {{ 
+  if (orchestratorProcess) orchestratorProcess.kill();
+  if (controlServer) controlServer.close(); 
+  if (process.platform !== 'darwin') app.quit(); 
+}});
 '''
         (self.output_dir / "src" / "main" / "index.js").write_text(code)
         
@@ -195,6 +260,12 @@ app.on('window-all-closed', () => {{ if (controlServer) controlServer.close(); i
 </head>
 <body>
   <div id="app"></div>
+  <div id="control-panel">
+    <button id="play-btn" title="Start automated playback">▶ Play</button>
+    <button id="stop-btn" title="Stop playback" disabled>■ Stop</button>
+    <button id="reset-btn" title="Reset to first screen">↺ Reset</button>
+    <span id="status">Ready</span>
+  </div>
   <script src="renderer.js"></script>
 </body>
 </html>'''
@@ -268,6 +339,44 @@ ipcRenderer.on('highlight-element', (e, elemId) => {{
   if (el) {{ el.classList.add('highlighted'); setTimeout(() => el.classList.remove('highlighted'), 500); }}
 }});
 
+// Control panel
+const playBtn = document.getElementById('play-btn');
+const stopBtn = document.getElementById('stop-btn');
+const resetBtn = document.getElementById('reset-btn');
+const statusEl = document.getElementById('status');
+
+playBtn?.addEventListener('click', async () => {{
+  playBtn.disabled = true;
+  stopBtn.disabled = false;
+  statusEl.textContent = 'Running...';
+  statusEl.className = 'running';
+  const result = await ipcRenderer.invoke('start-orchestrator', {{ speed: 0.8 }});
+  if (!result.success) {{
+    statusEl.textContent = 'Error: ' + result.error;
+    statusEl.className = 'error';
+    playBtn.disabled = false;
+    stopBtn.disabled = true;
+  }}
+}});
+
+stopBtn?.addEventListener('click', async () => {{
+  await ipcRenderer.invoke('stop-orchestrator');
+  statusEl.textContent = 'Stopped';
+  statusEl.className = '';
+  playBtn.disabled = false;
+  stopBtn.disabled = true;
+}});
+
+resetBtn?.addEventListener('click', () => renderScreen('{start_screen}'));
+
+ipcRenderer.on('orchestrator-output', (e, text) => console.log('[Orchestrator]', text));
+ipcRenderer.on('orchestrator-stopped', (e, code) => {{
+  statusEl.textContent = code === 0 ? 'Complete!' : 'Stopped (code ' + code + ')';
+  statusEl.className = code === 0 ? 'complete' : '';
+  playBtn.disabled = false;
+  stopBtn.disabled = true;
+}});
+
 document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId));
 '''
         (self.output_dir / "src" / "renderer" / "renderer.js").write_text(code)
@@ -325,7 +434,37 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
     def _write_styles_css(self) -> None:
         style = self.workflow.get("style", "").lower()
         css = self._get_style_css(style)
+        css += self._get_control_panel_css()
         (self.output_dir / "src" / "renderer" / "styles.css").write_text(css)
+    
+    def _get_control_panel_css(self) -> str:
+        """CSS for the playback control panel."""
+        return '''
+/* Control Panel */
+#control-panel {
+  position: fixed; bottom: 0; left: 0; right: 0;
+  background: rgba(0,0,0,0.9); padding: 12px 20px;
+  display: flex; align-items: center; gap: 12px;
+  border-top: 1px solid rgba(255,255,255,0.1);
+  z-index: 9999;
+}
+#control-panel button {
+  padding: 8px 16px; font-size: 13px; font-weight: 500;
+  border: none; border-radius: 6px; cursor: pointer;
+  transition: all 0.15s;
+}
+#play-btn { background: #22c55e; color: white; }
+#play-btn:hover:not(:disabled) { background: #16a34a; }
+#stop-btn { background: #ef4444; color: white; }
+#stop-btn:hover:not(:disabled) { background: #dc2626; }
+#reset-btn { background: #3b82f6; color: white; }
+#reset-btn:hover { background: #2563eb; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+#status { margin-left: auto; font-size: 13px; color: #888; }
+#status.running { color: #22c55e; }
+#status.complete { color: #22c55e; font-weight: bold; }
+#status.error { color: #ef4444; }
+'''
     
     def _get_style_css(self, style: str) -> str:
         """Get CSS based on workflow style preference."""
