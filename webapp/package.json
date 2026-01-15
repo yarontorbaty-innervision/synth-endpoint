@@ -5,12 +5,38 @@
   "main": "src/main/index.js",
   "scripts": {
     "start": "electron .",
-    "dev": "NODE_ENV=development electron ."
+    "dev": "NODE_ENV=development electron .",
+    "build": "electron-builder",
+    "build:mac": "electron-builder --mac",
+    "build:win": "electron-builder --win",
+    "build:linux": "electron-builder --linux"
   },
-  "dependencies": {
-    "electron": "^28.0.0"
+  "dependencies": {},
+  "devDependencies": {
+    "electron": "^28.0.0",
+    "electron-builder": "^24.0.0"
   },
-  "devDependencies": {},
+  "build": {
+    "appId": "com.innervision.synth-endpoint-studio",
+    "productName": "Synth Endpoint Studio",
+    "directories": {
+      "output": "dist"
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": ["dmg", "zip"]
+    },
+    "win": {
+      "target": ["nsis", "portable"]
+    },
+    "linux": {
+      "target": ["AppImage", "deb"]
+    },
+    "files": [
+      "src/**/*",
+      "node_modules/**/*"
+    ]
+  },
   "author": "Innervision",
   "license": "MIT"
 }
