@@ -74,6 +74,7 @@ export class ElectronAppGenerator {
     this.generateRendererJs();
     this.generateStylesCss();
     this.generateWorkflowJson();
+    this.copyOrchestratorFiles();
     
     console.log(`✅ App generated in: ${this.outputDir}`);
   }
@@ -84,6 +85,7 @@ export class ElectronAppGenerator {
       path.join(this.outputDir, 'src'),
       path.join(this.outputDir, 'src', 'main'),
       path.join(this.outputDir, 'src', 'renderer'),
+      path.join(this.outputDir, 'orchestrator'),
     ];
     
     for (const dir of dirs) {
@@ -123,9 +125,11 @@ export class ElectronAppGenerator {
     const code = `const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const http = require('http');
+const { spawn } = require('child_process');
 
 let mainWindow;
 let controlServer;
+let orchestratorProcess = null;
 let currentScreen = '${this.workflow.start_screen_id || this.workflow.screens[0]?.id || 'screen_1'}';
 
 const pendingResponses = new Map();
@@ -147,6 +151,66 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   startControlServer();
 }
+
+// Start Python orchestrator for real mouse/keyboard playback
+ipcMain.on('start-playback', (event, options) => {
+  if (orchestratorProcess) {
+    mainWindow.webContents.send('playback-status', { status: 'error', message: 'Playback already running' });
+    return;
+  }
+  
+  const workflowPath = path.join(__dirname, '../renderer/workflow.json');
+  const pythonPath = options.pythonPath || 'python3';
+  const orchestratorPath = path.join(__dirname, '../../orchestrator/orchestrator_bundle.py');
+  
+  console.log('Starting orchestrator:', pythonPath, orchestratorPath);
+  mainWindow.webContents.send('playback-status', { status: 'starting' });
+  
+  orchestratorProcess = spawn(pythonPath, [
+    orchestratorPath,
+    '--workflow', workflowPath,
+    '--app-url', 'http://localhost:3456',
+    '--speed', String(options.speed || 1.0),
+    '--delay', '2'
+  ], {
+    env: { ...process.env, PYTHONUNBUFFERED: '1' }
+  });
+  
+  orchestratorProcess.stdout.on('data', (data) => {
+    const text = data.toString();
+    console.log('[Orchestrator]', text);
+    mainWindow.webContents.send('playback-output', { type: 'stdout', data: text });
+  });
+  
+  orchestratorProcess.stderr.on('data', (data) => {
+    const text = data.toString();
+    console.error('[Orchestrator]', text);
+    mainWindow.webContents.send('playback-output', { type: 'stderr', data: text });
+  });
+  
+  orchestratorProcess.on('close', (code) => {
+    console.log('Orchestrator exited with code:', code);
+    mainWindow.webContents.send('playback-status', { 
+      status: code === 0 ? 'complete' : 'error',
+      code 
+    });
+    orchestratorProcess = null;
+  });
+  
+  orchestratorProcess.on('error', (err) => {
+    console.error('Orchestrator error:', err);
+    mainWindow.webContents.send('playback-status', { status: 'error', message: err.message });
+    orchestratorProcess = null;
+  });
+});
+
+ipcMain.on('stop-playback', () => {
+  if (orchestratorProcess) {
+    orchestratorProcess.kill();
+    orchestratorProcess = null;
+    mainWindow.webContents.send('playback-status', { status: 'stopped' });
+  }
+});
 
 function startControlServer() {
   controlServer = http.createServer(async (req, res) => {
@@ -219,8 +283,8 @@ function startControlServer() {
     res.end(JSON.stringify({ error: 'Not found' }));
   });
   
-  controlServer.listen(9876, () => {
-    console.log('🎮 Control server on http://localhost:9876');
+  controlServer.listen(3456, () => {
+    console.log('🎮 Control server on http://localhost:3456');
   });
 }
 
@@ -274,7 +338,19 @@ app.on('window-all-closed', () => {
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <div id="playback-controls">
+    <button id="play-btn" class="control-btn play" title="Play Session (real mouse/keyboard)">▶</button>
+    <button id="stop-btn" class="control-btn stop" disabled title="Stop Playback">◼</button>
+    <span id="playback-status">Ready</span>
+  </div>
   <div id="app"></div>
+  <div id="playback-log" class="hidden">
+    <div class="log-header">
+      <span>Playback Log</span>
+      <button id="close-log">✕</button>
+    </div>
+    <div id="log-content"></div>
+  </div>
   <script src="renderer.js"></script>
 </body>
 </html>
@@ -446,6 +522,52 @@ ipcRenderer.on('get-focused-element', (event, requestId) => {
   ipcRenderer.send('focused-element-response', requestId, {
     focused: focused?.dataset?.elementId || null
   });
+});
+
+// Playback controls
+const playBtn = document.getElementById('play-btn');
+const stopBtn = document.getElementById('stop-btn');
+const statusEl = document.getElementById('playback-status');
+const logEl = document.getElementById('playback-log');
+const logContent = document.getElementById('log-content');
+const closeLog = document.getElementById('close-log');
+
+playBtn.addEventListener('click', () => {
+  playBtn.disabled = true;
+  stopBtn.disabled = false;
+  statusEl.textContent = 'Starting...';
+  logEl.classList.remove('hidden');
+  logContent.innerHTML = '';
+  
+  ipcRenderer.send('start-playback', { speed: 1.0 });
+});
+
+stopBtn.addEventListener('click', () => {
+  ipcRenderer.send('stop-playback');
+});
+
+closeLog.addEventListener('click', () => {
+  logEl.classList.add('hidden');
+});
+
+ipcRenderer.on('playback-status', (event, data) => {
+  statusEl.textContent = data.status === 'complete' ? 'Complete ✓' : 
+                         data.status === 'error' ? 'Error: ' + (data.message || 'Unknown') :
+                         data.status === 'stopped' ? 'Stopped' :
+                         data.status;
+  
+  if (data.status !== 'starting') {
+    playBtn.disabled = false;
+    stopBtn.disabled = true;
+  }
+});
+
+ipcRenderer.on('playback-output', (event, data) => {
+  const line = document.createElement('div');
+  line.className = 'log-line ' + data.type;
+  line.textContent = data.data;
+  logContent.appendChild(line);
+  logContent.scrollTop = logContent.scrollHeight;
 });
 
 // Initialize
@@ -695,6 +817,108 @@ input:focus, select:focus, textarea:focus {
   font-weight: 600;
   color: var(--accent);
 }
+
+/* Playback Controls */
+#playback-controls {
+  position: fixed;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-secondary);
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--input-border);
+  z-index: 1000;
+}
+
+.control-btn {
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 6px;
+  font-size: 14px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.control-btn.play {
+  background: #00d4aa;
+  color: #0a0a12;
+}
+
+.control-btn.stop {
+  background: #ff4466;
+  color: white;
+}
+
+.control-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.control-btn:not(:disabled):hover {
+  transform: scale(1.1);
+}
+
+#playback-status {
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 80px;
+}
+
+/* Playback Log */
+#playback-log {
+  position: fixed;
+  bottom: 10px;
+  right: 10px;
+  width: 400px;
+  max-height: 200px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--input-border);
+  border-radius: 8px;
+  z-index: 1000;
+  overflow: hidden;
+}
+
+#playback-log.hidden { display: none; }
+
+.log-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 12px;
+  background: var(--bg-primary);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.log-header button {
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 14px;
+}
+
+#log-content {
+  padding: 8px;
+  max-height: 150px;
+  overflow-y: auto;
+  font-family: monospace;
+  font-size: 11px;
+}
+
+.log-line { 
+  padding: 2px 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.log-line.stdout { color: var(--text-secondary); }
+.log-line.stderr { color: #ffaa00; }
 `;
     fs.writeFileSync(path.join(this.outputDir, 'src', 'renderer', 'styles.css'), css);
   }
@@ -703,6 +927,259 @@ input:focus, select:focus, textarea:focus {
     fs.writeFileSync(
       path.join(this.outputDir, 'src', 'renderer', 'workflow.json'),
       JSON.stringify(this.workflow, null, 2)
+    );
+  }
+
+  private copyOrchestratorFiles(): void {
+    // Generate standalone orchestrator script
+    const orchestratorCode = `#!/usr/bin/env python3
+"""
+Standalone Orchestrator for ${this.workflow.name}
+Real mouse/keyboard control for workflow playback.
+
+Usage:
+    python orchestrator_bundle.py --workflow workflow.json --app-url http://localhost:3456
+"""
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+import httpx
+
+try:
+    import pyautogui
+    pyautogui.FAILSAFE = True
+    pyautogui.PAUSE = 0.05
+except ImportError:
+    print("ERROR: pyautogui not installed. Run: pip install pyautogui")
+    sys.exit(1)
+
+
+class OSController:
+    """Controls mouse and keyboard at OS level."""
+    
+    def __init__(self, human_like=True, typing_wpm=60):
+        self.human_like = human_like
+        self.char_delay = 60.0 / (typing_wpm * 5)
+    
+    def move_to(self, x, y, duration=0.3):
+        pyautogui.moveTo(x, y, duration=duration)
+    
+    def click(self, x=None, y=None, button='left'):
+        if x is not None and y is not None:
+            pyautogui.click(x, y, button=button)
+        else:
+            pyautogui.click(button=button)
+    
+    def type_text(self, text):
+        for char in text:
+            pyautogui.typewrite(char if char.isascii() else '', interval=0)
+            if not char.isascii():
+                pyautogui.press('space')
+                pyautogui.press('backspace')
+            time.sleep(self.char_delay * (0.8 + 0.4 * __import__('random').random()))
+    
+    def press_key(self, key):
+        pyautogui.press(key)
+    
+    def hotkey(self, *keys):
+        pyautogui.hotkey(*keys)
+
+
+class CoordinatedPlayer:
+    """Plays workflow with real mouse/keyboard, coordinated with Electron app."""
+    
+    TITLE_BAR_OFFSET = 28
+    
+    def __init__(self, workflow, app_url, speed=1.0):
+        self.workflow = workflow
+        self.app_url = app_url.rstrip('/')
+        self.speed = speed
+        self.controller = OSController()
+        self.client = None
+        self.window_offset = (0, 0)
+    
+    async def connect(self):
+        self.client = httpx.AsyncClient(timeout=10.0)
+        resp = await self.client.get(f"{self.app_url}/status")
+        data = resp.json()
+        if data.get('window'):
+            self.window_offset = (data['window']['x'], data['window']['y'])
+        return data.get('ready', False)
+    
+    async def focus_window(self):
+        await self.client.post(f"{self.app_url}/focus-window")
+        await asyncio.sleep(0.5)
+    
+    async def get_elements(self):
+        resp = await self.client.get(f"{self.app_url}/elements")
+        return resp.json()
+    
+    async def navigate_to(self, screen_id):
+        await self.client.post(f"{self.app_url}/navigate/{screen_id}")
+        await asyncio.sleep(0.3)
+    
+    def get_absolute_coords(self, element):
+        x = self.window_offset[0] + element['centerX']
+        y = self.window_offset[1] + element['centerY'] + self.TITLE_BAR_OFFSET
+        return x, y
+    
+    async def click_element(self, element_id):
+        data = await self.get_elements()
+        element = data.get('elements', {}).get(element_id)
+        if not element:
+            print(f"  ⚠ Element not found: {element_id}")
+            return False
+        
+        x, y = self.get_absolute_coords(element)
+        print(f"  → Click {element_id} at ({x}, {y})")
+        self.controller.move_to(x, y, duration=0.3 / self.speed)
+        await asyncio.sleep(0.1 / self.speed)
+        self.controller.click()
+        await asyncio.sleep(0.2 / self.speed)
+        return True
+    
+    async def type_in_element(self, element_id, text):
+        await self.click_element(element_id)
+        await asyncio.sleep(0.1 / self.speed)
+        print(f"  → Type: {text[:30]}{'...' if len(text) > 30 else ''}")
+        self.controller.type_text(text)
+        await asyncio.sleep(0.2 / self.speed)
+    
+    async def play_workflow(self):
+        screens = {s['id']: s for s in self.workflow.get('screens', [])}
+        actions = self.workflow.get('actions', [])
+        
+        for i, action in enumerate(actions):
+            action_type = action.get('type', 'click')
+            element_id = action.get('element_id')
+            value = action.get('value', '')
+            next_screen = action.get('next_screen_id')
+            
+            print(f"[{i+1}/{len(actions)}] {action_type}", end='')
+            if element_id:
+                print(f" → {element_id}", end='')
+            print()
+            
+            if action_type == 'click' and element_id:
+                await self.click_element(element_id)
+            elif action_type == 'type' and element_id:
+                await self.type_in_element(element_id, value)
+            elif action_type == 'type' and value:
+                self.controller.type_text(value)
+            elif action_type == 'navigate' and next_screen:
+                await self.navigate_to(next_screen)
+            elif action_type == 'wait':
+                duration = action.get('duration', 1000) / 1000
+                await asyncio.sleep(duration / self.speed)
+            elif action_type == 'hotkey':
+                keys = value.split('+')
+                self.controller.hotkey(*keys)
+            
+            if next_screen:
+                await self.navigate_to(next_screen)
+            
+            await asyncio.sleep(0.3 / self.speed)
+
+
+async def main(workflow_path, app_url, speed, delay):
+    if delay > 0:
+        print(f"Starting in {delay} seconds...")
+        await asyncio.sleep(delay)
+    
+    with open(workflow_path) as f:
+        workflow = json.load(f)
+    
+    print(f"🎮 Orchestrator: {workflow.get('name', 'Unknown')}")
+    print(f"   Screens: {len(workflow.get('screens', []))}")
+    print(f"   Actions: {len(workflow.get('actions', []))}")
+    print()
+    
+    player = CoordinatedPlayer(workflow, app_url, speed)
+    
+    print("🔌 Connecting to app...")
+    try:
+        await player.connect()
+        print("   ✓ Connected")
+    except Exception as e:
+        print(f"   ✗ Failed: {e}")
+        return
+    
+    print("🪟 Focusing window...")
+    await player.focus_window()
+    
+    print()
+    print("▶ Starting playback...")
+    print("-" * 40)
+    
+    await player.play_workflow()
+    
+    print("-" * 40)
+    print("✅ Playback complete!")
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--workflow', '-w', required=True)
+    parser.add_argument('--app-url', '-u', default='http://localhost:3456')
+    parser.add_argument('--speed', '-s', type=float, default=1.0)
+    parser.add_argument('--delay', '-d', type=float, default=0)
+    args = parser.parse_args()
+    
+    asyncio.run(main(args.workflow, args.app_url, args.speed, args.delay))
+`;
+
+    fs.writeFileSync(
+      path.join(this.outputDir, 'orchestrator', 'orchestrator_bundle.py'),
+      orchestratorCode
+    );
+
+    // Generate requirements.txt
+    const requirements = `pyautogui>=0.9.54
+httpx>=0.26.0
+`;
+    fs.writeFileSync(
+      path.join(this.outputDir, 'orchestrator', 'requirements.txt'),
+      requirements
+    );
+
+    // Generate README for orchestrator
+    const readme = \`# Orchestrator - Real Mouse/Keyboard Playback
+
+This orchestrator uses real OS-level mouse and keyboard control to play back
+the workflow, making it indistinguishable from actual user input.
+
+## Setup
+
+1. Install Python 3.8+
+2. Install dependencies:
+   \\\`\\\`\\\`
+   pip install -r requirements.txt
+   \\\`\\\`\\\`
+
+3. On macOS, grant accessibility permissions to your terminal app:
+   System Preferences > Security & Privacy > Privacy > Accessibility
+
+## Usage
+
+The orchestrator is automatically started when you click the ▶ button in the app.
+
+To run manually:
+\\\`\\\`\\\`
+python orchestrator_bundle.py --workflow ../src/renderer/workflow.json
+\\\`\\\`\\\`
+
+Options:
+- \\\`--app-url\\\`: URL of the Electron app (default: http://localhost:3456)
+- \\\`--speed\\\`: Playback speed multiplier (default: 1.0)
+- \\\`--delay\\\`: Seconds to wait before starting (default: 0)
+\`;
+
+    fs.writeFileSync(
+      path.join(this.outputDir, 'orchestrator', 'README.md'),
+      readme
     );
   }
 }

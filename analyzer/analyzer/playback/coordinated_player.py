@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 class ElectronAppConnection:
     """Connection to the Electron app's control server."""
     
-    def __init__(self, host: str = "localhost", port: int = 9876):
+    def __init__(self, host: str = "localhost", port: int = 3456):
         self.base_url = f"http://{host}:{port}"
         self.window_offset = (0, 0)
     
