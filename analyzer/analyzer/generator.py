@@ -1199,6 +1199,30 @@ class DistractionAgent:
             print(f"\\n💭 Distractions performed: {len(self.distractions_performed)}")
             for d in self.distractions_performed:
                 print(f"   - {d['type']}: {d['action']}")
+    
+    def save_log(self, output_dir: str = "./logs") -> str:
+        """Save distraction log to JSON file."""
+        if not self.distractions_performed:
+            return None
+        
+        os.makedirs(output_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        log_path = os.path.join(output_dir, f"distractions_{timestamp}.json")
+        
+        log_data = {
+            "session_timestamp": timestamp,
+            "workflow_context": self.workflow_context,
+            "mode": "smart" if self.smart else "random",
+            "frequency": self.frequency,
+            "total_distractions": len(self.distractions_performed),
+            "distractions": self.distractions_performed
+        }
+        
+        with open(log_path, "w") as f:
+            json.dump(log_data, f, indent=2)
+        
+        print(f"   📄 Distraction log saved: {log_path}")
+        return log_path
 
 
 # =============================================================================
@@ -1413,6 +1437,7 @@ class VerifiedOrchestrator:
         
         if self.distractor:
             self.distractor.print_summary()
+            self.distractor.save_log(self.screenshots_dir)
     
     def cleanup_screenshots(self, keep_failures: bool = True):
         """Remove screenshots after session. Optionally keep failure screenshots."""
@@ -1539,6 +1564,7 @@ class SimplePlayer:
         
         if self.distractor:
             self.distractor.print_summary()
+            self.distractor.save_log("./logs")
 
 
 # =============================================================================
