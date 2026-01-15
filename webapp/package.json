@@ -6,10 +6,13 @@
   "scripts": {
     "start": "electron .",
     "dev": "NODE_ENV=development electron .",
+    "bundle-python": "bash scripts/bundle-python.sh",
+    "prebuild": "npm run bundle-python",
     "build": "electron-builder",
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",
-    "build:linux": "electron-builder --linux"
+    "build:linux": "electron-builder --linux",
+    "build:nobundle": "electron-builder"
   },
   "dependencies": {},
   "devDependencies": {
@@ -35,6 +38,28 @@
     "files": [
       "src/**/*",
       "node_modules/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "python-bundle/python",
+        "to": "python",
+        "filter": ["**/*"]
+      },
+      {
+        "from": "../analyzer",
+        "to": "analyzer",
+        "filter": [
+          "analyzer/**/*",
+          "config/**/*",
+          "!**/__pycache__/**",
+          "!**/venv/**",
+          "!**/*.pyc"
+        ]
+      }
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "**/*.node"
     ]
   },
   "author": "Innervision",

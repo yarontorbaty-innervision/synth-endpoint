@@ -45,43 +45,65 @@ app.on('activate', () => {
 
 function getProjectRoot() {
     // In development: webapp/src/main/index.js -> go up to synth-endpoint
-    // In packaged app: check for SYNTH_PROJECT_PATH env var or use home directory
+    // In packaged app: use bundled resources or env var
     
     if (app.isPackaged) {
-        // Check environment variable first
+        // Check environment variable first (override)
         if (process.env.SYNTH_PROJECT_PATH) {
             return process.env.SYNTH_PROJECT_PATH;
         }
         
-        // Check common locations
-        const homeDir = require('os').homedir();
-        const possiblePaths = [
-            path.join(homeDir, 'Documents', 'Code', 'innervision', 'synth-endpoint'),
-            path.join(homeDir, 'synth-endpoint'),
-            path.join(homeDir, 'Documents', 'synth-endpoint'),
-            '/Users/yarontorbaty/Documents/Code/innervision/synth-endpoint' // Fallback for dev machine
-        ];
-        
-        for (const p of possiblePaths) {
-            if (fs.existsSync(path.join(p, 'analyzer'))) {
-                return p;
-            }
-        }
-        
-        // Last resort: use home directory
-        return path.join(homeDir, 'synth-endpoint');
+        // Use bundled resources
+        return process.resourcesPath;
     }
     
     // Development mode: relative to source
     return path.join(__dirname, '..', '..', '..');
 }
 
+function getBundledPythonPath() {
+    // In packaged app: use bundled Python
+    if (app.isPackaged) {
+        const bundledPython = path.join(process.resourcesPath, 'python', 'bin', 'python3');
+        if (fs.existsSync(bundledPython)) {
+            return bundledPython;
+        }
+    }
+    return null;
+}
+
 function getAnalyzerPath() {
+    if (app.isPackaged) {
+        // Use bundled analyzer
+        return path.join(process.resourcesPath, 'analyzer');
+    }
     return path.join(getProjectRoot(), 'analyzer');
 }
 
 function getOutputPath() {
+    if (app.isPackaged) {
+        // Use user's Documents folder for output
+        const homeDir = require('os').homedir();
+        return path.join(homeDir, 'Documents', 'SynthEndpoint', 'output');
+    }
     return path.join(getProjectRoot(), 'output');
+}
+
+function getPythonPath() {
+    // Try bundled Python first
+    const bundled = getBundledPythonPath();
+    if (bundled) {
+        return bundled;
+    }
+    
+    // Fall back to venv Python
+    const venvPython = path.join(getAnalyzerPath(), 'venv', 'bin', 'python');
+    if (fs.existsSync(venvPython)) {
+        return venvPython;
+    }
+    
+    // Last resort: system Python
+    return 'python3';
 }
 
 function sendProgress(type, data) {
@@ -118,7 +140,7 @@ ipcMain.handle('select-output-dir', async () => {
 ipcMain.handle('generate-session', async (event, options) => {
     return new Promise((resolve, reject) => {
         const analyzerPath = getAnalyzerPath();
-        const venvPython = path.join(analyzerPath, 'venv', 'bin', 'python');
+        const pythonPath = getPythonPath();
         
         const timestamp = Date.now();
         const sessionName = (options.appName || 'session').toLowerCase().replace(/[^a-z0-9]/g, '-');
@@ -189,22 +211,24 @@ ipcMain.handle('generate-session', async (event, options) => {
             args.push('-a', path.join(outputDir, 'app'));
         }
         
-        console.log('Running:', venvPython, args.join(' '));
+        console.log('Running:', pythonPath, args.join(' '));
         sendProgress('stdout', `📂 Output directory: ${outputDir}\n`);
+        sendProgress('stdout', `🐍 Python: ${pythonPath}\n`);
         
-        // Check if Python exists
-        if (!fs.existsSync(venvPython)) {
-            sendProgress('stderr', `❌ Python not found at: ${venvPython}\n`);
-            sendProgress('stderr', `   Project root: ${getProjectRoot()}\n`);
+        // Check if Python exists (only for absolute paths)
+        if (pythonPath !== 'python3' && !fs.existsSync(pythonPath)) {
+            sendProgress('stderr', `❌ Python not found at: ${pythonPath}\n`);
             sendProgress('stderr', `\n💡 To fix this:\n`);
-            sendProgress('stderr', `   1. Make sure synth-endpoint project exists\n`);
-            sendProgress('stderr', `   2. Run: cd analyzer && python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt\n`);
-            sendProgress('stderr', `   3. Or set SYNTH_PROJECT_PATH environment variable\n`);
-            reject(new Error(`Python venv not found. Please run from development directory or set SYNTH_PROJECT_PATH.`));
+            if (app.isPackaged) {
+                sendProgress('stderr', `   The bundled Python is missing. Please reinstall the app.\n`);
+            } else {
+                sendProgress('stderr', `   Run: cd analyzer && python3 -m venv venv && pip install -r requirements.txt\n`);
+            }
+            reject(new Error(`Python not found at ${pythonPath}`));
             return;
         }
         
-        const childProcess = spawn(venvPython, args, {
+        const childProcess = spawn(pythonPath, args, {
             cwd: analyzerPath,
             env: { ...process.env, PYTHONUNBUFFERED: '1' }
         });
