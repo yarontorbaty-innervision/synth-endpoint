@@ -456,6 +456,138 @@ def check_playback():
     click.echo("   to your terminal app for mouse/keyboard control to work.")
 
 
+@main.command("playback-verified")
+@click.option(
+    "--workflow", "-w",
+    type=click.Path(exists=True, path_type=Path),
+    required=True,
+    help="Path to workflow JSON file"
+)
+@click.option(
+    "--app-url", "-u",
+    type=str,
+    default="http://localhost:9876",
+    help="URL of the Electron app (default: http://localhost:9876)"
+)
+@click.option(
+    "--speed", "-s",
+    type=float,
+    default=0.8,
+    help="Playback speed (default: 0.8)"
+)
+@click.option(
+    "--provider", "-p",
+    type=click.Choice(["local", "gemini"]),
+    default="local",
+    help="VLM provider for verification (default: local/moondream)"
+)
+@click.option(
+    "--api-key", "-k",
+    type=str,
+    default=None,
+    help="API key for Gemini (or set GEMINI_API_KEY)"
+)
+@click.option(
+    "--max-retries", "-r",
+    type=int,
+    default=3,
+    help="Maximum retries per action (default: 3)"
+)
+@click.option(
+    "--screenshots-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Directory to save screenshots (default: ./verification_screenshots)"
+)
+@click.option(
+    "--no-verify",
+    is_flag=True,
+    help="Disable visual verification (just capture screenshots)"
+)
+def playback_verified(
+    workflow: Path,
+    app_url: str,
+    speed: float,
+    provider: str,
+    api_key: Optional[str],
+    max_retries: int,
+    screenshots_dir: Optional[Path],
+    no_verify: bool
+):
+    """
+    Play back a workflow with visual verification.
+    
+    Uses VLM (Vision Language Model) to verify each action was executed
+    correctly by analyzing screenshots. Can retry failed actions.
+    
+    Examples:
+        # With local moondream (free, fast)
+        analyzer playback-verified -w workflow.json -u http://localhost:9876
+        
+        # With Gemini (more accurate)
+        analyzer playback-verified -w workflow.json -p gemini -k $GEMINI_API_KEY
+    """
+    from analyzer.playback.verified_orchestrator import VerifiedOrchestrator
+    import json
+    import asyncio
+    
+    click.echo(f"🔍 VERIFIED PLAYBACK")
+    click.echo(f"   Workflow: {workflow}")
+    click.echo(f"   App URL: {app_url}")
+    click.echo(f"   Speed: {speed}x")
+    click.echo(f"   Provider: {provider}")
+    click.echo(f"   Max retries: {max_retries}")
+    click.echo(f"   Verification: {'disabled' if no_verify else 'enabled'}")
+    
+    with open(workflow) as f:
+        workflow_data = json.load(f)
+    
+    click.echo(f"\n📋 Loaded: {workflow_data.get('name', 'Unknown')}")
+    click.echo(f"   Screens: {len(workflow_data.get('screens', []))}")
+    click.echo(f"   Actions: {len(workflow_data.get('actions', []))}")
+    
+    orchestrator = VerifiedOrchestrator(
+        workflow=workflow_data,
+        app_url=app_url,
+        speed=speed,
+        verification_provider=provider,
+        api_key=api_key or os.environ.get("GEMINI_API_KEY"),
+        screenshots_dir=str(screenshots_dir) if screenshots_dir else None,
+        max_retries=max_retries,
+        verify_every_action=not no_verify
+    )
+    
+    async def run():
+        click.echo("\n🔌 Connecting to Electron app...")
+        try:
+            await orchestrator.connect()
+            click.echo("   ✓ Connected")
+        except Exception as e:
+            click.echo(f"   ✗ Failed: {e}")
+            click.echo("\n   Make sure the Electron app is running!")
+            return
+        
+        await orchestrator.focus_window()
+        
+        click.echo("\n⏱️  Starting in 3 seconds...")
+        click.echo("   Move mouse to corner to abort (failsafe)")
+        import time
+        for i in range(3, 0, -1):
+            click.echo(f"   {i}...")
+            time.sleep(1)
+        
+        click.echo("\n▶️  Playing with verification...")
+        await orchestrator.play_workflow_verified()
+        
+        # Save audit report
+        report_path = orchestrator.save_audit_report()
+        click.echo(f"\n📄 Audit report saved: {report_path}")
+        
+        orchestrator.print_summary()
+    
+    asyncio.run(run())
+
+
 # =============================================================================
 # Session Generation Commands
 # =============================================================================

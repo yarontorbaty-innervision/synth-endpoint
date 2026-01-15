@@ -254,6 +254,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   }}
   
   const speed = options.speed || 1.0;
+  const verify = options.verify || false;
   const os = require('os');
   
   // Get workflow - need to copy to temp because ASAR files can't be read by external processes
@@ -298,11 +299,13 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     }}
     cmd = bundledExe;
     args = ['--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
+    if (verify) args.push('--verify');
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
     cmd = 'python3';
     args = [pythonScript, '--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
+    if (verify) args.push('--verify');
   }}
   
   console.log('Starting orchestrator:', cmd, args.join(' '));
@@ -381,6 +384,7 @@ app.on('window-all-closed', () => {{
     <button id="play-btn" title="Start automated playback">▶ Play</button>
     <button id="stop-btn" title="Stop playback" disabled>■ Stop</button>
     <button id="reset-btn" title="Reset to first screen">↺ Reset</button>
+    <label id="verify-label"><input type="checkbox" id="verify-cb"> 📸 Verify</label>
     <span id="status">Ready</span>
   </div>
   <script src="renderer.js"></script>
@@ -465,9 +469,11 @@ const statusEl = document.getElementById('status');
 playBtn?.addEventListener('click', async () => {{
   playBtn.disabled = true;
   stopBtn.disabled = false;
-  statusEl.textContent = 'Running...';
+  const verifyCb = document.getElementById('verify-cb');
+  const verify = verifyCb ? verifyCb.checked : false;
+  statusEl.textContent = verify ? 'Running (with verification)...' : 'Running...';
   statusEl.className = 'running';
-  const result = await ipcRenderer.invoke('start-orchestrator', {{ speed: 0.8 }});
+  const result = await ipcRenderer.invoke('start-orchestrator', {{ speed: 0.8, verify }});
   if (!result.success) {{
     statusEl.textContent = 'Error: ' + result.error;
     statusEl.className = 'error';
@@ -585,6 +591,9 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
 #reset-btn { background: #3b82f6; color: white; }
 #reset-btn:hover { background: #2563eb; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
+#verify-label { font-size: 13px; color: #888; display: flex; align-items: center; gap: 4px; cursor: pointer; }
+#verify-label:hover { color: #fff; }
+#verify-cb { cursor: pointer; }
 #status { margin-left: auto; font-size: 13px; color: #888; }
 #status.running { color: #22c55e; }
 #status.complete { color: #22c55e; font-weight: bold; }
@@ -732,6 +741,7 @@ Requirements: pip install pyautogui pynput httpx
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 import httpx
@@ -868,10 +878,33 @@ class CoordinatedPlayer:
         self.os.click()
 
 
-async def run(workflow_path: str, app_url: str, speed: float):
+class ScreenshotVerifier:
+    """Simple screenshot capture and optional VLM verification."""
+    
+    def __init__(self, output_dir: str = './screenshots', verify_with_vlm: bool = False):
+        self.output_dir = output_dir
+        self.verify_with_vlm = verify_with_vlm
+        self.action_count = 0
+        os.makedirs(output_dir, exist_ok=True)
+    
+    def capture(self, action_name: str = 'action') -> str:
+        """Capture screenshot and return path."""
+        self.action_count += 1
+        timestamp = time.strftime('%H%M%S')
+        filename = f"{self.action_count:03d}_{timestamp}_{action_name}.png"
+        path = os.path.join(self.output_dir, filename)
+        screenshot = pyautogui.screenshot()
+        screenshot.save(path)
+        print(f"   📸 Screenshot: {filename}")
+        return path
+
+
+async def run(workflow_path: str, app_url: str, speed: float, verify: bool = False):
     print(f"🎮 Synth Endpoint Orchestrator")
     print(f"   Workflow: {workflow_path}")
     print(f"   Speed: {speed}x")
+    if verify:
+        print(f"   🔍 Verification: ENABLED (screenshots)")
     
     with open(workflow_path) as f:
         workflow = json.load(f)
@@ -880,6 +913,7 @@ async def run(workflow_path: str, app_url: str, speed: float):
     print(f"   Screens: {len(workflow.get('screens', []))}")
     
     player = CoordinatedPlayer(workflow, app_url, speed)
+    verifier = ScreenshotVerifier() if verify else None
     
     print("\\n🔌 Connecting...")
     try:
@@ -897,7 +931,40 @@ async def run(workflow_path: str, app_url: str, speed: float):
         time.sleep(1)
     
     print("\\n▶️  Playing...")
-    await player.play_workflow()
+    
+    if verify:
+        # Play with screenshot capture after each screen
+        screens = workflow.get('screens', [])
+        actions = workflow.get('actions', [])
+        
+        for i, screen in enumerate(screens):
+            screen_id = screen['id']
+            print(f"\\n📺 Screen {i+1}/{len(screens)}: {screen.get('name', screen_id)}")
+            
+            state = await player.get_elements()
+            if state.get('screen') != screen_id:
+                await player.navigate_to(screen_id)
+                await asyncio.sleep(0.2)
+                state = await player.get_elements()
+            
+            elements = state.get('elements', {})
+            screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
+            
+            for action in screen_actions:
+                await player._execute_action(action, elements)
+                verifier.capture(action.get('element_id', 'action'))
+            
+            if not screen_actions:
+                for elem_id, elem in elements.items():
+                    if 'btn' in elem_id or 'button' in elem_id:
+                        await player._click_element(elem)
+                        verifier.capture(elem_id)
+                        break
+        
+        print(f"\\n📁 Screenshots saved to: {verifier.output_dir}")
+    else:
+        await player.play_workflow()
+    
     print("\\n✅ Complete!")
     return True
 
@@ -907,9 +974,10 @@ def main():
     parser.add_argument('--workflow', '-w', required=True)
     parser.add_argument('--app-url', '-u', default='http://localhost:9876')
     parser.add_argument('--speed', '-s', type=float, default=1.0)
+    parser.add_argument('--verify', '-v', action='store_true', help='Enable screenshot capture')
     args = parser.parse_args()
     
-    success = asyncio.run(run(args.workflow, args.app_url, args.speed))
+    success = asyncio.run(run(args.workflow, args.app_url, args.speed, args.verify))
     sys.exit(0 if success else 1)
 
 
