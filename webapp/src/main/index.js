@@ -43,12 +43,45 @@ app.on('activate', () => {
 // Utility Functions
 // ============================================
 
+function getProjectRoot() {
+    // In development: webapp/src/main/index.js -> go up to synth-endpoint
+    // In packaged app: check for SYNTH_PROJECT_PATH env var or use home directory
+    
+    if (app.isPackaged) {
+        // Check environment variable first
+        if (process.env.SYNTH_PROJECT_PATH) {
+            return process.env.SYNTH_PROJECT_PATH;
+        }
+        
+        // Check common locations
+        const homeDir = require('os').homedir();
+        const possiblePaths = [
+            path.join(homeDir, 'Documents', 'Code', 'innervision', 'synth-endpoint'),
+            path.join(homeDir, 'synth-endpoint'),
+            path.join(homeDir, 'Documents', 'synth-endpoint'),
+            '/Users/yarontorbaty/Documents/Code/innervision/synth-endpoint' // Fallback for dev machine
+        ];
+        
+        for (const p of possiblePaths) {
+            if (fs.existsSync(path.join(p, 'analyzer'))) {
+                return p;
+            }
+        }
+        
+        // Last resort: use home directory
+        return path.join(homeDir, 'synth-endpoint');
+    }
+    
+    // Development mode: relative to source
+    return path.join(__dirname, '..', '..', '..');
+}
+
 function getAnalyzerPath() {
-    return path.join(__dirname, '..', '..', '..', 'analyzer');
+    return path.join(getProjectRoot(), 'analyzer');
 }
 
 function getOutputPath() {
-    return path.join(__dirname, '..', '..', '..', 'output');
+    return path.join(getProjectRoot(), 'output');
 }
 
 function sendProgress(type, data) {
@@ -158,6 +191,18 @@ ipcMain.handle('generate-session', async (event, options) => {
         
         console.log('Running:', venvPython, args.join(' '));
         sendProgress('stdout', `📂 Output directory: ${outputDir}\n`);
+        
+        // Check if Python exists
+        if (!fs.existsSync(venvPython)) {
+            sendProgress('stderr', `❌ Python not found at: ${venvPython}\n`);
+            sendProgress('stderr', `   Project root: ${getProjectRoot()}\n`);
+            sendProgress('stderr', `\n💡 To fix this:\n`);
+            sendProgress('stderr', `   1. Make sure synth-endpoint project exists\n`);
+            sendProgress('stderr', `   2. Run: cd analyzer && python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt\n`);
+            sendProgress('stderr', `   3. Or set SYNTH_PROJECT_PATH environment variable\n`);
+            reject(new Error(`Python venv not found. Please run from development directory or set SYNTH_PROJECT_PATH.`));
+            return;
+        }
         
         const childProcess = spawn(venvPython, args, {
             cwd: analyzerPath,
