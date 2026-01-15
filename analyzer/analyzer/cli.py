@@ -490,12 +490,19 @@ def check_playback():
     is_flag=True,
     help="Don't include breaks between iterations"
 )
+@click.option(
+    "--gemini-key", "-k",
+    type=str,
+    default=None,
+    help="Gemini API key for LLM-powered data generation (or set GEMINI_API_KEY)"
+)
 def extend(
     workflow: Path,
     output: Path,
     duration: float,
     variation: float,
-    no_breaks: bool
+    no_breaks: bool,
+    gemini_key: Optional[str]
 ):
     """
     Extend a base workflow into a multi-hour session.
@@ -503,10 +510,15 @@ def extend(
     Takes an existing workflow and creates an extended session by repeating
     the workflow with variations - different data, timing, etc.
     
+    With --gemini-key, uses LLM to generate contextual mock data that matches
+    the workflow's business context (e.g., restaurant-related vendors for
+    a restaurant supply workflow).
+    
     Example:
         analyzer extend -w credit-card-workflow.json -o 8h-session.json -d 8
+        analyzer extend -w workflow.json -o session.json -d 4 -k $GEMINI_API_KEY
     """
-    from analyzer.session_generator import WorkflowExtender
+    from analyzer.session_generator import WorkflowExtender, LLMDataGenerator
     import json
     
     click.echo(f"📼 Loading base workflow: {workflow}")
@@ -519,16 +531,25 @@ def extend(
     click.echo(f"   Screens: {len(base.get('screens', []))}")
     click.echo(f"   Actions: {len(base.get('actions', []))}")
     
+    # Setup LLM generator if key provided
+    gemini_key = gemini_key or os.environ.get("GEMINI_API_KEY")
+    llm = None
+    if gemini_key:
+        llm = LLMDataGenerator(api_key=gemini_key)
+        click.echo(f"\n🤖 Using Gemini for contextual data generation")
+    else:
+        click.echo(f"\n📊 Using static data generation (add --gemini-key for AI-powered data)")
+    
     click.echo(f"\n⏱️  Generating {duration}h extended session...")
     click.echo(f"   Variation level: {variation:.0%}")
     click.echo(f"   Include breaks: {not no_breaks}")
     
-    extender = WorkflowExtender(base)
-    extended = extender.generate(
+    extender = WorkflowExtender(base, llm_generator=llm)
+    extended = asyncio.run(extender.generate(
         duration_hours=duration,
         variation_level=variation,
         include_breaks=not no_breaks
-    )
+    ))
     
     with open(output, "w") as f:
         json.dump(extended, f, indent=2)
@@ -536,6 +557,7 @@ def extend(
     click.echo(f"\n✅ Extended workflow saved to: {output}")
     click.echo(f"   Total iterations: {extended.get('iterations', 1)}")
     click.echo(f"   Total actions: {len(extended.get('actions', []))}")
+    click.echo(f"   Data source: {extended.get('data_source', 'static')}")
 
 
 @main.command("from-prompt")
@@ -564,6 +586,17 @@ def extend(
     help="Number of workflow iterations with varied data"
 )
 @click.option(
+    "--gemini-key", "-k",
+    type=str,
+    default=None,
+    help="Gemini API key for LLM-powered generation (or set GEMINI_API_KEY)"
+)
+@click.option(
+    "--llm-structure",
+    is_flag=True,
+    help="Use LLM to design the entire workflow structure (not just data)"
+)
+@click.option(
     "--generate-app", "-g",
     is_flag=True,
     help="Also generate an Electron app from the workflow"
@@ -579,6 +612,8 @@ def from_prompt(
     output: Path,
     name: str,
     iterations: int,
+    gemini_key: Optional[str],
+    llm_structure: bool,
     generate_app: bool,
     app_output: Optional[Path]
 ):
@@ -588,16 +623,19 @@ def from_prompt(
     No video needed - describe what workflow you want and get a complete
     workflow definition with realistic mock data.
     
+    With --gemini-key, uses LLM for contextual data generation.
+    With --llm-structure, the LLM also designs the workflow screens and actions.
+    
     Examples:
         analyzer from-prompt -p "Login, search for customer, create invoice" -o invoice.json
         
         analyzer from-prompt -p "Payment processing workflow with credit card entry" \\
             -o payment.json --generate-app
         
-        analyzer from-prompt -p "ERP login, navigate to inventory, update stock levels" \\
-            -o inventory.json -n "Inventory Management" -i 10
+        analyzer from-prompt -p "Restaurant supply ordering with vendor lookup" \\
+            -o restaurant.json -k $GEMINI_API_KEY --llm-structure
     """
-    from analyzer.session_generator import PromptWorkflowGenerator
+    from analyzer.session_generator import PromptWorkflowGenerator, LLMDataGenerator
     import json
     
     click.echo(f"✨ Generating workflow from prompt:")
@@ -605,12 +643,28 @@ def from_prompt(
     click.echo(f"\n   Name: {name}")
     click.echo(f"   Iterations: {iterations}")
     
-    generator = PromptWorkflowGenerator()
-    workflow = asyncio.run(generator.generate(
-        prompt=prompt,
-        app_name=name,
-        num_iterations=iterations
-    ))
+    # Setup LLM generator if key provided
+    gemini_key = gemini_key or os.environ.get("GEMINI_API_KEY")
+    llm = None
+    if gemini_key:
+        llm = LLMDataGenerator(api_key=gemini_key)
+        click.echo(f"   🤖 Using Gemini for {'workflow structure + ' if llm_structure else ''}data generation")
+    else:
+        click.echo(f"   📊 Using template-based generation (add --gemini-key for AI-powered)")
+    
+    async def run_generation():
+        generator = PromptWorkflowGenerator(llm_generator=llm)
+        
+        if llm_structure and llm and llm.available:
+            return await generator.generate_full_workflow_with_llm(prompt, name)
+        else:
+            return await generator.generate(
+                prompt=prompt,
+                app_name=name,
+                num_iterations=iterations
+            )
+    
+    workflow = asyncio.run(run_generation())
     
     with open(output, "w") as f:
         json.dump(workflow, f, indent=2)
@@ -618,6 +672,7 @@ def from_prompt(
     click.echo(f"\n✅ Workflow saved to: {output}")
     click.echo(f"   Screens: {len(workflow.get('screens', []))}")
     click.echo(f"   Actions: {len(workflow.get('actions', []))}")
+    click.echo(f"   Data source: {workflow.get('data_source', 'static')}")
     
     # Generate app if requested
     if generate_app:

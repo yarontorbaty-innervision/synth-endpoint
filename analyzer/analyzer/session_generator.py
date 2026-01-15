@@ -4,6 +4,8 @@ Session Generator - Create extended or prompt-based workflow sessions.
 Two modes:
 1. EXTEND: Take a base video/workflow and create X hours of variations
 2. PROMPT: Generate a complete workflow from just a text description
+
+Supports LLM-powered data generation for realistic, contextual mock data.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import asyncio
 import json
 import random
 import uuid
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,11 +23,221 @@ logger = logging.getLogger(__name__)
 
 
 # =============================================================================
-# Data Generation Helpers
+# LLM-Powered Data Generation
+# =============================================================================
+
+class LLMDataGenerator:
+    """
+    Uses LLM (Gemini) to generate contextual, realistic mock data.
+    
+    Instead of random data, this generates data that fits the workflow context.
+    For example, a restaurant supply workflow gets restaurant-related vendors,
+    food items, etc.
+    """
+    
+    def __init__(self, api_key: Optional[str] = None, model: str = "gemini-2.0-flash"):
+        self.api_key = api_key or os.environ.get("GEMINI_API_KEY")
+        self.model = model
+        self._cache: Dict[str, List[str]] = {}  # Cache generated data sets
+        self._httpx = None
+        
+    @property
+    def available(self) -> bool:
+        return bool(self.api_key)
+    
+    async def _get_client(self):
+        if self._httpx is None:
+            import httpx
+            self._httpx = httpx.AsyncClient(timeout=30.0)
+        return self._httpx
+    
+    async def _call_gemini(self, prompt: str) -> str:
+        """Make a call to Gemini API."""
+        if not self.api_key:
+            raise ValueError("No Gemini API key configured")
+        
+        client = await self._get_client()
+        
+        response = await client.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent",
+            headers={
+                "Content-Type": "application/json",
+                "X-goog-api-key": self.api_key
+            },
+            json={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.9,
+                    "maxOutputTokens": 2048
+                }
+            }
+        )
+        
+        if response.status_code != 200:
+            logger.warning(f"Gemini API error: {response.status_code} - {response.text[:200]}")
+            raise Exception(f"Gemini API error: {response.status_code}")
+        
+        result = response.json()
+        return result["candidates"][0]["content"]["parts"][0]["text"]
+    
+    async def generate_dataset(
+        self,
+        context: str,
+        data_type: str,
+        count: int = 20
+    ) -> List[str]:
+        """
+        Generate a dataset of contextual mock values.
+        
+        Args:
+            context: Description of the workflow/business context
+            data_type: Type of data needed (vendor_name, person_name, email, amount, etc.)
+            count: Number of values to generate
+            
+        Returns:
+            List of generated values
+        """
+        cache_key = f"{context}:{data_type}"
+        
+        if cache_key in self._cache and len(self._cache[cache_key]) >= count:
+            return self._cache[cache_key][:count]
+        
+        prompt = self._build_data_prompt(context, data_type, count)
+        
+        try:
+            response = await self._call_gemini(prompt)
+            values = self._parse_list_response(response)
+            
+            if values:
+                self._cache[cache_key] = values
+                return values[:count]
+        except Exception as e:
+            logger.warning(f"LLM data generation failed: {e}")
+        
+        # Fallback to static data
+        return self._fallback_data(data_type, count)
+    
+    def _build_data_prompt(self, context: str, data_type: str, count: int) -> str:
+        """Build prompt for data generation."""
+        type_instructions = {
+            "vendor_name": "company/vendor names that would be suppliers or partners",
+            "person_name": "realistic full names (first and last) of people",
+            "email": "professional email addresses (format: name@domain.com)",
+            "phone": "US phone numbers (format: (XXX) XXX-XXXX)",
+            "amount": "dollar amounts typical for business transactions (format: XXXX.XX)",
+            "invoice_number": "invoice/reference numbers (format: INV-YYYY-XXXX or similar)",
+            "product": "product or item names",
+            "description": "brief transaction/payment descriptions",
+            "address": "US business addresses (street, city, state, zip)",
+            "date": "dates in MM/DD/YYYY format within the last 90 days",
+            "password": "realistic but fake passwords (8-12 chars, mixed case, numbers, special)",
+            "username": "usernames/login IDs",
+        }
+        
+        instruction = type_instructions.get(data_type, f"values for {data_type}")
+        
+        return f"""Generate {count} realistic {instruction} for the following business context:
+
+Context: {context}
+
+Requirements:
+- Make them sound realistic and professional
+- Vary the data (don't repeat similar patterns)
+- Match the industry/context provided
+- Return ONLY the list, one item per line
+- No numbering, bullets, or extra formatting
+
+Generate {count} {data_type} values:"""
+    
+    def _parse_list_response(self, response: str) -> List[str]:
+        """Parse LLM response into a list of values."""
+        lines = response.strip().split("\n")
+        values = []
+        
+        for line in lines:
+            # Clean up the line
+            line = line.strip()
+            # Remove common prefixes like "1.", "- ", "* "
+            if line and line[0].isdigit():
+                line = line.lstrip("0123456789").lstrip(".)- ")
+            line = line.lstrip("-*• ").strip()
+            
+            if line and len(line) > 1:
+                values.append(line)
+        
+        return values
+    
+    def _fallback_data(self, data_type: str, count: int) -> List[str]:
+        """Fallback to static data generation."""
+        generators = {
+            "vendor_name": lambda: DataGenerator.company(),
+            "person_name": lambda: DataGenerator.name(),
+            "email": lambda: DataGenerator.email(),
+            "phone": lambda: DataGenerator.phone(),
+            "amount": lambda: DataGenerator.amount(),
+            "invoice_number": lambda: DataGenerator.invoice_number(),
+            "password": lambda: DataGenerator.password(),
+            "username": lambda: DataGenerator.email().split("@")[0],
+            "date": lambda: DataGenerator.date(),
+            "description": lambda: f"Payment for {DataGenerator.invoice_number()}",
+            "product": lambda: random.choice(["Item A", "Item B", "Item C", "Product X"]),
+        }
+        
+        generator = generators.get(data_type, lambda: f"Value_{random.randint(1000, 9999)}")
+        return [generator() for _ in range(count)]
+    
+    async def generate_workflow_data(
+        self,
+        workflow_context: str,
+        iterations: int = 10
+    ) -> Dict[str, List[str]]:
+        """
+        Generate a complete dataset for a workflow.
+        
+        Args:
+            workflow_context: Description of the workflow
+            iterations: How many data sets to generate
+            
+        Returns:
+            Dictionary mapping data types to lists of values
+        """
+        data_types = [
+            "vendor_name", "person_name", "email", "phone",
+            "amount", "invoice_number", "description"
+        ]
+        
+        datasets = {}
+        
+        # Generate all data types in parallel
+        tasks = [
+            self.generate_dataset(workflow_context, dt, iterations)
+            for dt in data_types
+        ]
+        
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        
+        for dt, result in zip(data_types, results):
+            if isinstance(result, Exception):
+                logger.warning(f"Failed to generate {dt}: {result}")
+                datasets[dt] = self._fallback_data(dt, iterations)
+            else:
+                datasets[dt] = result
+        
+        return datasets
+
+    async def close(self):
+        """Close the HTTP client."""
+        if self._httpx:
+            await self._httpx.aclose()
+            self._httpx = None
+
+
+# =============================================================================
+# Static Data Generation (Fallback)
 # =============================================================================
 
 class DataGenerator:
-    """Generates realistic fake data for workflows."""
+    """Generates realistic fake data for workflows (static/fallback)."""
     
     FIRST_NAMES = ["James", "Mary", "John", "Patricia", "Robert", "Jennifer", "Michael", 
                    "Linda", "William", "Elizabeth", "David", "Barbara", "Richard", "Susan",
@@ -87,7 +300,7 @@ class DataGenerator:
 
 
 # =============================================================================
-# Mode 1: Extend Workflow
+# Mode 1: Extend Workflow (with LLM support)
 # =============================================================================
 
 class WorkflowExtender:
@@ -96,15 +309,18 @@ class WorkflowExtender:
     
     Usage:
         extender = WorkflowExtender(base_workflow)
-        extended = extender.generate(duration_hours=2, variation_level=0.3)
+        extended = await extender.generate(duration_hours=2, variation_level=0.3)
     """
     
-    def __init__(self, base_workflow: dict):
+    def __init__(self, base_workflow: dict, llm_generator: Optional[LLMDataGenerator] = None):
         self.base = base_workflow
         self.screens = base_workflow.get("screens", [])
         self.actions = base_workflow.get("actions", [])
-        
-    def generate(
+        self.llm = llm_generator
+        self._llm_data: Optional[Dict[str, List[str]]] = None
+        self._data_indices: Dict[str, int] = {}
+    
+    async def generate(
         self,
         duration_hours: float = 1.0,
         variation_level: float = 0.3,
@@ -129,6 +345,17 @@ class WorkflowExtender:
         iterations = max(1, int(target_duration_sec / base_duration_sec))
         
         logger.info(f"Base duration: {base_duration_sec:.0f}s, iterations needed: {iterations}")
+        
+        # Pre-generate LLM data if available
+        if self.llm and self.llm.available:
+            context = self._extract_workflow_context()
+            logger.info(f"Generating contextual data with LLM for: {context[:50]}...")
+            try:
+                self._llm_data = await self.llm.generate_workflow_data(context, iterations + 10)
+                logger.info("LLM data generation complete")
+            except Exception as e:
+                logger.warning(f"LLM data generation failed, using fallback: {e}")
+                self._llm_data = None
         
         extended_actions = []
         current_time = 0
@@ -166,10 +393,30 @@ class WorkflowExtender:
             "iterations": iterations,
             "screens": self.screens,  # Keep same screens
             "actions": extended_actions,
-            "start_screen_id": self.base.get("start_screen_id")
+            "start_screen_id": self.base.get("start_screen_id"),
+            "data_source": "llm" if self._llm_data else "static"
         }
         
         return extended
+    
+    def _extract_workflow_context(self) -> str:
+        """Extract context from workflow for LLM data generation."""
+        parts = []
+        
+        name = self.base.get("name", "")
+        if name:
+            parts.append(name)
+        
+        desc = self.base.get("description", "")
+        if desc:
+            parts.append(desc)
+        
+        # Get screen names
+        screen_names = [s.get("name", "") for s in self.screens if s.get("name")]
+        if screen_names:
+            parts.append(f"Screens: {', '.join(screen_names)}")
+        
+        return " | ".join(parts) if parts else "Business workflow"
     
     def _estimate_base_duration(self) -> float:
         """Estimate duration of base workflow in seconds."""
@@ -201,28 +448,57 @@ class WorkflowExtender:
             
             # Apply variations based on action type
             if random.random() < variation:
-                varied_action = self._vary_action(varied_action)
+                varied_action = self._vary_action(varied_action, iteration)
             
             varied_actions.append(varied_action)
         
         return varied_actions
     
-    def _vary_action(self, action: dict) -> dict:
+    def _get_llm_value(self, data_type: str) -> Optional[str]:
+        """Get a value from LLM-generated data."""
+        if not self._llm_data or data_type not in self._llm_data:
+            return None
+        
+        values = self._llm_data[data_type]
+        if not values:
+            return None
+        
+        # Round-robin through values
+        idx = self._data_indices.get(data_type, 0)
+        value = values[idx % len(values)]
+        self._data_indices[data_type] = idx + 1
+        
+        return value
+    
+    def _vary_action(self, action: dict, iteration: int) -> dict:
         """Apply variation to an action."""
         action = action.copy()
         action_type = action.get("type", "")
         
         if action_type == "type":
-            # Vary typed values
             value = action.get("value", "")
+            
+            # Try LLM data first, then fallback
             if "@" in str(value):  # Email
-                action["value"] = DataGenerator.email()
-            elif str(value).replace(".", "").replace(",", "").isdigit():  # Number/amount
-                action["value"] = DataGenerator.amount()
+                new_val = self._get_llm_value("email")
+                action["value"] = new_val or DataGenerator.email()
+            elif str(value).replace(".", "").replace(",", "").isdigit():  # Amount
+                new_val = self._get_llm_value("amount")
+                action["value"] = new_val or DataGenerator.amount()
             elif "/" in str(value) and len(str(value)) <= 10:  # Date
-                action["value"] = DataGenerator.date()
+                new_val = self._get_llm_value("date")
+                action["value"] = new_val or DataGenerator.date()
             elif "pass" in str(value).lower() or "P@ss" in str(value):  # Password
-                action["value"] = DataGenerator.password()
+                new_val = self._get_llm_value("password")
+                action["value"] = new_val or DataGenerator.password()
+            elif len(str(value)) > 10:  # Longer text - could be description/name
+                # Try to match by pattern
+                if any(c.isupper() for c in str(value)) and " " in str(value):
+                    new_val = self._get_llm_value("person_name") or self._get_llm_value("vendor_name")
+                    action["value"] = new_val or DataGenerator.name()
+                else:
+                    new_val = self._get_llm_value("description")
+                    action["value"] = new_val or f"Transaction {iteration+1}"
         
         elif action_type == "select":
             # Could vary select options if we knew the options
@@ -241,19 +517,13 @@ class WorkflowExtender:
 
 
 # =============================================================================
-# Mode 2: Prompt-based Generation
+# Mode 2: Prompt-based Generation (with LLM support)
 # =============================================================================
 
 class PromptWorkflowGenerator:
     """
     Generates workflows from natural language prompts.
-    
-    Usage:
-        generator = PromptWorkflowGenerator()
-        workflow = await generator.generate(
-            "Create a payment processing workflow with login, 
-             entering payment details, and confirmation"
-        )
+    Can use LLM for both workflow structure and data generation.
     """
     
     # Workflow templates for common scenarios
@@ -376,14 +646,16 @@ class PromptWorkflowGenerator:
         }
     }
     
-    def __init__(self, vlm_client=None):
+    def __init__(self, llm_generator: Optional[LLMDataGenerator] = None):
         """
         Initialize generator.
         
         Args:
-            vlm_client: Optional VLM client for advanced generation
+            llm_generator: Optional LLM client for advanced generation
         """
-        self.vlm_client = vlm_client
+        self.llm = llm_generator
+        self._llm_data: Optional[Dict[str, List[str]]] = None
+        self._data_indices: Dict[str, int] = {}
     
     async def generate(
         self,
@@ -405,6 +677,16 @@ class PromptWorkflowGenerator:
             Complete workflow definition
         """
         logger.info(f"Generating workflow from prompt: {prompt[:50]}...")
+        
+        # Pre-generate LLM data if available
+        if self.llm and self.llm.available:
+            logger.info("Generating contextual data with LLM...")
+            try:
+                self._llm_data = await self.llm.generate_workflow_data(prompt, num_iterations * 5 + 10)
+                logger.info("LLM data generation complete")
+            except Exception as e:
+                logger.warning(f"LLM data generation failed, using fallback: {e}")
+                self._llm_data = None
         
         # Parse prompt to identify workflow components
         components = self._parse_prompt(prompt)
@@ -453,11 +735,14 @@ class PromptWorkflowGenerator:
                     action_copy = action.copy()
                     action_copy["id"] = f"{action['id']}_iter{i}"
                     # Re-substitute values for variation
-                    if "value" in action_copy and "{" not in str(action_copy.get("value", "")):
-                        if "@" in str(action_copy.get("value", "")):
-                            action_copy["value"] = DataGenerator.email()
-                        elif str(action_copy.get("value", "")).replace(".", "").isdigit():
-                            action_copy["value"] = DataGenerator.amount()
+                    if "value" in action_copy:
+                        val = action_copy.get("value", "")
+                        if "@" in str(val):
+                            action_copy["value"] = self._get_llm_value("email") or DataGenerator.email()
+                        elif str(val).replace(".", "").replace(",", "").isdigit():
+                            action_copy["value"] = self._get_llm_value("amount") or DataGenerator.amount()
+                        elif "P@ss" in str(val) or "pass" in str(val).lower():
+                            action_copy["value"] = self._get_llm_value("password") or DataGenerator.password()
                     actions.append(action_copy)
         
         workflow = {
@@ -469,10 +754,79 @@ class PromptWorkflowGenerator:
             "prompt": prompt,
             "screens": screens,
             "actions": actions,
-            "start_screen_id": screens[0]["id"] if screens else None
+            "start_screen_id": screens[0]["id"] if screens else None,
+            "data_source": "llm" if self._llm_data else "static"
         }
         
         return workflow
+    
+    async def generate_full_workflow_with_llm(self, prompt: str, app_name: str = "Generated App") -> dict:
+        """
+        Use LLM to generate the entire workflow structure (not just data).
+        
+        This is more powerful but slower - the LLM designs the screens and actions.
+        """
+        if not self.llm or not self.llm.available:
+            return await self.generate(prompt, app_name)
+        
+        llm_prompt = f"""Design a complete workflow for this use case:
+
+{prompt}
+
+Return a JSON object with this structure:
+{{
+  "name": "Workflow Name",
+  "screens": [
+    {{
+      "id": "screen_id",
+      "name": "Screen Name",
+      "elements": [
+        {{"id": "elem_id", "type": "text|password|select|button", "label": "Label"}}
+      ]
+    }}
+  ],
+  "actions": [
+    {{"type": "click|type|select|wait", "element_id": "target", "value": "for type/select"}}
+  ]
+}}
+
+Design realistic screens with appropriate form fields for the business context.
+Include 3-6 screens and realistic actions between them.
+Return ONLY valid JSON, no explanation."""
+
+        try:
+            response = await self.llm._call_gemini(llm_prompt)
+            
+            # Extract JSON from response
+            json_start = response.find("{")
+            json_end = response.rfind("}") + 1
+            if json_start >= 0 and json_end > json_start:
+                workflow = json.loads(response[json_start:json_end])
+                workflow["id"] = f"llm_workflow_{uuid.uuid4().hex[:8]}"
+                workflow["created_at"] = datetime.now().isoformat()
+                workflow["source"] = "llm_generated"
+                workflow["prompt"] = prompt
+                return workflow
+        except Exception as e:
+            logger.warning(f"LLM workflow generation failed: {e}")
+        
+        # Fallback to template-based
+        return await self.generate(prompt, app_name)
+    
+    def _get_llm_value(self, data_type: str) -> Optional[str]:
+        """Get a value from LLM-generated data."""
+        if not self._llm_data or data_type not in self._llm_data:
+            return None
+        
+        values = self._llm_data[data_type]
+        if not values:
+            return None
+        
+        idx = self._data_indices.get(data_type, 0)
+        value = values[idx % len(values)]
+        self._data_indices[data_type] = idx + 1
+        
+        return value
     
     def _parse_prompt(self, prompt: str) -> List[str]:
         """Parse prompt to identify workflow components."""
@@ -503,24 +857,47 @@ class PromptWorkflowGenerator:
     
     def _substitute_value(self, value: str) -> str:
         """Substitute placeholder values with generated data."""
-        substitutions = {
-            "{email}": DataGenerator.email(),
-            "{password}": DataGenerator.password(),
-            "{name}": DataGenerator.name(),
-            "{company}": DataGenerator.company(),
-            "{phone}": DataGenerator.phone(),
-            "{amount}": DataGenerator.amount(),
-            "{date}": DataGenerator.date(),
-            "{invoice}": DataGenerator.invoice_number(),
-            "{card}": DataGenerator.card_number(),
-            "{description}": f"Payment for {DataGenerator.invoice_number()}",
-            "{search_term}": DataGenerator.company()[:10],
-            "{category}": random.choice(["Option A", "Option B", "Option C"])
+        # Try LLM data first
+        llm_map = {
+            "{email}": "email",
+            "{password}": "password",
+            "{name}": "person_name",
+            "{company}": "vendor_name",
+            "{phone}": "phone",
+            "{amount}": "amount",
+            "{date}": "date",
+            "{invoice}": "invoice_number",
+            "{description}": "description",
+            "{search_term}": "vendor_name",
         }
         
-        for placeholder, replacement in substitutions.items():
+        for placeholder, data_type in llm_map.items():
             if placeholder in value:
-                value = value.replace(placeholder, replacement)
+                llm_val = self._get_llm_value(data_type)
+                if llm_val:
+                    value = value.replace(placeholder, llm_val)
+                    continue
+                
+                # Fallback to static
+                fallback_map = {
+                    "{email}": DataGenerator.email(),
+                    "{password}": DataGenerator.password(),
+                    "{name}": DataGenerator.name(),
+                    "{company}": DataGenerator.company(),
+                    "{phone}": DataGenerator.phone(),
+                    "{amount}": DataGenerator.amount(),
+                    "{date}": DataGenerator.date(),
+                    "{invoice}": DataGenerator.invoice_number(),
+                    "{description}": f"Payment for {DataGenerator.invoice_number()}",
+                    "{search_term}": DataGenerator.company()[:10],
+                }
+                value = value.replace(placeholder, fallback_map.get(placeholder, ""))
+        
+        # Handle remaining placeholders
+        if "{card}" in value:
+            value = value.replace("{card}", DataGenerator.card_number())
+        if "{category}" in value:
+            value = value.replace("{category}", random.choice(["Option A", "Option B", "Option C"]))
         
         return value
 
@@ -533,17 +910,21 @@ def generate_extended_session(
     base_workflow_path: Path,
     output_path: Path,
     duration_hours: float = 1.0,
-    variation: float = 0.3
+    variation: float = 0.3,
+    gemini_key: Optional[str] = None
 ) -> Path:
     """CLI helper to generate extended session."""
     with open(base_workflow_path) as f:
         base = json.load(f)
     
-    extender = WorkflowExtender(base)
-    extended = extender.generate(
+    llm = LLMDataGenerator(api_key=gemini_key) if gemini_key else None
+    extender = WorkflowExtender(base, llm_generator=llm)
+    
+    # Run async
+    extended = asyncio.run(extender.generate(
         duration_hours=duration_hours,
         variation_level=variation
-    )
+    ))
     
     with open(output_path, "w") as f:
         json.dump(extended, f, indent=2)
@@ -555,17 +936,27 @@ async def generate_from_prompt(
     prompt: str,
     output_path: Path,
     app_name: str = "Generated App",
-    duration_minutes: float = 5.0
+    num_iterations: int = 3,
+    gemini_key: Optional[str] = None,
+    use_llm_structure: bool = False
 ) -> Path:
     """CLI helper to generate workflow from prompt."""
-    generator = PromptWorkflowGenerator()
-    workflow = await generator.generate(
-        prompt=prompt,
-        app_name=app_name,
-        duration_minutes=duration_minutes
-    )
+    llm = LLMDataGenerator(api_key=gemini_key) if gemini_key else None
+    generator = PromptWorkflowGenerator(llm_generator=llm)
+    
+    if use_llm_structure and llm and llm.available:
+        workflow = await generator.generate_full_workflow_with_llm(prompt, app_name)
+    else:
+        workflow = await generator.generate(
+            prompt=prompt,
+            app_name=app_name,
+            num_iterations=num_iterations
+        )
     
     with open(output_path, "w") as f:
         json.dump(workflow, f, indent=2)
+    
+    if llm:
+        await llm.close()
     
     return output_path

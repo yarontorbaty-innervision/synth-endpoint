@@ -1,0 +1,226 @@
+{
+  "name": "Medical Clinic Patient Check-In",
+  "screens": [
+    {
+      "id": "login_screen",
+      "name": "Login",
+      "elements": [
+        {
+          "id": "username",
+          "type": "text",
+          "label": "Username"
+        },
+        {
+          "id": "password",
+          "type": "password",
+          "label": "Password"
+        },
+        {
+          "id": "login_button",
+          "type": "button",
+          "label": "Login"
+        }
+      ]
+    },
+    {
+      "id": "patient_search_screen",
+      "name": "Patient Search",
+      "elements": [
+        {
+          "id": "patient_name",
+          "type": "text",
+          "label": "Patient Name"
+        },
+        {
+          "id": "search_button",
+          "type": "button",
+          "label": "Search"
+        },
+        {
+          "id": "patient_list",
+          "type": "select",
+          "label": "Select Patient"
+        }
+      ]
+    },
+    {
+      "id": "insurance_verification_screen",
+      "name": "Insurance Verification",
+      "elements": [
+        {
+          "id": "insurance_provider",
+          "type": "text",
+          "label": "Insurance Provider"
+        },
+        {
+          "id": "policy_number",
+          "type": "text",
+          "label": "Policy Number"
+        },
+        {
+          "id": "group_number",
+          "type": "text",
+          "label": "Group Number"
+        },
+        {
+          "id": "verify_button",
+          "type": "button",
+          "label": "Verify Insurance"
+        },
+        {
+          "id": "insurance_status",
+          "type": "text",
+          "label": "Insurance Status"
+        }
+      ]
+    },
+    {
+      "id": "appointment_scheduling_screen",
+      "name": "Appointment Scheduling",
+      "elements": [
+        {
+          "id": "appointment_date",
+          "type": "text",
+          "label": "Appointment Date"
+        },
+        {
+          "id": "appointment_time",
+          "type": "select",
+          "label": "Appointment Time"
+        },
+        {
+          "id": "doctor_selection",
+          "type": "select",
+          "label": "Doctor"
+        },
+        {
+          "id": "reason_for_visit",
+          "type": "text",
+          "label": "Reason for Visit"
+        },
+        {
+          "id": "schedule_button",
+          "type": "button",
+          "label": "Schedule Appointment"
+        }
+      ]
+    },
+    {
+      "id": "confirmation_screen",
+      "name": "Confirmation",
+      "elements": [
+        {
+          "id": "confirmation_message",
+          "type": "text",
+          "label": "Confirmation Message"
+        },
+        {
+          "id": "print_button",
+          "type": "button",
+          "label": "Print Confirmation"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "type": "type",
+      "element_id": "username",
+      "value": "receptionist1"
+    },
+    {
+      "type": "type",
+      "element_id": "password",
+      "value": "password123"
+    },
+    {
+      "type": "click",
+      "element_id": "login_button"
+    },
+    {
+      "type": "wait",
+      "element_id": "patient_search_screen"
+    },
+    {
+      "type": "type",
+      "element_id": "patient_name",
+      "value": "John Doe"
+    },
+    {
+      "type": "click",
+      "element_id": "search_button"
+    },
+    {
+      "type": "wait",
+      "element_id": "patient_list"
+    },
+    {
+      "type": "select",
+      "element_id": "patient_list",
+      "value": "John Doe - 1234567890"
+    },
+    {
+      "type": "wait",
+      "element_id": "insurance_verification_screen"
+    },
+    {
+      "type": "type",
+      "element_id": "insurance_provider",
+      "value": "United Healthcare"
+    },
+    {
+      "type": "type",
+      "element_id": "policy_number",
+      "value": "12345ABCDE"
+    },
+    {
+      "type": "type",
+      "element_id": "group_number",
+      "value": "XYZ789"
+    },
+    {
+      "type": "click",
+      "element_id": "verify_button"
+    },
+    {
+      "type": "wait",
+      "element_id": "appointment_scheduling_screen"
+    },
+    {
+      "type": "type",
+      "element_id": "appointment_date",
+      "value": "2024-03-15"
+    },
+    {
+      "type": "select",
+      "element_id": "appointment_time",
+      "value": "10:00 AM"
+    },
+    {
+      "type": "select",
+      "element_id": "doctor_selection",
+      "value": "Dr. Smith"
+    },
+    {
+      "type": "type",
+      "element_id": "reason_for_visit",
+      "value": "Checkup"
+    },
+    {
+      "type": "click",
+      "element_id": "schedule_button"
+    },
+    {
+      "type": "wait",
+      "element_id": "confirmation_screen"
+    },
+    {
+      "type": "click",
+      "element_id": "print_button"
+    }
+  ],
+  "id": "llm_workflow_bde13810",
+  "created_at": "2026-01-14T18:33:53.829065",
+  "source": "llm_generated",
+  "prompt": "Medical clinic patient check-in workflow: receptionist logs in, searches patient by name, verifies insurance, schedules appointment, prints confirmation"
+}
