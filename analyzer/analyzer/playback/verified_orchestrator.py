@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 import httpx
 import pyautogui
@@ -33,6 +33,24 @@ class VerificationResult:
     error_message: Optional[str] = None
     suggested_action: Optional[str] = None
     screenshot_path: Optional[str] = None
+    recovery_action: Optional[str] = None  # What the agent should do to fix
+
+
+class RecoveryAction:
+    """Possible recovery actions the agent can take."""
+    FOCUS_WINDOW = "focus_window"
+    DISMISS_DIALOG = "dismiss_dialog"
+    CLICK_OK = "click_ok"
+    CLICK_CANCEL = "click_cancel"
+    PRESS_ESCAPE = "press_escape"
+    PRESS_ENTER = "press_enter"
+    SCROLL_DOWN = "scroll_down"
+    SCROLL_UP = "scroll_up"
+    NAVIGATE_BACK = "navigate_back"
+    NAVIGATE_FORWARD = "navigate_forward"
+    WAIT = "wait"
+    RETRY = "retry"
+    SKIP = "skip"
 
 
 @dataclass
@@ -133,13 +151,28 @@ Please analyze the screenshot and respond with a JSON object:
     "observation": "...",   // What do you see in the screenshot?
     "error_detected": true/false,  // Is there an error message visible?
     "error_message": "..." or null,  // The error message text if any
-    "suggested_action": "..." or null  // What to do if failed (retry, wait, skip)
+    "suggested_action": "..." or null,  // Human-readable suggestion
+    "recovery_action": "..." or null  // One of: focus_window, dismiss_dialog, click_ok, click_cancel, press_escape, press_enter, scroll_down, scroll_up, navigate_back, wait, retry, skip
 }}
+
+RECOVERY ACTIONS to suggest:
+- "focus_window" - if the app window appears minimized or not in focus
+- "dismiss_dialog" - if there's an unexpected popup/dialog blocking the UI
+- "click_ok" - if there's an OK button that needs to be clicked
+- "click_cancel" - if there's a Cancel button to dismiss something
+- "press_escape" - if pressing Escape might close a dialog
+- "press_enter" - if pressing Enter might confirm something
+- "scroll_down" / "scroll_up" - if the target element might be out of view
+- "navigate_back" - if we're on the wrong screen and need to go back
+- "wait" - if the UI appears to be loading
+- "retry" - if the action should simply be retried
+- "skip" - if this action should be skipped
 
 Focus on:
 1. Is the expected UI state visible?
 2. Are there any error dialogs, alerts, or warning messages?
 3. Does the screen match what should appear after the action?
+4. What corrective action would help fix the issue?
 
 Respond ONLY with the JSON object, no other text."""
 
@@ -231,7 +264,8 @@ Respond ONLY with the JSON object, no other text."""
                 message=data.get("observation", ""),
                 error_detected=data.get("error_detected", False),
                 error_message=data.get("error_message"),
-                suggested_action=data.get("suggested_action")
+                suggested_action=data.get("suggested_action"),
+                recovery_action=data.get("recovery_action")
             )
         except (json.JSONDecodeError, KeyError, TypeError):
             # If parsing fails, try to infer from text
@@ -239,11 +273,23 @@ Respond ONLY with the JSON object, no other text."""
             success = "success" in response_lower or "correct" in response_lower
             error = "error" in response_lower or "failed" in response_lower
             
+            # Try to infer recovery action from text
+            recovery = None
+            if "minimized" in response_lower or "focus" in response_lower:
+                recovery = RecoveryAction.FOCUS_WINDOW
+            elif "dialog" in response_lower or "popup" in response_lower:
+                recovery = RecoveryAction.DISMISS_DIALOG
+            elif "loading" in response_lower or "wait" in response_lower:
+                recovery = RecoveryAction.WAIT
+            elif "scroll" in response_lower:
+                recovery = RecoveryAction.SCROLL_DOWN
+            
             return VerificationResult(
                 success=success and not error,
                 confidence=0.5,
                 message=response[:200],
-                error_detected=error
+                error_detected=error,
+                recovery_action=recovery
             )
 
 
@@ -321,6 +367,181 @@ class VerifiedOrchestrator:
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
     
+    async def execute_recovery(self, recovery_action: str) -> bool:
+        """
+        Execute a recovery action suggested by the VLM.
+        
+        Returns True if recovery was executed successfully.
+        """
+        print(f"   🔧 Recovery: {recovery_action}")
+        
+        try:
+            if recovery_action == RecoveryAction.FOCUS_WINDOW:
+                await self.focus_window()
+                await asyncio.sleep(0.5)
+                return True
+            
+            elif recovery_action == RecoveryAction.DISMISS_DIALOG:
+                # Try Escape first, then click away
+                self.os.press_key("escape")
+                await asyncio.sleep(0.3)
+                return True
+            
+            elif recovery_action == RecoveryAction.CLICK_OK:
+                # Look for OK button and click it
+                screenshot = pyautogui.screenshot()
+                ok_location = self._find_button_in_screenshot(screenshot, ["OK", "Ok", "ok", "Okay"])
+                if ok_location:
+                    self.os.move_to(ok_location[0], ok_location[1], duration=0.2)
+                    self.os.click()
+                    await asyncio.sleep(0.3)
+                    return True
+                else:
+                    # Try pressing Enter as fallback
+                    self.os.press_key("enter")
+                    await asyncio.sleep(0.3)
+                    return True
+            
+            elif recovery_action == RecoveryAction.CLICK_CANCEL:
+                # Look for Cancel button
+                screenshot = pyautogui.screenshot()
+                cancel_location = self._find_button_in_screenshot(screenshot, ["Cancel", "CANCEL"])
+                if cancel_location:
+                    self.os.move_to(cancel_location[0], cancel_location[1], duration=0.2)
+                    self.os.click()
+                    await asyncio.sleep(0.3)
+                    return True
+                else:
+                    self.os.press_key("escape")
+                    await asyncio.sleep(0.3)
+                    return True
+            
+            elif recovery_action == RecoveryAction.PRESS_ESCAPE:
+                self.os.press_key("escape")
+                await asyncio.sleep(0.3)
+                return True
+            
+            elif recovery_action == RecoveryAction.PRESS_ENTER:
+                self.os.press_key("enter")
+                await asyncio.sleep(0.3)
+                return True
+            
+            elif recovery_action == RecoveryAction.SCROLL_DOWN:
+                pyautogui.scroll(-3)  # Scroll down
+                await asyncio.sleep(0.3)
+                return True
+            
+            elif recovery_action == RecoveryAction.SCROLL_UP:
+                pyautogui.scroll(3)  # Scroll up
+                await asyncio.sleep(0.3)
+                return True
+            
+            elif recovery_action == RecoveryAction.NAVIGATE_BACK:
+                # Try to go back in the app
+                screens = self.workflow.get("screens", [])
+                current_idx = next(
+                    (i for i, s in enumerate(screens) if s["id"] == self.current_screen),
+                    0
+                )
+                if current_idx > 0:
+                    await self.navigate_to(screens[current_idx - 1]["id"])
+                    return True
+                return False
+            
+            elif recovery_action == RecoveryAction.NAVIGATE_FORWARD:
+                # Navigate to next screen
+                screens = self.workflow.get("screens", [])
+                current_idx = next(
+                    (i for i, s in enumerate(screens) if s["id"] == self.current_screen),
+                    0
+                )
+                if current_idx < len(screens) - 1:
+                    await self.navigate_to(screens[current_idx + 1]["id"])
+                    return True
+                return False
+            
+            elif recovery_action == RecoveryAction.WAIT:
+                print(f"   ⏳ Waiting 2 seconds...")
+                await asyncio.sleep(2.0)
+                return True
+            
+            elif recovery_action == RecoveryAction.RETRY:
+                # Just signal to retry - handled by caller
+                return True
+            
+            elif recovery_action == RecoveryAction.SKIP:
+                # Signal to skip - handled by caller
+                return True
+            
+            else:
+                print(f"   ⚠️  Unknown recovery action: {recovery_action}")
+                return False
+                
+        except Exception as e:
+            print(f"   ❌ Recovery failed: {e}")
+            return False
+    
+    def _find_button_in_screenshot(
+        self, 
+        screenshot: Image.Image, 
+        button_texts: List[str]
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Try to find a button with given text in screenshot using OCR.
+        Returns (x, y) center coordinates if found.
+        """
+        try:
+            import pytesseract
+            
+            # Convert to grayscale for better OCR
+            gray = screenshot.convert('L')
+            
+            # Get OCR data with bounding boxes
+            data = pytesseract.image_to_data(gray, output_type=pytesseract.Output.DICT)
+            
+            for i, text in enumerate(data['text']):
+                if text.strip() in button_texts:
+                    x = data['left'][i] + data['width'][i] // 2
+                    y = data['top'][i] + data['height'][i] // 2
+                    return (x, y)
+            
+            return None
+        except ImportError:
+            # pytesseract not available
+            return None
+        except Exception:
+            return None
+    
+    async def quick_health_check(self) -> Tuple[bool, Optional[str]]:
+        """
+        Quick heuristic check for common issues (no VLM needed).
+        
+        Returns (is_healthy, suggested_recovery_action)
+        """
+        try:
+            # Check if app is responding
+            resp = await self.client.get(f"{self.app_url}/status", timeout=2.0)
+            if resp.status_code != 200:
+                return False, RecoveryAction.WAIT
+            
+            data = resp.json()
+            
+            # Check if window is visible
+            window_bounds = data.get("window", {})
+            if window_bounds:
+                x = window_bounds.get("x", 0)
+                y = window_bounds.get("y", 0)
+                # If window is off-screen, it might be minimized
+                if x < -1000 or y < -1000:
+                    return False, RecoveryAction.FOCUS_WINDOW
+            
+            return True, None
+            
+        except httpx.TimeoutException:
+            return False, RecoveryAction.WAIT
+        except Exception:
+            return False, RecoveryAction.FOCUS_WINDOW
+    
     def capture_screenshot(self, name: str = None) -> Image.Image:
         """Capture the current screen."""
         screenshot = pyautogui.screenshot()
@@ -340,7 +561,12 @@ class VerifiedOrchestrator:
         elements: Dict[str, Any]
     ) -> ActionResult:
         """
-        Execute an action with visual verification.
+        Execute an action with visual verification and intelligent recovery.
+        
+        If verification fails, the agent will:
+        1. Analyze what went wrong
+        2. Execute a recovery action (focus window, dismiss dialog, etc.)
+        3. Retry the original action
         
         Returns ActionResult with verification status.
         """
@@ -361,11 +587,20 @@ class VerifiedOrchestrator:
                     result.executed = True
                 else:
                     print(f"   ⚠️  Element '{target}' not found")
+                    # Try recovery: maybe we need to scroll or navigate
+                    if attempt < self.max_retries:
+                        await self.execute_recovery(RecoveryAction.SCROLL_DOWN)
+                        # Refresh elements
+                        state = await self.get_elements()
+                        elements = state.get("elements", {})
                     result.executed = False
-                    break
+                    continue
             except Exception as e:
                 print(f"   ❌ Execution error: {e}")
                 result.executed = False
+                # Try focusing window as recovery
+                if attempt < self.max_retries:
+                    await self.execute_recovery(RecoveryAction.FOCUS_WINDOW)
                 continue
             
             # Wait for UI to update
@@ -394,6 +629,24 @@ class VerifiedOrchestrator:
                     print(f"   ⚠️  Verification failed: {verification.message[:50]}")
                     if verification.error_detected:
                         print(f"   🚨 Error detected: {verification.error_message}")
+                    
+                    # Check if VLM suggested a recovery action
+                    if verification.recovery_action:
+                        print(f"   💡 VLM suggests: {verification.recovery_action}")
+                        
+                        if verification.recovery_action == RecoveryAction.SKIP:
+                            print(f"   ⏭️  Skipping this action")
+                            result.verified = False
+                            break
+                        
+                        # Execute the recovery action
+                        recovery_success = await self.execute_recovery(verification.recovery_action)
+                        
+                        if recovery_success:
+                            # Refresh UI state after recovery
+                            await asyncio.sleep(0.3)
+                            state = await self.get_elements()
+                            elements = state.get("elements", {})
                     
                     if attempt < self.max_retries:
                         print(f"   🔄 Retrying ({attempt + 1}/{self.max_retries})...")
@@ -466,7 +719,12 @@ class VerifiedOrchestrator:
     
     async def play_workflow_verified(self) -> AuditReport:
         """
-        Play the entire workflow with verification.
+        Play the entire workflow with verification and intelligent recovery.
+        
+        The agent will:
+        - Verify each action succeeded via VLM
+        - Detect errors and take corrective action
+        - Retry failed actions with recovery strategies
         
         Returns an audit report of all actions.
         """
@@ -475,15 +733,24 @@ class VerifiedOrchestrator:
         
         self.audit.total_actions = len(actions)
         
-        print(f"\n🔍 VERIFIED PLAYBACK MODE")
+        print(f"\n🔍 VERIFIED PLAYBACK MODE (with Recovery)")
         print(f"   Provider: {self.verifier.provider}")
         print(f"   Max retries: {self.max_retries}")
         print(f"   Screenshots: {self.screenshots_dir}")
+        print(f"   Recovery: ENABLED")
         print()
         
         for i, screen in enumerate(screens):
             screen_id = screen["id"]
+            self.current_screen = screen_id
             print(f"\n📺 Screen {i+1}/{len(screens)}: {screen.get('name', screen_id)}")
+            
+            # Quick health check before each screen
+            is_healthy, recovery = await self.quick_health_check()
+            if not is_healthy and recovery:
+                print(f"   ⚠️  Health check failed, attempting recovery...")
+                await self.execute_recovery(recovery)
+                await asyncio.sleep(0.5)
             
             # Get current state
             state = await self.get_elements()
