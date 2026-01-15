@@ -323,7 +323,108 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
         return nav
         
     def _write_styles_css(self) -> None:
-        css = ''':root { --bg: #1a1a2e; --bg2: #16213e; --accent: #e94560; --text: #eaeaea; --text2: #a0a0a0; --input-bg: #0d1b2a; --border: #1b3a5c; }
+        style = self.workflow.get("style", "").lower()
+        css = self._get_style_css(style)
+        (self.output_dir / "src" / "renderer" / "styles.css").write_text(css)
+    
+    def _get_style_css(self, style: str) -> str:
+        """Get CSS based on workflow style preference."""
+        
+        if "sap" in style or "2000" in style or "enterprise" in style:
+            # Classic SAP/Enterprise 2000s style
+            return '''/* SAP Enterprise Style */
+:root { --bg: #d4d0c8; --bg2: #ece9d8; --accent: #003399; --text: #000000; --text2: #333333; --input-bg: #ffffff; --border: #808080; --highlight: #316ac5; }
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: "Segoe UI", Tahoma, sans-serif; font-size: 11px; background: var(--bg); color: var(--text); min-height: 100vh; }
+.screen { display: flex; flex-direction: column; min-height: 100vh; }
+header { background: linear-gradient(180deg, #0054e3 0%, #003399 100%); padding: 4px 8px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #002266; }
+header h1 { font-size: 12px; font-weight: bold; color: white; text-shadow: 1px 1px 1px rgba(0,0,0,0.3); }
+.screen-id { font-size: 10px; color: #ccc; background: rgba(0,0,0,0.2); padding: 2px 8px; }
+main { flex: 1; padding: 8px; background: var(--bg); }
+.form { background: var(--bg2); border: 2px groove #fff; padding: 12px; max-width: 500px; }
+.form-group { margin-bottom: 8px; display: flex; align-items: center; }
+.form-group label { width: 140px; font-size: 11px; color: var(--text); text-align: right; padding-right: 8px; }
+input, select, textarea { flex: 1; padding: 3px 4px; font-size: 11px; font-family: "Segoe UI", Tahoma, sans-serif; color: var(--text); background: var(--input-bg); border: 1px solid var(--border); border-style: inset; }
+input:focus, select:focus { outline: 1px dotted var(--highlight); }
+.button-group { margin-top: 12px; display: flex; justify-content: flex-end; gap: 4px; }
+.btn { padding: 4px 16px; font-size: 11px; font-family: "Segoe UI", Tahoma, sans-serif; background: var(--bg2); color: var(--text); border: 2px outset #fff; cursor: pointer; min-width: 75px; }
+.btn:hover { background: #e8e4d8; }
+.btn:active, .btn.clicked { border-style: inset; }
+.highlighted { background: var(--highlight) !important; color: white !important; }
+'''
+        
+        elif "90" in style or "windows" in style and "95" in style or "98" in style:
+            # Windows 95/98 style
+            return '''/* Windows 95/98 Style */
+:root { --bg: #c0c0c0; --bg2: #c0c0c0; --accent: #000080; --text: #000000; --text2: #000000; --input-bg: #ffffff; --border: #808080; }
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: "MS Sans Serif", Tahoma, sans-serif; font-size: 11px; background: var(--bg); color: var(--text); min-height: 100vh; }
+.screen { display: flex; flex-direction: column; min-height: 100vh; border: 2px outset #dfdfdf; }
+header { background: linear-gradient(90deg, #000080 0%, #1084d0 100%); padding: 3px 4px; display: flex; justify-content: space-between; align-items: center; }
+header h1 { font-size: 11px; font-weight: bold; color: white; }
+.screen-id { font-size: 9px; color: #ccc; }
+main { flex: 1; padding: 8px; background: var(--bg); }
+.form { background: var(--bg2); border: 2px groove #dfdfdf; padding: 8px; max-width: 400px; }
+.form-group { margin-bottom: 6px; }
+.form-group label { display: block; font-size: 11px; margin-bottom: 2px; }
+input, select { width: 100%; padding: 2px; font-size: 11px; font-family: "MS Sans Serif", Tahoma; background: var(--input-bg); border: 2px inset #808080; }
+input:focus, select:focus { outline: 1px dotted black; }
+.button-group { margin-top: 10px; text-align: center; }
+.btn { padding: 4px 12px; font-size: 11px; font-family: "MS Sans Serif", Tahoma; background: var(--bg); border: 2px outset #dfdfdf; cursor: pointer; min-width: 75px; }
+.btn:active, .btn.clicked { border: 2px inset #808080; }
+.highlighted { background: var(--accent) !important; color: white !important; }
+'''
+        
+        elif "dos" in style or "80" in style or "terminal" in style:
+            # DOS/80s terminal style
+            return '''/* DOS Terminal Style */
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: "Courier New", "Lucida Console", monospace; font-size: 14px; background: #000080; color: #aaaaaa; min-height: 100vh; }
+.screen { display: flex; flex-direction: column; min-height: 100vh; padding: 8px; }
+header { background: #00aaaa; color: #000000; padding: 4px 8px; display: flex; justify-content: space-between; margin-bottom: 16px; }
+header h1 { font-size: 14px; font-weight: normal; }
+.screen-id { font-size: 12px; color: #000000; }
+main { flex: 1; }
+.form { max-width: 600px; }
+.form-group { margin-bottom: 8px; display: flex; }
+.form-group label { width: 200px; color: #ffff00; }
+input, select { flex: 1; padding: 0; font-size: 14px; font-family: "Courier New", monospace; color: #ffffff; background: #000080; border: none; border-bottom: 1px solid #555555; outline: none; }
+input:focus, select:focus { border-bottom-color: #00ffff; color: #00ffff; }
+select { background: #000080; }
+select option { background: #000080; color: #ffffff; }
+.button-group { margin-top: 16px; }
+.btn { padding: 4px 16px; font-size: 14px; font-family: "Courier New", monospace; background: #00aaaa; color: #000000; border: none; cursor: pointer; }
+.btn:hover { background: #00ffff; }
+.btn.clicked { background: #005555; }
+.highlighted { background: #ffff00 !important; color: #000000 !important; }
+'''
+        
+        elif "web" in style or "modern" in style or "saas" in style:
+            # Modern web/SaaS style
+            return '''/* Modern Web/SaaS Style */
+:root { --bg: #f8fafc; --bg2: #ffffff; --accent: #3b82f6; --text: #1e293b; --text2: #64748b; --input-bg: #ffffff; --border: #e2e8f0; }
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: "Inter", -apple-system, sans-serif; font-size: 14px; background: var(--bg); color: var(--text); min-height: 100vh; }
+.screen { display: flex; flex-direction: column; min-height: 100vh; }
+header { background: var(--bg2); padding: 16px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+header h1 { font-size: 18px; font-weight: 600; color: var(--text); }
+.screen-id { font-size: 12px; color: var(--text2); background: var(--bg); padding: 4px 12px; border-radius: 16px; }
+main { flex: 1; padding: 32px; display: flex; justify-content: center; align-items: flex-start; }
+.form { width: 100%; max-width: 420px; background: var(--bg2); padding: 32px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); }
+.form-group { margin-bottom: 20px; }
+.form-group label { display: block; font-size: 13px; font-weight: 500; color: var(--text2); margin-bottom: 6px; }
+input, select { width: 100%; padding: 10px 14px; font-size: 14px; color: var(--text); background: var(--input-bg); border: 1px solid var(--border); border-radius: 8px; transition: all 0.15s; }
+input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(59,130,246,0.1); }
+.button-group { margin-top: 24px; }
+.btn { width: 100%; padding: 12px 20px; font-size: 14px; font-weight: 500; background: var(--accent); color: white; border: none; border-radius: 8px; cursor: pointer; transition: all 0.15s; }
+.btn:hover { background: #2563eb; }
+.btn.clicked { transform: scale(0.98); }
+.highlighted { box-shadow: 0 0 0 3px var(--accent) !important; }
+'''
+        
+        else:
+            # Default dark modern style
+            return ''':root { --bg: #1a1a2e; --bg2: #16213e; --accent: #e94560; --text: #eaeaea; --text2: #a0a0a0; --input-bg: #0d1b2a; --border: #1b3a5c; }
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: -apple-system, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
 .screen { display: flex; flex-direction: column; min-height: 100vh; animation: fadeIn 0.3s; }
@@ -344,7 +445,6 @@ input:focus, select:focus { border-color: var(--accent); }
 .highlighted { animation: highlight 0.5s; }
 @keyframes highlight { 50% { box-shadow: 0 0 20px var(--accent); } }
 '''
-        (self.output_dir / "src" / "renderer" / "styles.css").write_text(css)
         
     def _write_workflow_json(self) -> None:
         (self.output_dir / "src" / "renderer" / "workflow.json").write_text(

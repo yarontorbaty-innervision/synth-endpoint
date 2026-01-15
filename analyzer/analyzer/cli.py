@@ -586,6 +586,12 @@ def extend(
     help="Number of workflow iterations with varied data"
 )
 @click.option(
+    "--style", "-s",
+    type=str,
+    default="modern",
+    help="UI style: dos/80s, windows-95/98, sap/2000s, web/modern (default: modern)"
+)
+@click.option(
     "--gemini-key", "-k",
     type=str,
     default=None,
@@ -612,6 +618,7 @@ def from_prompt(
     output: Path,
     name: str,
     iterations: int,
+    style: str,
     gemini_key: Optional[str],
     llm_structure: bool,
     generate_app: bool,
@@ -642,6 +649,7 @@ def from_prompt(
     click.echo(f"   \"{prompt[:80]}{'...' if len(prompt) > 80 else ''}\"")
     click.echo(f"\n   Name: {name}")
     click.echo(f"   Iterations: {iterations}")
+    click.echo(f"   Style: {style}")
     
     # Setup LLM generator if key provided
     gemini_key = gemini_key or os.environ.get("GEMINI_API_KEY")
@@ -665,6 +673,9 @@ def from_prompt(
             )
     
     workflow = asyncio.run(run_generation())
+    
+    # Add style to workflow
+    workflow["style"] = style
     
     with open(output, "w") as f:
         json.dump(workflow, f, indent=2)

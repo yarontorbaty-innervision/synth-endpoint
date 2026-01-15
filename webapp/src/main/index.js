@@ -121,6 +121,11 @@ ipcMain.handle('generate-session', async (event, options) => {
             args.push('-n', options.appName || 'Generated Workflow');
             args.push('-i', String(options.iterations || 3));
             
+            // Pass the style option
+            if (options.softwareStyle) {
+                args.push('-s', options.softwareStyle);
+            }
+            
             if (options.llmStructure) {
                 args.push('--llm-structure');
             }

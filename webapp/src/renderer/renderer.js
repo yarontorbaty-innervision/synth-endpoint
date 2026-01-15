@@ -259,6 +259,7 @@ elements.generateBtn.addEventListener('click', async () => {
             appName: elements.appName.value,
             iterations: parseInt(elements.iterations.value),
             llmStructure: elements.llmStructure.checked,
+            softwareStyle: state.style,  // Pass the selected UI style
             videoPath: state.videoPath,
             duration: parseFloat(elements.duration.value),
             variation: parseInt(elements.variation.value) / 100,
