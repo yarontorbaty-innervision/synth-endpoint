@@ -13,6 +13,8 @@
 3. **Prompt-to-Workflow** → Generate workflows from text descriptions
 4. **App Generation** → Build Electron apps that replay workflows
 5. **OS-Level Playback** → Simulate real user behavior with actual mouse/keyboard
+6. **VLM Verification** → Self-healing playback with visual verification
+7. **Distraction Simulation** → Realistic multi-tasking behavior
 
 ### Key Use Case
 
@@ -22,7 +24,7 @@
     → [Workflow Definition (JSON)]
     → [Session Extension (LLM)]
     → [Electron App Generation]
-    → [OS-Level Playback]
+    → [OS-Level Playback + Verification]
     → [Synthetic Test Data]
 ```
 
@@ -35,15 +37,22 @@
 │                           SYNTH ENDPOINT                                     │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │                                                                              │
+│  ┌───────────────────┐                                                       │
+│  │   SYNTH STUDIO    │  ← Electron UI for session generation                │
+│  │    (webapp/)      │                                                       │
+│  └────────┬──────────┘                                                       │
+│           │                                                                  │
+│           ▼                                                                  │
 │  ┌──────────────────────┐     ┌──────────────────────┐                      │
 │  │     ANALYZER         │     │     GENERATOR        │                      │
-│  │     (Python)         │     │   (TypeScript)       │                      │
+│  │     (Python)         │     │   (Python/TS)        │                      │
 │  │                      │     │                      │                      │
 │  │  • Video Analysis    │     │  • Electron Apps     │                      │
 │  │  • VLM Integration   │────▶│  • UI Building       │                      │
-│  │  • Session Generation│     │  • Behavior Sim      │                      │
+│  │  • Session Generation│     │  • Orchestrator      │                      │
 │  │  • OS Playback       │◀────│  • IPC Control       │                      │
-│  │                      │     │                      │                      │
+│  │  • Verification      │     │                      │                      │
+│  │  • Distractions      │     │                      │                      │
 │  └──────────────────────┘     └──────────────────────┘                      │
 │            │                            │                                    │
 │            ▼                            ▼                                    │
@@ -69,13 +78,40 @@
 
 ## 3. Component Details
 
-### 3.1 Analyzer (Python)
+### 3.1 Synth Endpoint Studio (webapp/)
+
+**NEW** - Electron-based UI for session generation and management.
+
+**Location**: `webapp/`
+
+#### Features:
+- Mode selection: Prompt-only, Video-only, Video+Extend
+- Business type presets: Restaurant, Medical, Retail, etc.
+- UI style presets: DOS, Windows 95, SAP, Modern
+- Workflow type presets: Payment, Inventory, Customer, etc.
+- Video FPS selection (0.2 - 10 FPS, default 1 FPS)
+- Save extracted frames as artifacts
+- Session duration configuration
+- App packaging for macOS and Windows
+- AWS deployment integration
+
+#### Scripts:
+```bash
+./scripts/run-synth.sh              # Start Studio
+./scripts/run-synth.sh --build      # Build current platform
+./scripts/run-synth.sh --build-all  # Build macOS + Windows
+./scripts/generate-app.sh           # CLI app generation
+```
+
+---
+
+### 3.2 Analyzer (Python)
 
 **Location**: `analyzer/`
 
 The Python-based analysis and generation engine.
 
-#### 3.1.1 VLM Module (`analyzer/vlm/`)
+#### 3.2.1 VLM Module (`analyzer/vlm/`)
 
 Integrates Vision-Language Models for video understanding.
 
@@ -97,7 +133,7 @@ client = VLMClient(config)
 response = await client.analyze_image(frame, "What UI elements are visible?")
 ```
 
-#### 3.1.2 Session Generator (`analyzer/session_generator.py`)
+#### 3.2.2 Session Generator (`analyzer/session_generator.py`)
 
 Creates extended sessions and prompt-based workflows.
 
@@ -128,7 +164,7 @@ Creates extended sessions and prompt-based workflows.
 - `list_detail` - List view with detail navigation
 - `confirmation` - Confirmation dialog
 
-#### 3.1.3 Playback Module (`analyzer/playback/`)
+#### 3.2.3 Playback Module (`analyzer/playback/`)
 
 OS-level control for realistic workflow replay.
 
@@ -137,9 +173,10 @@ OS-level control for realistic workflow replay.
 | `os_controller.py` | Low-level mouse/keyboard control (pyautogui) |
 | `workflow_player.py` | Standalone workflow replay |
 | `coordinated_player.py` | Coordinated playback with Electron app |
+| `verified_orchestrator.py` | **NEW** Self-healing playback with VLM verification |
 
 **CoordinatedPlayer** Features:
-- Connects to Electron app via HTTP (port 3456)
+- Connects to Electron app via HTTP (port 9876)
 - Queries element positions dynamically
 - Handles screen transitions
 - Focuses window before actions
@@ -148,24 +185,111 @@ OS-level control for realistic workflow replay.
 
 ```python
 # Coordinated playback flow
-player = CoordinatedPlayer(workflow, app_url="http://localhost:3456")
+player = CoordinatedPlayer(workflow, app_url="http://localhost:9876")
 await player.connect()
 await player.focus_window()
 await player.play_workflow()
 ```
 
-#### 3.1.4 Extractors (`analyzer/extractors/`)
+#### 3.2.4 Verified Orchestrator (NEW)
+
+**File**: `analyzer/playback/verified_orchestrator.py`
+
+Self-healing playback with VLM-based visual verification.
+
+**Features:**
+- Screenshot capture after each action
+- VLM verification (local moondream or Gemini)
+- Confidence scoring (0-100%)
+- Intelligent recovery actions
+- Automatic retries (configurable, default 3)
+- Audit logging to JSON
+
+**Recovery Actions:**
+| Action | Description |
+|--------|-------------|
+| `focus_window` | Bring app window to foreground |
+| `dismiss_dialog` | Close unexpected dialogs (Escape) |
+| `press_escape` | Press Escape key |
+| `press_enter` | Press Enter key |
+| `scroll_down` | Scroll to find off-screen elements |
+| `scroll_up` | Scroll up |
+| `wait` | Wait for loading states |
+| `retry` | Retry the failed action |
+| `skip` | Skip and continue |
+
+```python
+orchestrator = VerifiedOrchestrator(
+    workflow=workflow_data,
+    app_url="http://localhost:9876",
+    speed=0.8,
+    provider="gemini",
+    api_key=api_key,
+    max_retries=3,
+    verify_every_action=True
+)
+await orchestrator.play_workflow_verified()
+```
+
+#### 3.2.5 Distraction Agent (NEW)
+
+**Location**: Bundled in `analyzer/generator.py` orchestrator code
+
+Simulates realistic multi-tasking behavior during workflow playback.
+
+**Distraction Types:**
+| Type | Actions |
+|------|---------|
+| `browser` | Open Safari/Chrome → Navigate → Read → Close |
+| `pdf` | Open Preview → Scroll document → Close |
+| `email` | Open Mail → Scan inbox → Hide |
+| `calculator` | Quick calculation → Close |
+| `notes` | Open Notes → Jot note → Hide |
+| `finder` | Browse files → Close |
+
+**Modes:**
+- **Random**: Uses predefined templates
+- **Smart**: LLM generates context-aware distractions based on workflow
+
+**Configuration:**
+```bash
+--distractions           # Enable (default off)
+--distraction-freq 0.2   # 20% chance after each action
+--smart-distractions     # Use LLM for contextual distractions
+```
+
+**Audit Log Output:**
+```json
+{
+  "session_timestamp": "20260115_143052",
+  "workflow_context": "Payment Processing",
+  "mode": "smart",
+  "frequency": 0.2,
+  "total_distractions": 5,
+  "distractions": [
+    {"type": "browser", "action": "check exchange rate", "timestamp": "..."},
+    {"type": "pdf", "action": "review document", "timestamp": "..."}
+  ]
+}
+```
+
+#### 3.2.6 Extractors (`analyzer/extractors/`)
 
 | File | Purpose |
 |------|---------|
 | `frame_extractor.py` | Extracts frames from video at specified FPS/interval |
 
+**NEW**: FPS-based extraction with frame saving:
 ```python
-extractor = FrameExtractor(FrameExtractionConfig(fps=30))
+extractor = FrameExtractor(FrameExtractionConfig(fps=1.0))  # 1 FPS default
 frames = extractor.extract(video_path)
+
+# Save frames as artifacts
+for i, frame in enumerate(frames):
+    frame.image.save(f"frames/frame_{i:04d}.jpg")
 ```
 
-#### 3.1.5 Models (`analyzer/models/`)
+#### 3.2.7 Models (`analyzer/models/`)
 
 Pydantic models for data validation.
 
@@ -177,7 +301,7 @@ Pydantic models for data validation.
 | `Action` | User action (click, type, navigate, etc.) |
 | `Frame` | Extracted video frame with metadata |
 
-#### 3.1.6 CLI (`analyzer/cli.py`)
+#### 3.2.8 CLI (`analyzer/cli.py`)
 
 Command-line interface powered by Click.
 
@@ -188,55 +312,89 @@ Command-line interface powered by Click.
 | `extract-frames` | Extract frames from video |
 | `validate` | Validate workflow JSON |
 | `playback` | Standalone OS-level playback |
+| `playback-verified` | **NEW** Verified playback with VLM |
 | `extend` | Extend workflow into multi-hour session |
 | `from-prompt` | Generate workflow from text prompt |
 | `extend-video` | Analyze video + extend in one step |
 | `check-vlm` | Check VLM availability |
 | `check-playback` | Check OS control permissions |
 
----
-
-### 3.2 Generator (TypeScript/Electron)
-
-**Location**: `generator/`
-
-Generates Electron desktop applications from workflow definitions.
-
-#### 3.2.1 Auto Generator (`generator/src/auto-generator.ts`)
-
-Programmatically creates Electron apps:
-- Generates `package.json`, `index.js`, `index.html`
-- Creates screen HTML files from workflow screens
-- Generates CSS styles
-- Sets up IPC handlers for coordinated playback
-
-#### 3.2.2 UI Builder (`generator/src/builder/ui-builder.ts`)
-
-Renders UI elements:
-- Text inputs, password fields
-- Select dropdowns
-- Buttons
-- Labels and headings
-- Tables
-
-#### 3.2.3 Workflow Engine (`generator/src/engine/workflow-engine.ts`)
-
-Manages workflow execution state:
-- Current screen tracking
-- Action sequencing
-- Navigation handling
-
-#### 3.2.4 Behavior Simulator (`generator/src/simulator/behavior-simulator.ts`)
-
-Human-like behavior patterns:
-- Typing speed variation
-- Mouse movement curves
-- Click timing
-- Pause patterns
+**NEW CLI Options for analyze-vlm:**
+```bash
+analyzer analyze-vlm -i video.mov -o workflow.json \
+    --fps 1.0 \              # Frame extraction rate (default 1 FPS)
+    --save-frames ./frames    # Save extracted frames as artifacts
+```
 
 ---
 
-### 3.3 Generated Apps (Output)
+### 3.3 Generator (Python)
+
+**Location**: `analyzer/analyzer/generator.py`
+
+**NEW**: Python-based app generator with orchestrator bundling.
+
+#### 3.3.1 PythonAppGenerator
+
+Generates complete Electron apps from workflow definitions:
+- `package.json` with electron-builder config
+- `main/index.js` - Electron main process with IPC handlers
+- `renderer/index.html` - UI with control panel
+- `renderer/renderer.js` - Screen navigation and orchestrator launch
+- `renderer/styles.css` - Dynamic styling based on selected style
+- `renderer/workflow.json` - Embedded workflow
+- `orchestrator/` - Bundled Python orchestrator
+
+#### 3.3.2 UI Styles
+
+| Style | Description |
+|-------|-------------|
+| `modern` | Dark theme, rounded corners, animations |
+| `sap` | Classic 2000s enterprise (SAP-like) |
+| `dos` | 80s DOS terminal aesthetic |
+| `win95` | Windows 95/98 classic look |
+| `win2k` | Windows 2000/XP style |
+
+#### 3.3.3 Control Panel (NEW)
+
+Generated apps include a control panel:
+```
+┌────────────────────────────────────────────────────────────────────────────┐
+│ ▶ Play  ■ Stop  ↺ Reset  [✓] 🔍 Verify  [✓] 💭 Distractions  [20%]  Ready │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Play**: Launch bundled orchestrator
+- **Stop**: Terminate orchestrator
+- **Reset**: Reset to first screen
+- **Verify**: Enable VLM verification
+- **Distractions**: Enable random distractions
+- **Provider**: Local (moondream) or Gemini
+
+#### 3.3.4 Orchestrator Bundling (NEW)
+
+The generator bundles a standalone Python orchestrator with each app using PyInstaller.
+
+**Bundle Contents:**
+```
+app/orchestrator/
+├── orchestrator              # PyInstaller executable (macOS/Linux)
+├── orchestrator.exe          # PyInstaller executable (Windows)
+├── orchestrator_bundle.py    # Python source (fallback)
+├── requirements.txt
+└── README.md
+```
+
+**Features:**
+- Self-contained executable (no Python required on target)
+- Includes: pyautogui, pynput, httpx, PIL
+- VLM verification support
+- Distraction agent support
+- Screenshot cleanup option
+
+---
+
+### 3.4 Generated Apps (Output)
 
 **Location**: `output/`
 
@@ -246,27 +404,36 @@ Generated Electron applications.
 ```
 output/<app-name>/
 ├── package.json
+├── workflow.json              # Copy of workflow
+├── frames/                    # NEW: Extracted video frames (if from video)
+│   ├── frame_0000.jpg
+│   ├── frame_0001.jpg
+│   └── ...
 ├── src/
 │   ├── main/
-│   │   └── index.js          # Electron main process
+│   │   └── index.js          # Electron main process + IPC
 │   └── renderer/
-│       ├── index.html        # App shell
-│       ├── renderer.js       # UI logic + IPC
-│       ├── styles.css        # Styling
+│       ├── index.html        # App shell with control panel
+│       ├── renderer.js       # UI logic + orchestrator launch
+│       ├── styles.css        # Dynamic styling
 │       └── workflow.json     # Embedded workflow
-└── src/screens/
-    └── screen_*.html         # Individual screen templates
+└── orchestrator/             # NEW: Bundled Python orchestrator
+    ├── orchestrator          # Standalone executable
+    ├── orchestrator_bundle.py
+    ├── requirements.txt
+    └── README.md
 ```
 
 #### IPC Handlers (for Coordinated Playback):
 
 | Handler | Purpose |
 |---------|---------|
-| `get-elements` | Returns element positions {id, bounds} |
-| `get-current-screen` | Returns current screen ID |
-| `navigate-to` | Navigates to specific screen |
-| `focus-window` | Brings app to foreground |
-| `reset-app` | Resets to initial state |
+| `/status` | Get app status and window position |
+| `/elements` | Returns element positions {id, bounds} |
+| `/navigate/:screenId` | Navigates to specific screen |
+| `/focus-window` | Brings app to foreground |
+| `start-orchestrator` | **NEW** Launch bundled orchestrator |
+| `stop-orchestrator` | **NEW** Stop orchestrator |
 
 ---
 
@@ -282,7 +449,11 @@ output/<app-name>/
                            │                   │
                            ▼                   ▼
                     frames/*.jpg         API calls to
-                    (at interval)        Ollama/Gemini
+                    (at 1 FPS default)   Ollama/Gemini
+                           │
+                           ▼
+                    Saved as artifacts
+                    (optional)
 ```
 
 ### 4.2 Workflow → Extended Session
@@ -311,17 +482,19 @@ output/<app-name>/
                     form, etc.)          structure
 ```
 
-### 4.4 Workflow → Playback
+### 4.4 Workflow → Verified Playback (NEW)
 
 ```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│  Workflow   │────▶│  Electron   │◀───▶│ Coordinated │
-│   (JSON)    │     │    App      │     │   Player    │
-└─────────────┘     └─────────────┘     └─────────────┘
+┌─────────────┐     ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
+│  Workflow   │────▶│  Electron   │◀───▶│  Verified   │────▶│   Audit     │
+│   (JSON)    │     │    App      │     │ Orchestrator│     │    Log      │
+└─────────────┘     └─────────────┘     └─────────────┘     └─────────────┘
                            │                   │
-                    Serves UI              Controls
-                    via IPC               mouse/keyboard
-                                          via pyautogui
+                    Serves UI              Controls OS
+                    via IPC               + Screenshots
+                                          + VLM Verify
+                                          + Recovery
+                                          + Distractions
 ```
 
 ---
@@ -339,6 +512,7 @@ output/<app-name>/
   "description": "...",
   "created_at": "2026-01-14T...",
   "source": "video|prompt|llm_generated",
+  "style": "sap|modern|dos|win95",
   
   "screens": [...],
   "actions": [...],
@@ -404,7 +578,7 @@ output/<app-name>/
 
 ```yaml
 frame_extraction:
-  fps: 30              # or interval: 5.0
+  fps: 1.0              # Default 1 FPS (was 30)
   format: jpg
   quality: 85
 
@@ -424,6 +598,7 @@ workflow_mapping:
 | `GEMINI_API_KEY` | Gemini API authentication |
 | `OPENAI_API_KEY` | OpenAI API authentication |
 | `OLLAMA_HOST` | Ollama server URL (default: localhost:11434) |
+| `SYNTH_PROJECT_PATH` | **NEW** Project root for packaged app |
 
 ---
 
@@ -440,14 +615,16 @@ pyyaml            # YAML config
 click             # CLI framework
 httpx             # Async HTTP client (VLM APIs)
 pyautogui         # Mouse/keyboard control
-pynput            # Input device control (fallback)
+pynput            # Input device control
+pyinstaller       # NEW: Orchestrator bundling
 ```
 
-### Node.js (generator/package.json)
+### Node.js (webapp/package.json, generator/package.json)
 
 ```json
 {
   "electron": "^28.0.0",
+  "electron-builder": "^24.0.0",
   "typescript": "^5.0.0"
 }
 ```
@@ -465,7 +642,7 @@ synth-endpoint/
 │   │   ├── config.py           # Configuration models
 │   │   ├── pipeline.py         # Analysis pipeline
 │   │   ├── session_generator.py # Session/prompt generation
-│   │   ├── generator.py        # Python wrapper for app gen
+│   │   ├── generator.py        # NEW: Python app generator + orchestrator
 │   │   ├── extractors/
 │   │   │   └── frame_extractor.py
 │   │   ├── detectors/
@@ -484,14 +661,27 @@ synth-endpoint/
 │   │   └── playback/
 │   │       ├── os_controller.py
 │   │       ├── workflow_player.py
-│   │       └── coordinated_player.py
+│   │       ├── coordinated_player.py
+│   │       └── verified_orchestrator.py  # NEW
 │   ├── config/
 │   │   └── default.yaml
 │   ├── tests/
 │   ├── requirements.txt
 │   └── pyproject.toml
 │
-├── generator/                   # TypeScript app generator
+├── webapp/                      # NEW: Synth Endpoint Studio
+│   ├── src/
+│   │   ├── main/
+│   │   │   ├── index.js        # Electron main process
+│   │   │   └── preload.js      # Preload script
+│   │   └── renderer/
+│   │       ├── index.html      # Studio UI
+│   │       ├── renderer.js     # UI logic
+│   │       ├── presets.js      # Business/style presets
+│   │       └── styles.css      # Styling
+│   └── package.json
+│
+├── generator/                   # TypeScript app generator (legacy)
 │   ├── src/
 │   │   ├── auto-generator.ts
 │   │   ├── builder/ui-builder.ts
@@ -503,25 +693,28 @@ synth-endpoint/
 │   ├── package.json
 │   └── tsconfig.json
 │
+├── scripts/                     # NEW: Convenience scripts
+│   ├── run-synth.sh            # Start/build Synth Studio
+│   ├── generate-app.sh         # CLI app generation
+│   └── README.md
+│
 ├── output/                      # Generated Electron apps
-│   ├── credit-card-payments-app/
-│   ├── auto-generated-app/
-│   └── vlm-generated-app/
+│   └── <app-name>/
+│       ├── workflow.json
+│       ├── frames/             # NEW: Extracted frames
+│       ├── src/
+│       └── orchestrator/       # NEW: Bundled orchestrator
 │
 ├── examples/                    # Sample data
 │   ├── Credit Card Payments 102125.mov
-│   ├── frames/                  # Extracted frames
-│   ├── credit-card-payments-workflow.json
-│   ├── sample-workflow.json
-│   ├── llm-restaurant-workflow.json
-│   ├── llm-clinic-workflow.json
-│   └── llm-extended-session.json
+│   ├── frames/
+│   └── *.json                  # Sample workflows
 │
 ├── schemas/
-│   └── workflow.schema.json     # JSON Schema definition
+│   └── workflow.schema.json
 │
 ├── docs/
-│   ├── ARCHITECTURE.md          # This document
+│   ├── ARCHITECTURE.md         # This document
 │   └── CONTRIBUTING.md
 │
 └── README.md
@@ -534,11 +727,12 @@ synth-endpoint/
 ### Analysis Commands
 
 ```bash
-# VLM-powered video analysis
-analyzer analyze-vlm -i video.mov -o workflow.json -p gemini -k $API_KEY
+# VLM-powered video analysis (NEW: FPS and frame saving)
+analyzer analyze-vlm -i video.mov -o workflow.json -p gemini -k $API_KEY \
+    --fps 1.0 --save-frames ./frames
 
 # Extract frames only
-analyzer extract-frames -i video.mov -o frames/ --fps 30
+analyzer extract-frames -i video.mov -o frames/ --fps 1.0
 
 # Check VLM availability
 analyzer check-vlm
@@ -550,11 +744,12 @@ analyzer check-vlm
 # Extend workflow into multi-hour session
 analyzer extend -w base.json -o 8h-session.json -d 8 -V 0.4 -k $GEMINI_KEY
 
-# Generate from text prompt
+# Generate from text prompt (with style)
 analyzer from-prompt \
     -p "Login, process payment, confirm" \
     -o workflow.json \
     -n "Payment Flow" \
+    -s sap \
     -i 5 \
     -k $GEMINI_KEY
 
@@ -575,8 +770,30 @@ analyzer extend-video -v recording.mov -o session.json -d 4 -g
 # Standalone playback
 analyzer playback -w workflow.json --speed 1.0
 
+# NEW: Verified playback with VLM
+analyzer playback-verified -w workflow.json \
+    --provider gemini \
+    --api-key $GEMINI_KEY \
+    --max-retries 3
+
 # Check OS control permissions
 analyzer check-playback
+```
+
+### Orchestrator Commands (NEW)
+
+```bash
+# Run bundled orchestrator directly
+./orchestrator --workflow workflow.json --app-url http://localhost:9876
+
+# With verification
+./orchestrator --workflow workflow.json --verify --provider gemini -k $KEY
+
+# With distractions
+./orchestrator --workflow workflow.json --distractions --distraction-freq 0.3
+
+# With cleanup
+./orchestrator --workflow workflow.json --verify --cleanup
 ```
 
 ---
@@ -594,15 +811,23 @@ async def analyze_images(images: List[PIL.Image], prompt: str) -> str
 
 ### 10.2 Electron IPC Protocol
 
-HTTP endpoints exposed by generated apps:
+HTTP endpoints exposed by generated apps (port 9876):
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
-| `/api/elements` | GET | Get element positions |
-| `/api/screen` | GET | Get current screen |
-| `/api/navigate` | POST | Navigate to screen |
-| `/api/focus` | POST | Focus window |
-| `/api/reset` | POST | Reset to initial state |
+| `/status` | GET | Get app status and window position |
+| `/elements` | GET | Get element positions |
+| `/navigate/:screenId` | POST | Navigate to screen |
+| `/focus-window` | POST | Focus window |
+
+IPC Handlers (internal):
+
+| Handler | Purpose |
+|---------|---------|
+| `start-orchestrator` | Launch bundled orchestrator |
+| `stop-orchestrator` | Stop orchestrator |
+| `orchestrator-output` | Stream orchestrator output |
+| `orchestrator-stopped` | Orchestrator exit notification |
 
 ### 10.3 LLM Data Generation Interface
 
@@ -612,6 +837,16 @@ async def generate_dataset(
     data_type: str,    # vendor_name, email, amount, etc.
     count: int         # Number of values
 ) -> List[str]
+```
+
+### 10.4 Distraction Agent Interface (NEW)
+
+```python
+class DistractionAgent:
+    async def setup(workflow_name: str, workflow_desc: str)
+    def should_distract() -> bool
+    async def perform_distraction(distraction: dict = None) -> bool
+    def save_log(output_dir: str) -> str
 ```
 
 ---
@@ -625,18 +860,79 @@ async def generate_dataset(
 5. **IPC over HTTP**: Simple protocol for cross-process communication
 6. **Template + LLM hybrid**: Templates for structure, LLM for data/variation
 7. **macOS title bar offset**: 28px adjustment for accurate mouse targeting
+8. **VLM Verification**: Self-healing playback catches and recovers from errors
+9. **Distraction simulation**: Realistic multi-tasking makes sessions more authentic
+10. **Frame artifact saving**: Preserves VLM input for debugging and auditing
+11. **PyInstaller bundling**: Self-contained orchestrator for distribution
 
 ---
 
-## 12. Future Considerations
+## 12. Packaging & Distribution
 
+### Current State
+
+The Synth Endpoint Studio can be packaged as a standalone app, but requires the analyzer Python environment to be installed on the system.
+
+### Packaging Commands
+
+```bash
+./scripts/run-synth.sh --build       # Current platform
+./scripts/run-synth.sh --build-all   # macOS + Windows
+./scripts/run-synth.sh --build-mac   # macOS only
+./scripts/run-synth.sh --build-win   # Windows only
+```
+
+### Packaged App Requirements
+
+When running the packaged .app:
+1. Synth-endpoint project must exist at a known location
+2. Python venv must be set up with dependencies
+3. Or set `SYNTH_PROJECT_PATH` environment variable
+
+### Long-term Packaging Solution
+
+**Recommended approach: Electron + Bundled Python**
+
+```
+Synth Endpoint Studio.app/
+├── Contents/
+│   ├── MacOS/
+│   │   └── Synth Endpoint Studio  # Electron
+│   └── Resources/
+│       ├── app/                   # Electron app
+│       └── analyzer/              # Bundled Python
+│           ├── bin/
+│           │   └── python         # Standalone Python
+│           ├── lib/
+│           │   └── python3.x/     # Standard library
+│           └── site-packages/     # Dependencies
+```
+
+**Implementation steps:**
+1. Use [python-build-standalone](https://github.com/indygreg/python-build-standalone) for portable Python
+2. Bundle with electron-builder's `extraResources`
+3. Install pip packages during build
+4. Reference bundled Python in main process
+
+**Alternative: Cloud Backend**
+- Move heavy Python processing to cloud API
+- Electron app becomes thin client
+- Eliminates Python bundling complexity
+
+---
+
+## 13. Future Considerations
+
+- **Fully bundled distribution**: Bundle Python with the app for true standalone
 - **Windows support**: Test and adapt OS controller for Windows
 - **More VLM models**: Claude, local models via llama.cpp
 - **Recording mode**: Capture real user sessions
 - **Visual diffing**: Compare generated vs original workflows
 - **Multi-monitor**: Handle multiple display configurations
 - **Accessibility events**: Use OS accessibility APIs for element detection
+- **Cloud deployment**: One-click AWS/GCP/Azure deployment
+- **Session analytics**: Track and analyze synthetic session quality
 
 ---
 
-*Last updated: January 2026*
+*Last updated: January 15, 2026*
