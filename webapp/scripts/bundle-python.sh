@@ -88,17 +88,51 @@ echo -e "${YELLOW}🔍 Verifying Python...${NC}"
 echo ""
 echo -e "${YELLOW}📦 Installing dependencies...${NC}"
 
-PACKAGES="pyautogui pynput httpx pillow"
+# Core packages needed for analyzer CLI and session generation
+CORE_PACKAGES="click pydantic pyyaml httpx pillow python-dotenv"
+
+# Video/image processing (lighter alternatives to full ML stack)
+MEDIA_PACKAGES="opencv-python-headless numpy imageio imageio-ffmpeg"
+
+# OS control for orchestrator
+CONTROL_PACKAGES="pyautogui pynput"
+
+# macOS specific
+if [[ "$OSTYPE" == "darwin"* ]]; then
+    PLATFORM_PACKAGES="pyobjc-framework-Quartz"
+else
+    PLATFORM_PACKAGES=""
+fi
 
 "$PYTHON_BIN" -m pip install --upgrade pip --quiet
-"$PYTHON_BIN" -m pip install $PACKAGES --quiet
+"$PYTHON_BIN" -m pip install $CORE_PACKAGES --quiet
+echo -e "   ${GREEN}✓${NC} Core: $CORE_PACKAGES"
 
-echo -e "   ${GREEN}✓${NC} Installed: $PACKAGES"
+"$PYTHON_BIN" -m pip install $MEDIA_PACKAGES --quiet
+echo -e "   ${GREEN}✓${NC} Media: $MEDIA_PACKAGES"
+
+"$PYTHON_BIN" -m pip install $CONTROL_PACKAGES --quiet
+echo -e "   ${GREEN}✓${NC} Control: $CONTROL_PACKAGES"
+
+if [ -n "$PLATFORM_PACKAGES" ]; then
+    "$PYTHON_BIN" -m pip install $PLATFORM_PACKAGES --quiet
+    echo -e "   ${GREEN}✓${NC} Platform: $PLATFORM_PACKAGES"
+fi
 
 # Verify packages
 echo ""
 echo -e "${YELLOW}🔍 Verifying packages...${NC}"
-"$PYTHON_BIN" -c "import pyautogui; import pynput; import httpx; from PIL import Image; print('All packages OK')"
+"$PYTHON_BIN" -c "
+import click
+import pydantic
+import yaml
+import httpx
+from PIL import Image
+import cv2
+import numpy
+import pyautogui
+print('All packages OK')
+"
 
 # Create a wrapper script
 WRAPPER="$PYTHON_DIR/python/run-orchestrator.sh"
