@@ -763,61 +763,358 @@ class PromptWorkflowGenerator:
     
     async def generate_full_workflow_with_llm(self, prompt: str, app_name: str = "Generated App", num_iterations: int = 1) -> dict:
         """
-        Use LLM to generate the entire workflow structure (not just data).
+        Use LLM as an AGENT to iteratively build comprehensive workflow.
         
-        This is more powerful but slower - the LLM designs the screens and actions.
+        Makes multiple API calls to:
+        1. Plan the workflow structure
+        2. Generate screens in batches by category
+        3. Generate actions for the screens
+        
+        This agent approach creates much richer, realistic workflows.
         """
         if not self.llm or not self.llm.available:
             return await self.generate(prompt, app_name, num_iterations=num_iterations)
         
-        llm_prompt = f"""Design a complete workflow for this use case:
+        logger.info(f"🤖 Starting workflow agent for: {prompt[:50]}...")
+        all_screens = []
+        
+        # STEP 1: Plan the workflow - what categories of screens do we need?
+        logger.info("📋 Step 1: Planning workflow structure...")
+        categories = await self._plan_workflow_categories(prompt, app_name)
+        logger.info(f"   Planned {len(categories)} screen categories")
+        
+        # STEP 2: Generate screens for each category (parallel where possible)
+        logger.info("🏗️  Step 2: Generating screens by category...")
+        for i, category in enumerate(categories):
+            logger.info(f"   [{i+1}/{len(categories)}] Generating: {category['name']}...")
+            screens = await self._generate_screens_for_category(
+                prompt, app_name, category, all_screens
+            )
+            all_screens.extend(screens)
+            logger.info(f"   Added {len(screens)} screens (total: {len(all_screens)})")
+        
+        # STEP 3: Check if we have enough screens, expand if needed
+        if len(all_screens) < 15:
+            logger.info("📈 Step 3: Expanding with additional screens...")
+            additional = await self._generate_additional_screens(prompt, all_screens)
+            all_screens.extend(additional)
+            logger.info(f"   Added {len(additional)} more screens (total: {len(all_screens)})")
+        
+        # STEP 4: Generate actions in batches
+        logger.info("🎬 Step 4: Generating user actions...")
+        actions = await self._generate_actions_in_batches(prompt, all_screens)
+        logger.info(f"   Generated {len(actions)} actions")
+        
+        # Build final workflow
+        workflow = {
+            "id": f"llm_workflow_{uuid.uuid4().hex[:8]}",
+            "name": app_name,
+            "description": f"Comprehensive workflow generated from: {prompt}",
+            "created_at": datetime.now().isoformat(),
+            "source": "llm_generated",
+            "prompt": prompt,
+            "iterations": num_iterations,
+            "screens": all_screens,
+            "actions": actions,
+            "start_screen_id": all_screens[0]["id"] if all_screens else None,
+            "data_source": "llm"
+        }
+        
+        # Post-process
+        workflow = self._assign_screen_ids(workflow)
+        
+        logger.info(f"✅ Workflow complete: {len(all_screens)} screens, {len(actions)} actions")
+        return workflow
+    
+    async def _plan_workflow_categories(self, prompt: str, app_name: str) -> list:
+        """Agent Step 1: Plan what categories of screens we need."""
+        plan_prompt = f"""You are planning a comprehensive enterprise software application.
 
-{prompt}
+APPLICATION: {app_name}
+CONTEXT: {prompt}
 
-Return a JSON object with this structure:
-{{
-  "name": "Workflow Name",
-  "screens": [
-    {{
-      "id": "screen_id",
-      "name": "Screen Name",
-      "elements": [
-        {{"id": "elem_id", "type": "text|password|select|button", "label": "Label"}}
-      ]
-    }}
-  ],
-  "actions": [
-    {{"type": "click|type|select|wait", "element_id": "target", "value": "for type/select"}}
-  ]
-}}
+List the CATEGORIES of screens this application needs. Think like a real enterprise software architect.
+Consider ALL aspects of a real business application:
 
-Design realistic screens with appropriate form fields for the business context.
-Include 3-6 screens and realistic actions between them.
-Return ONLY valid JSON, no explanation."""
+Return a JSON array with 6-10 categories:
+[
+  {{"name": "Authentication & Security", "screen_count": 3, "examples": ["Login", "2FA", "Password Reset"]}},
+  {{"name": "Dashboard & Navigation", "screen_count": 2, "examples": ["Main Dashboard", "Quick Actions"]}},
+  {{"name": "Core Business Operations", "screen_count": 6, "examples": ["List View", "Detail View", "Entry Form"]}},
+  ...
+]
+
+Include categories for:
+- Authentication (login, security, password)
+- Dashboards and home screens
+- Main business operations (lists, forms, details)
+- Search and filtering
+- Reports and analytics
+- Settings and configuration
+- User management
+- Help and support
+- Confirmations and modals
+
+Return ONLY the JSON array:"""
 
         try:
-            response = await self.llm._call_gemini(llm_prompt)
+            response = await self.llm._call_gemini(plan_prompt)
+            json_start = response.find("[")
+            json_end = response.rfind("]") + 1
             
-            # Extract JSON from response
-            json_start = response.find("{")
-            json_end = response.rfind("}") + 1
             if json_start >= 0 and json_end > json_start:
-                workflow = json.loads(response[json_start:json_end])
-                workflow["id"] = f"llm_workflow_{uuid.uuid4().hex[:8]}"
-                workflow["created_at"] = datetime.now().isoformat()
-                workflow["source"] = "llm_generated"
-                workflow["prompt"] = prompt
-                workflow["iterations"] = num_iterations  # For orchestrator looping
-                
-                # Post-process: assign screen_id to actions based on element_id
-                workflow = self._assign_screen_ids(workflow)
-                
-                return workflow
+                return json.loads(response[json_start:json_end])
         except Exception as e:
-            logger.warning(f"LLM workflow generation failed: {e}")
+            logger.warning(f"Failed to plan categories: {e}")
         
-        # Fallback to template-based
-        return await self.generate(prompt, app_name, num_iterations=num_iterations)
+        # Fallback categories
+        return [
+            {"name": "Authentication", "screen_count": 2, "examples": ["Login", "Dashboard"]},
+            {"name": "Main Operations", "screen_count": 5, "examples": ["List", "Detail", "Form"]},
+            {"name": "Reports", "screen_count": 3, "examples": ["Summary", "Detailed", "Export"]},
+            {"name": "Settings", "screen_count": 2, "examples": ["Preferences", "Profile"]},
+        ]
+    
+    async def _generate_screens_for_category(
+        self, prompt: str, app_name: str, category: dict, existing_screens: list
+    ) -> list:
+        """Agent Step 2: Generate screens for a specific category."""
+        existing_names = [s.get("name", "") for s in existing_screens]
+        
+        category_prompt = f"""Generate screens for the "{category['name']}" section of this application:
+
+APPLICATION: {app_name}
+CONTEXT: {prompt}
+CATEGORY: {category['name']}
+SUGGESTED SCREENS: {', '.join(category.get('examples', []))}
+TARGET COUNT: {category.get('screen_count', 4)} screens
+
+EXISTING SCREENS (don't duplicate): {', '.join(existing_names) if existing_names else 'None yet'}
+
+For each screen, include 8-15 realistic UI elements. Think about what a real enterprise app would have:
+- Form fields with proper types (text, email, phone, date, number, password)
+- Dropdowns with realistic options (not just "Option A, B, C")
+- Action buttons (Save, Cancel, Submit, Back, Next, Delete, Edit)
+- Navigation elements (tabs, breadcrumbs, menus)
+- Data displays (tables, cards, labels)
+
+Return ONLY a JSON array of screens:
+[
+  {{
+    "id": "unique_snake_case_id",
+    "name": "Human Readable Name",
+    "description": "What users do on this screen",
+    "elements": [
+      {{"id": "element_id", "type": "text", "label": "Field Label"}},
+      {{"id": "status_dropdown", "type": "select", "label": "Status", "options": ["Active", "Pending", "Closed"]}},
+      {{"id": "submit_btn", "type": "button", "label": "Submit"}}
+    ]
+  }}
+]
+
+Generate {category.get('screen_count', 4)} detailed screens:"""
+
+        try:
+            response = await self.llm._call_gemini(category_prompt)
+            json_start = response.find("[")
+            json_end = response.rfind("]") + 1
+            
+            if json_start >= 0 and json_end > json_start:
+                screens = json.loads(response[json_start:json_end])
+                # Ensure unique IDs
+                for screen in screens:
+                    if not screen.get("id"):
+                        screen["id"] = f"screen_{uuid.uuid4().hex[:6]}"
+                return screens
+        except Exception as e:
+            logger.warning(f"Failed to generate screens for {category['name']}: {e}")
+        
+        return []
+    
+    async def _generate_additional_screens(self, prompt: str, existing_screens: list) -> list:
+        """Agent Step 3: Generate more screens if we don't have enough."""
+        existing_names = [s.get("name", "") for s in existing_screens]
+        
+        expand_prompt = f"""This enterprise application needs MORE screens to be realistic.
+
+CONTEXT: {prompt}
+CURRENT SCREENS ({len(existing_screens)}): {', '.join(existing_names)}
+
+Real enterprise software has many more screens. Add screens for things like:
+- Advanced search with multiple filters
+- Bulk import/export wizards
+- Print preview and print settings
+- Email/notification templates
+- Audit logs and activity history
+- Batch operations
+- Data validation screens
+- Error handling screens
+- Loading/progress screens
+- Empty states
+- Onboarding/tutorial screens
+- Keyboard shortcuts help
+- About/version info
+
+Generate 8-12 MORE unique screens that would realistically exist:
+
+Return ONLY a JSON array:
+[
+  {{
+    "id": "unique_id",
+    "name": "Screen Name",
+    "description": "Description",
+    "elements": [{{"id": "elem", "type": "button", "label": "Label"}}]
+  }}
+]"""
+
+        try:
+            response = await self.llm._call_gemini(expand_prompt)
+            json_start = response.find("[")
+            json_end = response.rfind("]") + 1
+            
+            if json_start >= 0 and json_end > json_start:
+                return json.loads(response[json_start:json_end])
+        except Exception as e:
+            logger.warning(f"Failed to generate additional screens: {e}")
+        
+        return []
+    
+    async def _generate_actions_in_batches(self, prompt: str, screens: list) -> list:
+        """Agent Step 4: Generate actions in batches to avoid token limits."""
+        all_actions = []
+        
+        # Process screens in batches of 8
+        batch_size = 8
+        for i in range(0, len(screens), batch_size):
+            batch = screens[i:i + batch_size]
+            batch_num = (i // batch_size) + 1
+            total_batches = (len(screens) + batch_size - 1) // batch_size
+            
+            logger.info(f"   Generating actions batch {batch_num}/{total_batches}...")
+            
+            actions = await self._generate_actions_for_screen_batch(prompt, batch, i == 0)
+            all_actions.extend(actions)
+        
+        return all_actions
+    
+    async def _generate_actions_for_screen_batch(
+        self, prompt: str, screens: list, is_first_batch: bool
+    ) -> list:
+        """Generate actions for a batch of screens."""
+        screen_summary = []
+        for s in screens:
+            elems = [f"{e.get('id')}({e.get('type')})" for e in s.get("elements", [])[:12]]
+            screen_summary.append(f"- {s.get('id')}: {s.get('name')}\n  Elements: {', '.join(elems)}")
+        
+        actions_prompt = f"""Generate user actions for these screens in an enterprise application:
+
+CONTEXT: {prompt}
+
+SCREENS:
+{chr(10).join(screen_summary)}
+
+Generate 15-25 realistic user actions for these screens. {'Start with login/authentication.' if is_first_batch else 'Continue the workflow from previous screens.'}
+
+For "type" actions, use placeholders: {{email}}, {{password}}, {{name}}, {{company}}, {{phone}}, {{amount}}, {{date}}, {{invoice}}, {{description}}, {{search_term}}
+
+Return ONLY a JSON array:
+[
+  {{"type": "click", "element_id": "element_id", "screen_id": "screen_id"}},
+  {{"type": "type", "element_id": "input_field", "value": "{{email}}", "screen_id": "screen_id"}},
+  {{"type": "select", "element_id": "dropdown", "value": "Option", "screen_id": "screen_id"}},
+  {{"type": "navigate", "target_screen_id": "next_screen", "screen_id": "current_screen"}},
+  {{"type": "wait", "duration": 1000, "screen_id": "screen_id"}}
+]
+
+Action types: click, type, select, navigate, wait, scroll
+ALWAYS include screen_id for each action."""
+
+        try:
+            response = await self.llm._call_gemini(actions_prompt)
+            json_start = response.find("[")
+            json_end = response.rfind("]") + 1
+            
+            if json_start >= 0 and json_end > json_start:
+                actions = json.loads(response[json_start:json_end])
+                
+                # Post-process actions
+                for action in actions:
+                    if "value" in action and isinstance(action["value"], str):
+                        action["value"] = self._substitute_value(action["value"])
+                    action["id"] = f"action_{uuid.uuid4().hex[:6]}"
+                
+                return actions
+        except Exception as e:
+            logger.warning(f"Failed to generate actions for batch: {e}")
+        
+        # Fallback
+        return self._generate_basic_actions(screens)
+    
+    def _generate_basic_actions(self, screens: list) -> list:
+        """Generate basic actions as fallback when LLM fails."""
+        actions = []
+        action_idx = 0
+        
+        for screen in screens:
+            screen_id = screen.get("id")
+            elements = screen.get("elements", [])
+            
+            for elem in elements:
+                elem_id = elem.get("id")
+                elem_type = elem.get("type", "button")
+                
+                if elem_type in ["text", "password", "email", "number", "date"]:
+                    # Click then type
+                    actions.append({
+                        "id": f"action_{action_idx}",
+                        "type": "click",
+                        "element_id": elem_id,
+                        "screen_id": screen_id
+                    })
+                    action_idx += 1
+                    
+                    # Determine value based on type
+                    if elem_type == "email" or "email" in elem_id.lower():
+                        value = DataGenerator.email()
+                    elif elem_type == "password" or "password" in elem_id.lower():
+                        value = DataGenerator.password()
+                    elif elem_type == "number" or "amount" in elem_id.lower():
+                        value = DataGenerator.amount()
+                    elif elem_type == "date":
+                        value = DataGenerator.date()
+                    else:
+                        value = DataGenerator.name()
+                    
+                    actions.append({
+                        "id": f"action_{action_idx}",
+                        "type": "type",
+                        "element_id": elem_id,
+                        "value": value,
+                        "screen_id": screen_id
+                    })
+                    action_idx += 1
+                    
+                elif elem_type == "select":
+                    options = elem.get("options", ["Option A", "Option B"])
+                    actions.append({
+                        "id": f"action_{action_idx}",
+                        "type": "select",
+                        "element_id": elem_id,
+                        "value": random.choice(options) if options else "Option A",
+                        "screen_id": screen_id
+                    })
+                    action_idx += 1
+                    
+                elif elem_type == "button":
+                    actions.append({
+                        "id": f"action_{action_idx}",
+                        "type": "click",
+                        "element_id": elem_id,
+                        "screen_id": screen_id
+                    })
+                    action_idx += 1
+        
+        return actions
     
     def _assign_screen_ids(self, workflow: dict) -> dict:
         """
