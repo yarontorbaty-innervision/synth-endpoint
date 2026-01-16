@@ -1403,38 +1403,44 @@ class VerifiedOrchestrator:
         self.stats["total"] += 1
         
         for attempt in range(self.max_retries + 1):
-            # Execute action
+            # Get coordinates - try element first, fall back to action x,y
+            x, y = None, None
             if target and target in elements:
                 elem = elements[target]
                 x = self.window_offset[0] + elem['centerX']
                 y = self.window_offset[1] + elem['centerY'] + 28
-                
-                if action_type in ('type', 'input', 'text_input'):
-                    self.os.move_to(x, y, 0.3)
-                    await asyncio.sleep(0.1)
-                    self.os.click()
-                    await asyncio.sleep(0.1)
-                    text = action.get('value') or action.get('text', 'test')
-                    print(f"   ⌨️  Typing: {text}")
-                    self.os.type_text(str(text))
-                    self.os.press_key('tab')
-                elif action_type in ('click', 'button_click'):
-                    print(f"   🖱️  Click: {target} at ({x}, {y})")
-                    self.os.move_to(x, y, 0.3)
-                    await asyncio.sleep(0.1)
-                    self.os.click()
-                elif action_type == 'select':
-                    self.os.move_to(x, y, 0.3)
-                    self.os.click()
-                    await asyncio.sleep(0.1)
-                    self.os.press_key('enter')
-            else:
-                print(f"   ⚠️  Element '{target}' not found")
+            elif action.get('x') is not None and action.get('y') is not None:
+                x = self.window_offset[0] + action['x']
+                y = self.window_offset[1] + action['y'] + 28
+            
+            if x is None or y is None:
+                print(f"   ⚠️  No coordinates for action (element='{target}', x/y missing)")
                 if attempt < self.max_retries:
                     await self.execute_recovery(Recovery.SCROLL_DOWN)
                     continue
                 self.stats["failed"] += 1
                 return False
+            
+            # Execute action
+            if action_type in ('type', 'input', 'text_input'):
+                self.os.move_to(x, y, 0.3)
+                await asyncio.sleep(0.1)
+                self.os.click()
+                await asyncio.sleep(0.1)
+                text = action.get('value') or action.get('text', 'test')
+                print(f"   ⌨️  Typing at ({x},{y}): {text}")
+                self.os.type_text(str(text))
+                self.os.press_key('tab')
+            elif action_type in ('click', 'button_click'):
+                print(f"   🖱️  Click at ({x}, {y})")
+                self.os.move_to(x, y, 0.3)
+                await asyncio.sleep(0.1)
+                self.os.click()
+            elif action_type == 'select':
+                self.os.move_to(x, y, 0.3)
+                self.os.click()
+                await asyncio.sleep(0.1)
+                self.os.press_key('enter')
             
             await asyncio.sleep(0.3 / self.speed)
             
@@ -1625,23 +1631,31 @@ class SimplePlayer:
             screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
             
             for action in screen_actions:
+                action_type = action.get('type', '')
+                x, y = None, None
+                
+                # Try to get coordinates from element first
                 target = action.get('target_element_id') or action.get('element_id')
                 if target and target in elements:
                     elem = elements[target]
                     x = self.window_offset[0] + elem['centerX']
                     y = self.window_offset[1] + elem['centerY'] + 28
-                    action_type = action.get('type', '')
-                    
+                # Fall back to x,y coordinates from action itself
+                elif action.get('x') is not None and action.get('y') is not None:
+                    x = self.window_offset[0] + action['x']
+                    y = self.window_offset[1] + action['y'] + 28
+                
+                if x is not None and y is not None:
                     if action_type in ('type', 'input', 'text_input'):
                         self.os.move_to(x, y, 0.3)
                         self.os.click()
                         await asyncio.sleep(0.1)
                         text = action.get('value') or action.get('text', 'test')
-                        print(f"   ⌨️  Typing: {text}")
+                        print(f"   ⌨️  Typing at ({x},{y}): {text}")
                         self.os.type_text(str(text))
                         self.os.press_key('tab')
-                    elif action_type in ('click', 'button_click'):
-                        print(f"   🖱️  Click: {target}")
+                    elif action_type in ('click', 'button_click', 'select'):
+                        print(f"   🖱️  Click at ({x},{y})")
                         self.os.move_to(x, y, 0.3)
                         self.os.click()
                     
@@ -1651,6 +1665,8 @@ class SimplePlayer:
                     if self.distractor and self.distractor.should_distract():
                         await self.distractor.perform_distraction()
                         await self.focus_window()
+                else:
+                    print(f"   ⚠️  Skipping action (no coordinates): {action_type}")
             
             if not screen_actions:
                 for elem_id, elem in elements.items():
