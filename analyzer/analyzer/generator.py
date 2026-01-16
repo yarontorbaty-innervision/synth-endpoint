@@ -215,8 +215,9 @@ class PythonAppGenerator:
                 "electron-builder": "^24.9.1"
             },
             "build": {
-                "appId": f"com.innervision.synth.{name}",
-                "productName": self.workflow.get("name", "Synth App"),
+                # Use consistent appId so accessibility permissions persist across all generated apps
+                "appId": "com.innervision.synth.app",
+                "productName": "Synth App",
                 "mac": {"category": "public.app-category.business"},
                 "win": {"target": ["nsis", "portable"]}
             }
