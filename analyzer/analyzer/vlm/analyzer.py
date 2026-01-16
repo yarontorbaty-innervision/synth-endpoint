@@ -504,6 +504,10 @@ class VLMAnalyzer:
         try:
             return json.loads(json_str)
         except json.JSONDecodeError as e:
-            logger.warning(f"Failed to parse JSON: {e}")
-            logger.debug(f"Raw response: {response}")
+            # Show more context when parsing fails
+            if not response or response.strip() == "":
+                logger.warning(f"Failed to parse JSON: Empty response received")
+            else:
+                logger.warning(f"Failed to parse JSON: {e}")
+                logger.warning(f"Response preview: {response[:200]}..." if len(response) > 200 else f"Response: {response}")
             return {}

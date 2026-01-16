@@ -264,7 +264,24 @@ class GeminiClient(BaseVLMClient):
             response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             result = response.json()
-            return result["candidates"][0]["content"]["parts"][0]["text"]
+            
+            # Check for errors in response
+            if "error" in result:
+                raise Exception(f"Gemini API error: {result['error'].get('message', result['error'])}")
+            
+            # Check for blocked content
+            if not result.get("candidates"):
+                block_reason = result.get("promptFeedback", {}).get("blockReason", "Unknown")
+                raise Exception(f"Content blocked by Gemini: {block_reason}")
+            
+            candidate = result["candidates"][0]
+            if candidate.get("finishReason") == "SAFETY":
+                raise Exception("Content blocked by Gemini safety filters")
+            
+            if "content" not in candidate or "parts" not in candidate["content"]:
+                raise Exception(f"Unexpected Gemini response structure: {result}")
+            
+            return candidate["content"]["parts"][0]["text"]
     
     async def analyze_images(self, images: List[Image.Image], prompt: str) -> str:
         """Analyze multiple images using Gemini."""
@@ -299,7 +316,24 @@ class GeminiClient(BaseVLMClient):
             response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
             result = response.json()
-            return result["candidates"][0]["content"]["parts"][0]["text"]
+            
+            # Check for errors in response
+            if "error" in result:
+                raise Exception(f"Gemini API error: {result['error'].get('message', result['error'])}")
+            
+            # Check for blocked content
+            if not result.get("candidates"):
+                block_reason = result.get("promptFeedback", {}).get("blockReason", "Unknown")
+                raise Exception(f"Content blocked by Gemini: {block_reason}")
+            
+            candidate = result["candidates"][0]
+            if candidate.get("finishReason") == "SAFETY":
+                raise Exception("Content blocked by Gemini safety filters")
+            
+            if "content" not in candidate or "parts" not in candidate["content"]:
+                raise Exception(f"Unexpected Gemini response structure: {result}")
+            
+            return candidate["content"]["parts"][0]["text"]
 
 
 class VLMClient:
