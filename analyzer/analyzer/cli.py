@@ -277,7 +277,7 @@ def analyze_vlm(
         if not api_key:
             click.echo("❌ Gemini API key required. Set --api-key or GEMINI_API_KEY env var", err=True)
             raise SystemExit(1)
-        model = model or "gemini-1.5-pro"
+        model = model or "gemini-2.0-flash"
         click.echo(f"   Using Gemini: {model}")
         vlm_config = VLMConfig.gemini(api_key, model)
     
