@@ -448,6 +448,18 @@ ipcMain.handle('package-app', async (event, { appPath, platform }) => {
         const npmCmd = getNpmCommand();
         const usingBundledNode = !!getBundledNodePath();
         
+        // Get bundled Node.js path and add to PATH
+        const bundledNodeDir = app.isPackaged 
+            ? path.join(process.resourcesPath, 'node')
+            : path.join(__dirname, '..', '..', '..', 'node-bundle', 'node');
+        const bundledNodeBin = path.join(bundledNodeDir, 'bin');
+        const enhancedEnv = {
+            ...process.env,
+            PATH: fs.existsSync(bundledNodeBin) 
+                ? `${bundledNodeBin}:${process.env.PATH}` 
+                : process.env.PATH
+        };
+        
         if (usingBundledNode) {
             sendProgress('stdout', `   Using bundled Node.js/npm\n`);
         } else {
@@ -513,7 +525,7 @@ ipcMain.handle('package-app', async (event, { appPath, platform }) => {
                 await new Promise((resolveInstall, rejectInstall) => {
                     const install = spawn(npmCmd, ['install'], { 
                         cwd: appPath,
-                        env: { ...process.env }
+                        env: enhancedEnv
                     });
                     
                     install.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
@@ -543,7 +555,7 @@ ipcMain.handle('package-app', async (event, { appPath, platform }) => {
         const buildScript = platform === 'mac' ? 'build:mac' : 'build:win';
         const build = spawn(npmCmd, ['run', buildScript], { 
             cwd: appPath,
-            env: { ...process.env }
+            env: enhancedEnv
         });
         
         build.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
