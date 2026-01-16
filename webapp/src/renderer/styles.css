@@ -777,6 +777,16 @@ input[type="range"]::-webkit-slider-thumb {
     background: rgba(0, 212, 170, 0.05);
 }
 
+.btn-danger {
+    background: var(--accent-danger);
+    color: white;
+}
+
+.btn-danger:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 20px rgba(255, 68, 102, 0.3);
+}
+
 /* ============================================
    MODAL
    ============================================ */

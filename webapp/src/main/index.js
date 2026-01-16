@@ -796,6 +796,54 @@ ipcMain.handle('check-dependencies', async () => {
 });
 
 // ============================================
+// Run Packaged App (24/7 Mode)
+// ============================================
+
+ipcMain.handle('run-packaged-app', async (event, { distPath, loop, verify, distractions }) => {
+    return new Promise((resolve, reject) => {
+        sendProgress('stdout', `\n🚀 Launching packaged app from: ${distPath}\n`);
+        
+        // Find the .app bundle in the dist folder
+        const distContents = fs.readdirSync(distPath);
+        const macFolder = distContents.find(f => f.includes('mac'));
+        
+        if (!macFolder) {
+            reject(new Error('No macOS build found in dist folder'));
+            return;
+        }
+        
+        const macPath = path.join(distPath, macFolder);
+        const apps = fs.readdirSync(macPath).filter(f => f.endsWith('.app'));
+        
+        if (apps.length === 0) {
+            reject(new Error('No .app bundle found'));
+            return;
+        }
+        
+        const appBundle = path.join(macPath, apps[0]);
+        sendProgress('stdout', `   📱 App bundle: ${apps[0]}\n`);
+        
+        // Launch the app
+        const openProcess = spawn('open', ['-a', appBundle, '--wait']);
+        
+        // Wait for app to start, then we're done
+        // The app itself handles the orchestrator via its play button
+        sendProgress('stdout', `   ✅ App launched! Use the Play button in the app to start.\n`);
+        sendProgress('stdout', `   💡 Enable "Loop" checkbox for continuous playback.\n`);
+        
+        // For 24/7 mode, we return immediately after launching
+        // The user can manually click Play with Loop enabled
+        setTimeout(() => {
+            resolve({ success: true, appPath: appBundle });
+        }, 2000);
+        
+        openProcess.on('error', (err) => {
+            reject(new Error(`Failed to launch app: ${err.message}`));
+        });
+    });
+});
+
+// ============================================
 // Recent Sessions
 // ============================================
 

@@ -315,6 +315,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const distractions = options.distractions || false;
   const distractionFreq = options.distractionFreq || 0.2;
   const cleanup = options.cleanup !== false;  // Default true
+  const loop = options.loop || false;
   const os = require('os');
   
   // Get workflow - need to copy to temp because ASAR files can't be read by external processes
@@ -368,6 +369,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       args.push('--distraction-freq', String(distractionFreq));
     }}
     if (cleanup) args.push('--cleanup');
+    if (loop) args.push('--loop');
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
@@ -382,6 +384,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       args.push('--distraction-freq', String(distractionFreq));
     }}
     if (cleanup) args.push('--cleanup');
+    if (loop) args.push('--loop');
   }}
   
   console.log('Starting orchestrator:', cmd, args.join(' '));
@@ -473,6 +476,7 @@ app.on('window-all-closed', () => {{
       <option value="gemini">Gemini</option>
     </select>
     <label id="cleanup-label"><input type="checkbox" id="cleanup-cb" checked> 🧹 Cleanup</label>
+    <label id="loop-label"><input type="checkbox" id="loop-cb"> 🔄 Loop</label>
     <span id="status">Ready</span>
     <button id="toggle-logs" title="Toggle log panel">📋</button>
   </div>
@@ -572,18 +576,20 @@ playBtn?.addEventListener('click', async () => {{
   const distractFreq = document.getElementById('distract-freq');
   const providerSelect = document.getElementById('provider-select');
   const cleanupCb = document.getElementById('cleanup-cb');
+  const loopCb = document.getElementById('loop-cb');
   const verify = verifyCb ? verifyCb.checked : false;
   const distractions = distractCb ? distractCb.checked : false;
   const distractionFreq = distractFreq ? parseFloat(distractFreq.value) : 0.2;
   const provider = providerSelect ? providerSelect.value : 'local';
   const cleanup = cleanupCb ? cleanupCb.checked : true;
+  const loop = loopCb ? loopCb.checked : false;
   let status = 'Running';
   if (verify) status += ' + Verify';
   if (distractions) status += ' + Distractions';
   statusEl.textContent = status + '...';
   statusEl.className = 'running';
   const result = await ipcRenderer.invoke('start-orchestrator', {{ 
-    speed: 0.8, verify, provider, distractions, distractionFreq, cleanup 
+    speed: 0.8, verify, provider, distractions, distractionFreq, cleanup, loop 
   }});
   if (!result.success) {{
     statusEl.textContent = 'Error: ' + result.error;
@@ -726,9 +732,9 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
 #reset-btn { background: #3b82f6; color: white; }
 #reset-btn:hover { background: #2563eb; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
-#verify-label, #distract-label, #cleanup-label { font-size: 13px; color: #888; display: flex; align-items: center; gap: 4px; cursor: pointer; }
-#verify-label:hover, #distract-label:hover, #cleanup-label:hover { color: #fff; }
-#verify-cb, #distract-cb, #cleanup-cb { cursor: pointer; }
+#verify-label, #distract-label, #cleanup-label, #loop-label { font-size: 13px; color: #888; display: flex; align-items: center; gap: 4px; cursor: pointer; }
+#verify-label:hover, #distract-label:hover, #cleanup-label:hover, #loop-label:hover { color: #fff; }
+#verify-cb, #distract-cb, #cleanup-cb, #loop-cb { cursor: pointer; }
 #provider-select, #distract-freq { padding: 4px 8px; font-size: 12px; background: #333; color: #fff; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
 #provider-select:hover, #distract-freq:hover { border-color: #888; }
 #distract-freq { width: 60px; }
@@ -1811,6 +1817,8 @@ async def run(args):
     if args.distractions:
         mode = "SMART" if args.smart_distractions else "RANDOM"
         print(f"   💭 Distractions: {mode} ({int(args.distraction_freq * 100)}% chance)")
+    if args.loop:
+        print(f"   🔄 Loop: ENABLED (continuous)")
     
     with open(args.workflow) as f:
         workflow = json.load(f)
@@ -1818,39 +1826,59 @@ async def run(args):
     print(f"\\n📋 {workflow.get('name', 'Workflow')}")
     print(f"   Screens: {len(workflow.get('screens', []))}")
     
-    if args.verify:
-        player = VerifiedOrchestrator(
-            workflow, args.app_url, args.speed,
-            args.provider, args.api_key, args.retries, args.screenshots,
-            args.distractions, args.distraction_freq, args.smart_distractions
-        )
-    else:
-        player = SimplePlayer(
-            workflow, args.app_url, args.speed,
-            args.distractions, args.distraction_freq, args.smart_distractions, args.api_key
-        )
-    
-    print("\\n🔌 Connecting...")
-    try:
-        await player.connect()
-    except Exception as e:
-        print(f"❌ Cannot connect: {e}")
-        return False
-    
-    await player.focus_window()
-    
-    print("\\n⏱️  Starting in 3...")
-    for i in range(3, 0, -1):
-        print(f"   {i}...")
-        time.sleep(1)
-    
-    print("\\n▶️  Playing...")
-    await player.play()
-    
-    if args.verify:
-        player.print_summary()
-        if args.cleanup:
-            player.cleanup_screenshots(keep_failures=True)
+    loop_count = 0
+    while True:
+        loop_count += 1
+        
+        if args.loop and loop_count > 1:
+            print(f"\\n{'='*50}")
+            print(f"🔄 LOOP #{loop_count}")
+            print(f"{'='*50}")
+        
+        if args.verify:
+            player = VerifiedOrchestrator(
+                workflow, args.app_url, args.speed,
+                args.provider, args.api_key, args.retries, args.screenshots,
+                args.distractions, args.distraction_freq, args.smart_distractions
+            )
+        else:
+            player = SimplePlayer(
+                workflow, args.app_url, args.speed,
+                args.distractions, args.distraction_freq, args.smart_distractions, args.api_key
+            )
+        
+        print("\\n🔌 Connecting...")
+        try:
+            await player.connect()
+        except Exception as e:
+            print(f"❌ Cannot connect: {e}")
+            if args.loop:
+                print("   Retrying in 5 seconds...")
+                await asyncio.sleep(5)
+                continue
+            return False
+        
+        await player.focus_window()
+        
+        if loop_count == 1:
+            print("\\n⏱️  Starting in 3...")
+            for i in range(3, 0, -1):
+                print(f"   {i}...")
+                time.sleep(1)
+        
+        print("\\n▶️  Playing...")
+        await player.play()
+        
+        if args.verify:
+            player.print_summary()
+            if args.cleanup:
+                player.cleanup_screenshots(keep_failures=True)
+        
+        if not args.loop:
+            break
+        
+        print("\\n✅ Loop complete! Restarting...")
+        await asyncio.sleep(2)  # Brief pause between loops
     
     print("\\n✅ Complete!")
     return True
@@ -1867,6 +1895,7 @@ def main():
     parser.add_argument('--retries', '-r', type=int, default=3, help='Max retries per action')
     parser.add_argument('--screenshots', default=None, help='Screenshots directory (default: system temp)')
     parser.add_argument('--cleanup', '-c', action='store_true', help='Clean up screenshots after session (keeps failures)')
+    parser.add_argument('--loop', '-l', action='store_true', help='Loop continuously (restart when finished)')
     # Distraction options
     parser.add_argument('--distractions', '-d', action='store_true', help='Enable random distractions')
     parser.add_argument('--distraction-freq', '-f', type=float, default=0.2, help='Distraction frequency 0.0-1.0')

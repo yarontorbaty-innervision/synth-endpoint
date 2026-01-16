@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('synth', {
     downloadWorkflow: (workflowPath) => ipcRenderer.invoke('download-workflow', workflowPath),
     packageApp: (options) => ipcRenderer.invoke('package-app', options),
     openFolder: (folderPath) => ipcRenderer.invoke('open-folder', folderPath),
+    runPackagedApp: (options) => ipcRenderer.invoke('run-packaged-app', options),
     
     // AWS
     deployToAws: (options) => ipcRenderer.invoke('deploy-to-aws', options),

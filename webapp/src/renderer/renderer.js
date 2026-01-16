@@ -12,7 +12,10 @@ const state = {
     videoFps: 1,
     saveFrames: true,
     isGenerating: false,
-    lastResult: null
+    lastResult: null,
+    // 24/7 mode
+    continuousMode: false,
+    continuousCount: 0
 };
 
 // DOM Elements
@@ -53,6 +56,8 @@ const elements = {
     
     // Actions
     generateBtn: document.getElementById('generate-btn'),
+    continuousBtn: document.getElementById('continuous-btn'),
+    stopContinuousBtn: document.getElementById('stop-continuous-btn'),
     progressSection: document.getElementById('progress-section'),
     progressFill: document.querySelector('.progress-fill'),
     console: document.getElementById('console'),
@@ -600,5 +605,155 @@ if (settingsGemini) {
         settingsGemini.value = elements.geminiKey.value;
     });
 }
+
+// ============================================
+// 24/7 Continuous Mode
+// ============================================
+
+const BUSINESS_TYPES = ['restaurant', 'medical', 'retail', 'manufacturing', 'finance', 'logistics', 'hospitality', 'legal', 'construction', 'education'];
+const STYLE_TYPES = ['dos', 'win31', 'win95', 'win2k', 'sap', 'office', 'web2000', 'modern', 'material', 'terminal'];
+const WORKFLOW_TYPES = ['payment', 'inventory', 'customer', 'order', 'invoice', 'hr', 'report', 'scheduling'];
+
+function randomChoice(arr) {
+    return arr[Math.floor(Math.random() * arr.length)];
+}
+
+async function runContinuousMode() {
+    while (state.continuousMode) {
+        state.continuousCount++;
+        
+        // Pick random presets
+        const business = randomChoice(BUSINESS_TYPES);
+        const style = randomChoice(STYLE_TYPES);
+        const workflow = randomChoice(WORKFLOW_TYPES);
+        
+        // Update UI to show selections
+        elements.businessChips.forEach(c => c.classList.toggle('active', c.dataset.business === business));
+        elements.styleChips.forEach(c => c.classList.toggle('active', c.dataset.style === style));
+        elements.workflowChips.forEach(c => c.classList.toggle('active', c.dataset.workflow === workflow));
+        
+        state.business = business;
+        state.style = style;
+        state.workflow = workflow;
+        updatePromptFromPresets();
+        
+        appendToConsole(`\n${'='.repeat(50)}`, 'stdout');
+        appendToConsole(`🔄 24/7 MODE - Session #${state.continuousCount}`, 'stdout');
+        appendToConsole(`   Business: ${business} | Style: ${style} | Workflow: ${workflow}`, 'stdout');
+        appendToConsole(`${'='.repeat(50)}\n`, 'stdout');
+        
+        try {
+            // Generate workflow and app
+            const durationHours = parseFloat(elements.duration.value);
+            const calculatedIterations = Math.max(1, Math.ceil(durationHours * 24));
+            
+            const options = {
+                mode: 'prompt-only',
+                prompt: elements.customPrompt.value,
+                appName: elements.appName.value,
+                iterations: calculatedIterations,
+                llmStructure: true,  // Always use AI structure in 24/7 mode
+                softwareStyle: style,
+                videoPath: null,
+                duration: durationHours,
+                variation: parseInt(elements.variation.value) / 100,
+                provider: elements.provider.value,
+                geminiKey: elements.geminiKey.value,
+                generateApp: true  // Always generate app in 24/7 mode
+            };
+            
+            appendToConsole('📝 Generating workflow...', 'stdout');
+            const result = await window.synth.generateSession(options);
+            
+            if (!state.continuousMode) break;  // User stopped
+            
+            state.lastResult = result;
+            appendToConsole(`✅ Generated: ${result.outputPath}`, 'stdout');
+            
+            // Package the app
+            if (result.appPath) {
+                appendToConsole('📦 Packaging macOS app...', 'stdout');
+                const packageResult = await window.synth.packageApp({
+                    appPath: result.appPath,
+                    platform: 'mac'
+                });
+                
+                if (!state.continuousMode) break;  // User stopped
+                
+                if (packageResult.success) {
+                    appendToConsole(`✅ App packaged: ${packageResult.distPath}`, 'stdout');
+                    
+                    // Run the packaged app with loop enabled
+                    appendToConsole('🚀 Launching app with orchestrator...', 'stdout');
+                    const runResult = await window.synth.runPackagedApp({
+                        distPath: packageResult.distPath,
+                        loop: true,
+                        verify: true,
+                        distractions: true
+                    });
+                    
+                    if (!state.continuousMode) break;  // User stopped
+                    
+                    appendToConsole(`✅ Session complete!`, 'stdout');
+                } else {
+                    appendToConsole(`⚠️ Package failed, continuing...`, 'stderr');
+                }
+            }
+            
+        } catch (error) {
+            appendToConsole(`❌ Error: ${error.message}`, 'stderr');
+            appendToConsole('Continuing to next session in 10 seconds...', 'stdout');
+            
+            // Wait before retrying
+            await new Promise(resolve => setTimeout(resolve, 10000));
+        }
+        
+        if (!state.continuousMode) break;
+        
+        // Brief pause between sessions
+        appendToConsole('\n⏳ Starting next session in 5 seconds...', 'stdout');
+        await new Promise(resolve => setTimeout(resolve, 5000));
+    }
+    
+    appendToConsole('\n🛑 24/7 Mode stopped.', 'stdout');
+    appendToConsole(`   Total sessions completed: ${state.continuousCount}`, 'stdout');
+}
+
+elements.continuousBtn?.addEventListener('click', async () => {
+    if (state.isGenerating || state.continuousMode) return;
+    
+    state.continuousMode = true;
+    state.continuousCount = 0;
+    state.isGenerating = true;
+    
+    // Update UI
+    elements.generateBtn.disabled = true;
+    elements.continuousBtn.classList.add('hidden');
+    elements.stopContinuousBtn.classList.remove('hidden');
+    
+    elements.progressSection.classList.remove('hidden');
+    elements.resultsSection.classList.add('hidden');
+    elements.console.innerHTML = '';
+    elements.progressFill.classList.add('indeterminate');
+    
+    appendToConsole('🔄 24/7 Continuous Mode ACTIVATED', 'stdout');
+    appendToConsole('   Will generate random apps and run them continuously', 'stdout');
+    appendToConsole('   Press "Stop 24/7" to end\n', 'stdout');
+    
+    await runContinuousMode();
+    
+    // Reset UI
+    state.isGenerating = false;
+    state.continuousMode = false;
+    elements.generateBtn.disabled = false;
+    elements.continuousBtn.classList.remove('hidden');
+    elements.stopContinuousBtn.classList.add('hidden');
+    elements.progressFill.classList.remove('indeterminate');
+});
+
+elements.stopContinuousBtn?.addEventListener('click', () => {
+    state.continuousMode = false;
+    appendToConsole('\n⏹️ Stopping 24/7 mode after current session...', 'stdout');
+});
 
 console.log('Synth Endpoint Studio loaded');
