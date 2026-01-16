@@ -261,12 +261,19 @@ ipcMain.handle('generate-session', async (event, options) => {
             return;
         }
         
+        // Get bundled Node.js path for app generation
+        const bundledNodeDir = app.isPackaged 
+            ? path.join(process.resourcesPath, 'node')
+            : path.join(__dirname, '..', '..', '..', 'node-bundle', 'node');
+        
         const childProcess = spawn(pythonPath, args, {
             cwd: analyzerPath,
             env: { 
                 ...process.env, 
                 PYTHONUNBUFFERED: '1',
-                PYTHONPATH: analyzerPath  // Add analyzer to Python path
+                PYTHONPATH: analyzerPath,  // Add analyzer to Python path
+                SYNTH_NODE_PATH: bundledNodeDir,  // Pass bundled Node.js path
+                SYNTH_NPM_PATH: path.join(bundledNodeDir, 'bin', 'npm')  // Direct npm path
             }
         });
         

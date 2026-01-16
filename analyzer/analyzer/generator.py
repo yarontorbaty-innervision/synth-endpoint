@@ -13,6 +13,29 @@ from pathlib import Path
 from typing import Optional
 
 
+def find_npm() -> Optional[str]:
+    """Find npm executable - prefer bundled Node.js version."""
+    # Check for bundled Node.js in Synth Studio resources
+    bundled_paths = [
+        # Environment variable override
+        Path(os.environ.get('SYNTH_NPM_PATH', '')),
+        # Packaged app location (set by Electron main process)
+        Path(os.environ.get('SYNTH_NODE_PATH', '')) / 'bin' / 'npm',
+        # Development locations
+        Path(__file__).parent.parent.parent.parent / 'webapp' / 'node-bundle' / 'node' / 'bin' / 'npm',
+        # Common system locations
+        Path('/usr/local/bin/npm'),
+        Path('/opt/homebrew/bin/npm'),
+    ]
+    
+    for npm_path in bundled_paths:
+        if npm_path and npm_path.exists():
+            return str(npm_path)
+    
+    # Fall back to PATH
+    return 'npm'
+
+
 def generate_electron_app(
     workflow_path: Path,
     output_dir: Path,
@@ -44,12 +67,17 @@ def generate_electron_app(
     
     # Install dependencies
     if install_deps:
-        print("📦 Installing dependencies...")
-        subprocess.run(
-            ["npm", "install"],
+        npm_cmd = find_npm()
+        print(f"📦 Installing dependencies...")
+        result = subprocess.run(
+            [npm_cmd, "install"],
             cwd=output_dir,
-            capture_output=True
+            capture_output=True,
+            text=True
         )
+        if result.returncode != 0:
+            print(f"⚠️  npm install failed: {result.stderr[:200] if result.stderr else 'Unknown error'}")
+            raise FileNotFoundError(f"npm not found or install failed. Make sure Node.js is installed.")
     
     # Bundle orchestrator
     if bundle_orchestrator:
