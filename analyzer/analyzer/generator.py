@@ -430,6 +430,32 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   }}
 }});
 
+ipcMain.handle('pause-orchestrator', async () => {{
+  if (orchestratorProcess) {{
+    // Send SIGSTOP to pause the process (Unix only)
+    try {{
+      process.kill(orchestratorProcess.pid, 'SIGSTOP');
+      return {{ success: true }};
+    }} catch (e) {{
+      return {{ success: false, error: e.message }};
+    }}
+  }}
+  return {{ success: false, error: 'Not running' }};
+}});
+
+ipcMain.handle('resume-orchestrator', async () => {{
+  if (orchestratorProcess) {{
+    // Send SIGCONT to resume the process (Unix only)
+    try {{
+      process.kill(orchestratorProcess.pid, 'SIGCONT');
+      return {{ success: true }};
+    }} catch (e) {{
+      return {{ success: false, error: e.message }};
+    }}
+  }}
+  return {{ success: false, error: 'Not running' }};
+}});
+
 ipcMain.handle('stop-orchestrator', async () => {{
   if (orchestratorProcess) {{
     orchestratorProcess.kill();
@@ -461,7 +487,8 @@ app.on('window-all-closed', () => {{
   <div id="app"></div>
   <div id="control-panel">
     <button id="play-btn" title="Start automated playback">▶ Play</button>
-    <button id="stop-btn" title="Stop playback" disabled>■ Stop</button>
+    <button id="pause-btn" title="Pause/Resume playback" disabled>⏸ Pause</button>
+    <button id="stop-btn" title="Stop and reset" disabled>■ Stop</button>
     <button id="reset-btn" title="Reset to first screen">↺ Reset</button>
     <label id="verify-label"><input type="checkbox" id="verify-cb"> 🔍 Verify</label>
     <label id="distract-label"><input type="checkbox" id="distract-cb"> 💭 Distractions</label>
@@ -564,13 +591,18 @@ ipcRenderer.on('highlight-element', (e, elemId) => {{
 
 // Control panel
 const playBtn = document.getElementById('play-btn');
+const pauseBtn = document.getElementById('pause-btn');
 const stopBtn = document.getElementById('stop-btn');
 const resetBtn = document.getElementById('reset-btn');
 const statusEl = document.getElementById('status');
+let isPaused = false;
 
 playBtn?.addEventListener('click', async () => {{
   playBtn.disabled = true;
+  pauseBtn.disabled = false;
   stopBtn.disabled = false;
+  isPaused = false;
+  pauseBtn.textContent = '⏸ Pause';
   const verifyCb = document.getElementById('verify-cb');
   const distractCb = document.getElementById('distract-cb');
   const distractFreq = document.getElementById('distract-freq');
@@ -595,7 +627,26 @@ playBtn?.addEventListener('click', async () => {{
     statusEl.textContent = 'Error: ' + result.error;
     statusEl.className = 'error';
     playBtn.disabled = false;
+    pauseBtn.disabled = true;
     stopBtn.disabled = true;
+  }}
+}});
+
+pauseBtn?.addEventListener('click', async () => {{
+  if (isPaused) {{
+    // Resume
+    await ipcRenderer.invoke('resume-orchestrator');
+    isPaused = false;
+    pauseBtn.textContent = '⏸ Pause';
+    statusEl.textContent = 'Running...';
+    statusEl.className = 'running';
+  }} else {{
+    // Pause
+    await ipcRenderer.invoke('pause-orchestrator');
+    isPaused = true;
+    pauseBtn.textContent = '▶ Resume';
+    statusEl.textContent = 'Paused';
+    statusEl.className = 'paused';
   }}
 }});
 
@@ -604,7 +655,10 @@ stopBtn?.addEventListener('click', async () => {{
   statusEl.textContent = 'Stopped';
   statusEl.className = '';
   playBtn.disabled = false;
+  pauseBtn.disabled = true;
   stopBtn.disabled = true;
+  isPaused = false;
+  pauseBtn.textContent = '⏸ Pause';
 }});
 
 resetBtn?.addEventListener('click', () => renderScreen('{start_screen}'));
@@ -646,7 +700,10 @@ ipcRenderer.on('orchestrator-stopped', (e, code) => {{
   statusEl.className = code === 0 ? 'complete' : 'error';
   appendLog('\\n' + msg + '\\n');
   playBtn.disabled = false;
+  pauseBtn.disabled = true;
   stopBtn.disabled = true;
+  isPaused = false;
+  pauseBtn.textContent = '⏸ Pause';
 }});
 
 document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId));
@@ -727,6 +784,8 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
 }
 #play-btn { background: #22c55e; color: white; }
 #play-btn:hover:not(:disabled) { background: #16a34a; }
+#pause-btn { background: #f59e0b; color: white; }
+#pause-btn:hover:not(:disabled) { background: #d97706; }
 #stop-btn { background: #ef4444; color: white; }
 #stop-btn:hover:not(:disabled) { background: #dc2626; }
 #reset-btn { background: #3b82f6; color: white; }
@@ -740,6 +799,7 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 #distract-freq { width: 60px; }
 #status { margin-left: auto; font-size: 13px; color: #888; }
 #status.running { color: #22c55e; }
+#status.paused { color: #f59e0b; }
 #status.complete { color: #22c55e; font-weight: bold; }
 #status.error { color: #ef4444; }
 #toggle-logs { background: #444; color: #fff; padding: 6px 10px !important; font-size: 12px !important; }
