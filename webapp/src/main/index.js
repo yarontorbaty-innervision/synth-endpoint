@@ -265,15 +265,22 @@ ipcMain.handle('generate-session', async (event, options) => {
         const bundledNodeDir = app.isPackaged 
             ? path.join(process.resourcesPath, 'node')
             : path.join(__dirname, '..', '..', '..', 'node-bundle', 'node');
+        const bundledNodeBin = path.join(bundledNodeDir, 'bin');
+        
+        // Add bundled Node.js to PATH so npm can find node
+        const enhancedPath = fs.existsSync(bundledNodeBin)
+            ? `${bundledNodeBin}:${process.env.PATH}`
+            : process.env.PATH;
         
         const childProcess = spawn(pythonPath, args, {
             cwd: analyzerPath,
             env: { 
                 ...process.env, 
+                PATH: enhancedPath,  // Include bundled Node.js in PATH
                 PYTHONUNBUFFERED: '1',
                 PYTHONPATH: analyzerPath,  // Add analyzer to Python path
                 SYNTH_NODE_PATH: bundledNodeDir,  // Pass bundled Node.js path
-                SYNTH_NPM_PATH: path.join(bundledNodeDir, 'bin', 'npm')  // Direct npm path
+                SYNTH_NPM_PATH: path.join(bundledNodeBin, 'npm')  // Direct npm path
             }
         });
         
