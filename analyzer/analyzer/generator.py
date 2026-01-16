@@ -1341,13 +1341,18 @@ class DistractionAgent:
 class VerifiedOrchestrator:
     def __init__(self, workflow: dict, app_url: str, speed: float = 1.0,
                  provider: str = "local", api_key: str = None, max_retries: int = 3,
-                 screenshots_dir: str = "./screenshots",
+                 screenshots_dir: str = None,
                  distractions: bool = False, distraction_freq: float = 0.2,
                  smart_distractions: bool = False):
         self.workflow = workflow
         self.app_url = app_url.rstrip('/')
         self.speed = speed
         self.max_retries = max_retries
+        
+        # Use temp directory if not specified (avoids read-only filesystem in packaged apps)
+        if screenshots_dir is None:
+            import tempfile
+            screenshots_dir = os.path.join(tempfile.gettempdir(), 'synth-screenshots')
         self.screenshots_dir = screenshots_dir
         
         self.os = OSController(speed)
@@ -1673,16 +1678,27 @@ class SimplePlayer:
                     x = self.window_offset[0] + action['x']
                     y = self.window_offset[1] + action['y'] + 28
                 
-                if x is not None and y is not None:
-                    if action_type in ('type', 'input', 'text_input'):
+                # Handle type actions - can type at current position if no coords
+                if action_type in ('type', 'input', 'text_input'):
+                    text = action.get('value') or action.get('text', 'test')
+                    if x is not None and y is not None:
                         self.os.move_to(x, y, 0.3)
                         self.os.click()
                         await asyncio.sleep(0.1)
-                        text = action.get('value') or action.get('text', 'test')
                         print(f"   ⌨️  Typing at ({x},{y}): {text}")
-                        self.os.type_text(str(text))
-                        self.os.press_key('tab')
-                    elif action_type in ('click', 'button_click', 'select'):
+                    else:
+                        # Type at current cursor position (assumes previous click positioned it)
+                        print(f"   ⌨️  Typing: {text}")
+                    self.os.type_text(str(text))
+                    self.os.press_key('tab')
+                    await asyncio.sleep(0.3 / self.speed)
+                    
+                    if self.distractor and self.distractor.should_distract():
+                        await self.distractor.perform_distraction()
+                        await self.focus_window()
+                
+                elif x is not None and y is not None:
+                    if action_type in ('click', 'button_click', 'select'):
                         print(f"   🖱️  Click at ({x},{y})")
                         self.os.move_to(x, y, 0.3)
                         self.os.click()
@@ -1782,7 +1798,7 @@ def main():
     parser.add_argument('--provider', '-p', choices=['local', 'gemini'], default='local')
     parser.add_argument('--api-key', '-k', help='Gemini API key')
     parser.add_argument('--retries', '-r', type=int, default=3, help='Max retries per action')
-    parser.add_argument('--screenshots', default='./screenshots', help='Screenshots directory')
+    parser.add_argument('--screenshots', default=None, help='Screenshots directory (default: system temp)')
     parser.add_argument('--cleanup', '-c', action='store_true', help='Clean up screenshots after session (keeps failures)')
     # Distraction options
     parser.add_argument('--distractions', '-d', action='store_true', help='Enable random distractions')

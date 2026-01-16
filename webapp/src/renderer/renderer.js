@@ -266,17 +266,24 @@ elements.generateBtn.addEventListener('click', async () => {
     elements.progressFill.style.width = '0%';
     
     try {
+        const durationHours = parseFloat(elements.duration.value);
+        
+        // Calculate iterations from duration
+        // Assume ~5 screens average, ~30 seconds per screen = 2.5 min per iteration
+        // So iterations = duration_hours * 24
+        const calculatedIterations = Math.max(1, Math.ceil(durationHours * 24));
+        
         const options = {
             mode: state.mode,
             prompt: elements.customPrompt.value,
             appName: elements.appName.value,
-            iterations: parseInt(elements.iterations.value),
+            iterations: calculatedIterations,  // Use calculated iterations based on duration
             llmStructure: elements.llmStructure.checked,
             softwareStyle: state.style,  // Pass the selected UI style
             videoPath: state.videoPath,
             videoFps: state.videoFps,
             saveFrames: state.saveFrames,
-            duration: parseFloat(elements.duration.value),
+            duration: durationHours,
             variation: parseInt(elements.variation.value) / 100,
             provider: elements.provider.value,
             geminiKey: elements.geminiKey.value,
@@ -285,7 +292,7 @@ elements.generateBtn.addEventListener('click', async () => {
         
         appendToConsole('Starting generation...', 'stdout');
         appendToConsole(`Mode: ${options.mode}`, 'stdout');
-        appendToConsole(`Duration: ${options.duration} hours`, 'stdout');
+        appendToConsole(`Duration: ${options.duration} hours (~${calculatedIterations} iterations)`, 'stdout');
         appendToConsole(`Provider: ${options.provider}`, 'stdout');
         
         const result = await window.synth.generateSession(options);
