@@ -1212,47 +1212,101 @@ ALWAYS include screen_id for each action."""
     
     def _substitute_value(self, value: str) -> str:
         """Substitute placeholder values with generated data."""
-        # Try LLM data first
-        llm_map = {
-            "{email}": "email",
-            "{password}": "password",
-            "{name}": "person_name",
-            "{company}": "vendor_name",
-            "{phone}": "phone",
-            "{amount}": "amount",
-            "{date}": "date",
-            "{invoice}": "invoice_number",
-            "{description}": "description",
-            "{search_term}": "vendor_name",
+        import re
+        
+        # Known placeholder mappings
+        known_placeholders = {
+            "email": lambda: self._get_llm_value("email") or DataGenerator.email(),
+            "password": lambda: self._get_llm_value("password") or DataGenerator.password(),
+            "name": lambda: self._get_llm_value("person_name") or DataGenerator.name(),
+            "username": lambda: self._get_llm_value("email") or DataGenerator.email().split("@")[0],
+            "company": lambda: self._get_llm_value("vendor_name") or DataGenerator.company(),
+            "vendor": lambda: self._get_llm_value("vendor_name") or DataGenerator.company(),
+            "phone": lambda: self._get_llm_value("phone") or DataGenerator.phone(),
+            "amount": lambda: self._get_llm_value("amount") or DataGenerator.amount(),
+            "price": lambda: self._get_llm_value("amount") or DataGenerator.amount(),
+            "cost": lambda: self._get_llm_value("amount") or DataGenerator.amount(),
+            "total": lambda: self._get_llm_value("amount") or DataGenerator.amount(),
+            "date": lambda: self._get_llm_value("date") or DataGenerator.date(),
+            "invoice": lambda: self._get_llm_value("invoice_number") or DataGenerator.invoice_number(),
+            "description": lambda: self._get_llm_value("description") or f"Item {random.randint(1000, 9999)}",
+            "search": lambda: self._get_llm_value("vendor_name") or DataGenerator.company()[:10],
+            "search_term": lambda: self._get_llm_value("vendor_name") or DataGenerator.company()[:10],
+            "card": lambda: DataGenerator.card_number(),
+            "category": lambda: random.choice(["Category A", "Category B", "Category C"]),
+            "status": lambda: random.choice(["Active", "Pending", "Completed", "In Progress"]),
+            "type": lambda: random.choice(["Type A", "Type B", "Standard", "Premium"]),
+            "id": lambda: f"ID-{random.randint(10000, 99999)}",
+            "number": lambda: str(random.randint(1, 1000)),
+            "quantity": lambda: str(random.randint(1, 100)),
+            "qty": lambda: str(random.randint(1, 100)),
+            "item": lambda: f"Item {random.randint(1000, 9999)}",
+            "product": lambda: random.choice(["Widget A", "Product B", "Component C", "Part D"]),
+            "sku": lambda: f"SKU-{random.randint(10000, 99999)}",
+            "code": lambda: f"CODE-{random.randint(1000, 9999)}",
+            "reference": lambda: f"REF-{random.randint(10000, 99999)}",
+            "address": lambda: f"{random.randint(100, 9999)} Main St",
+            "city": lambda: random.choice(["New York", "Los Angeles", "Chicago", "Houston", "Phoenix"]),
+            "state": lambda: random.choice(["NY", "CA", "IL", "TX", "AZ", "FL"]),
+            "zip": lambda: f"{random.randint(10000, 99999)}",
+            "country": lambda: random.choice(["USA", "United States", "Canada", "UK"]),
+            "notes": lambda: random.choice(["See attached", "Priority order", "Rush delivery", "Standard terms"]),
+            "comment": lambda: random.choice(["Approved", "Reviewed", "Updated", "Verified"]),
+            "user": lambda: self._get_llm_value("person_name") or DataGenerator.name(),
+            "customer": lambda: self._get_llm_value("person_name") or DataGenerator.name(),
+            "employee": lambda: self._get_llm_value("person_name") or DataGenerator.name(),
+            "manager": lambda: self._get_llm_value("person_name") or DataGenerator.name(),
+            "department": lambda: random.choice(["Sales", "Finance", "Operations", "HR", "IT"]),
+            "location": lambda: random.choice(["Warehouse A", "Building B", "Site C", "Main Office"]),
+            "warehouse": lambda: random.choice(["Warehouse A", "Warehouse B", "Main Storage"]),
+            "bin": lambda: f"BIN-{random.choice('ABCD')}{random.randint(1, 99):02d}",
+            "lot": lambda: f"LOT-{random.randint(1000, 9999)}",
+            "serial": lambda: f"SN-{random.randint(100000, 999999)}",
+            "batch": lambda: f"BATCH-{random.randint(1000, 9999)}",
+            "po": lambda: f"PO-{random.randint(10000, 99999)}",
+            "order": lambda: f"ORD-{random.randint(10000, 99999)}",
+            "tracking": lambda: f"TRK{random.randint(100000000, 999999999)}",
+            "weight": lambda: f"{random.uniform(0.5, 100):.1f}",
+            "dimension": lambda: f"{random.randint(1, 100)}x{random.randint(1, 100)}x{random.randint(1, 100)}",
+            "percent": lambda: f"{random.randint(0, 100)}",
+            "rate": lambda: f"{random.uniform(0, 25):.2f}",
+            "tax": lambda: f"{random.uniform(5, 15):.2f}",
+            "discount": lambda: f"{random.randint(0, 30)}",
         }
         
-        for placeholder, data_type in llm_map.items():
-            if placeholder in value:
-                llm_val = self._get_llm_value(data_type)
-                if llm_val:
-                    value = value.replace(placeholder, llm_val)
-                    continue
-                
-                # Fallback to static
-                fallback_map = {
-                    "{email}": DataGenerator.email(),
-                    "{password}": DataGenerator.password(),
-                    "{name}": DataGenerator.name(),
-                    "{company}": DataGenerator.company(),
-                    "{phone}": DataGenerator.phone(),
-                    "{amount}": DataGenerator.amount(),
-                    "{date}": DataGenerator.date(),
-                    "{invoice}": DataGenerator.invoice_number(),
-                    "{description}": f"Payment for {DataGenerator.invoice_number()}",
-                    "{search_term}": DataGenerator.company()[:10],
-                }
-                value = value.replace(placeholder, fallback_map.get(placeholder, ""))
+        # Find all {placeholder} patterns in the value
+        placeholders = re.findall(r'\{(\w+)\}', value)
         
-        # Handle remaining placeholders
-        if "{card}" in value:
-            value = value.replace("{card}", DataGenerator.card_number())
-        if "{category}" in value:
-            value = value.replace("{category}", random.choice(["Option A", "Option B", "Option C"]))
+        for placeholder in placeholders:
+            placeholder_lower = placeholder.lower()
+            full_placeholder = "{" + placeholder + "}"
+            
+            # Try exact match first
+            if placeholder_lower in known_placeholders:
+                replacement = known_placeholders[placeholder_lower]()
+                value = value.replace(full_placeholder, str(replacement))
+            else:
+                # Try partial match (e.g., "itemNumber" matches "number", "customerName" matches "name")
+                matched = False
+                for key, generator in known_placeholders.items():
+                    if key in placeholder_lower:
+                        value = value.replace(full_placeholder, str(generator()))
+                        matched = True
+                        break
+                
+                # If no match, generate a generic value based on the placeholder name
+                if not matched:
+                    if any(x in placeholder_lower for x in ["num", "id", "code", "ref"]):
+                        value = value.replace(full_placeholder, str(random.randint(1000, 99999)))
+                    elif any(x in placeholder_lower for x in ["name", "title", "label"]):
+                        value = value.replace(full_placeholder, DataGenerator.name() if "name" in placeholder_lower else f"Item {random.randint(100, 999)}")
+                    elif any(x in placeholder_lower for x in ["date", "time"]):
+                        value = value.replace(full_placeholder, DataGenerator.date())
+                    elif any(x in placeholder_lower for x in ["amount", "price", "cost", "value", "total"]):
+                        value = value.replace(full_placeholder, DataGenerator.amount())
+                    else:
+                        # Generic fallback
+                        value = value.replace(full_placeholder, f"Value{random.randint(100, 999)}")
         
         return value
 

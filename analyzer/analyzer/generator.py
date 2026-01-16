@@ -840,8 +840,8 @@ body { font-family: "Segoe UI", Tahoma, sans-serif; font-size: 11px; background:
 header { background: linear-gradient(180deg, #0054e3 0%, #003399 100%); padding: 4px 8px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #002266; }
 header h1 { font-size: 12px; font-weight: bold; color: white; text-shadow: 1px 1px 1px rgba(0,0,0,0.3); }
 .screen-id { font-size: 10px; color: #ccc; background: rgba(0,0,0,0.2); padding: 2px 8px; }
-main { flex: 1; padding: 8px; background: var(--bg); }
-.form { background: var(--bg2); border: 2px groove #fff; padding: 12px; max-width: 500px; }
+main { flex: 1; padding: 20px; background: var(--bg); display: flex; justify-content: center; align-items: flex-start; }
+.form { background: var(--bg2); border: 2px groove #fff; padding: 12px; width: 100%; max-width: 500px; margin-top: 20px; }
 .form-group { margin-bottom: 8px; display: flex; align-items: center; }
 .form-group label { width: 140px; font-size: 11px; color: var(--text); text-align: right; padding-right: 8px; }
 input, select, textarea { flex: 1; padding: 3px 4px; font-size: 11px; font-family: "Segoe UI", Tahoma, sans-serif; color: var(--text); background: var(--input-bg); border: 1px solid var(--border); border-style: inset; }
@@ -863,8 +863,8 @@ body { font-family: "MS Sans Serif", Tahoma, sans-serif; font-size: 11px; backgr
 header { background: linear-gradient(90deg, #000080 0%, #1084d0 100%); padding: 3px 4px; display: flex; justify-content: space-between; align-items: center; }
 header h1 { font-size: 11px; font-weight: bold; color: white; }
 .screen-id { font-size: 9px; color: #ccc; }
-main { flex: 1; padding: 8px; background: var(--bg); }
-.form { background: var(--bg2); border: 2px groove #dfdfdf; padding: 8px; max-width: 400px; }
+main { flex: 1; padding: 20px; background: var(--bg); display: flex; justify-content: center; align-items: flex-start; }
+.form { background: var(--bg2); border: 2px groove #dfdfdf; padding: 8px; width: 100%; max-width: 400px; margin-top: 20px; }
 .form-group { margin-bottom: 6px; }
 .form-group label { display: block; font-size: 11px; margin-bottom: 2px; }
 input, select { width: 100%; padding: 2px; font-size: 11px; font-family: "MS Sans Serif", Tahoma; background: var(--input-bg); border: 2px inset #808080; }
@@ -884,8 +884,8 @@ body { font-family: "Courier New", "Lucida Console", monospace; font-size: 14px;
 header { background: #00aaaa; color: #000000; padding: 4px 8px; display: flex; justify-content: space-between; margin-bottom: 16px; }
 header h1 { font-size: 14px; font-weight: normal; }
 .screen-id { font-size: 12px; color: #000000; }
-main { flex: 1; }
-.form { max-width: 600px; }
+main { flex: 1; display: flex; justify-content: center; align-items: flex-start; padding-top: 20px; }
+.form { width: 100%; max-width: 600px; }
 .form-group { margin-bottom: 8px; display: flex; }
 .form-group label { width: 200px; color: #ffff00; }
 input, select { flex: 1; padding: 0; font-size: 14px; font-family: "Courier New", monospace; color: #ffffff; background: #000080; border: none; border-bottom: 1px solid #555555; outline: none; }
@@ -1574,9 +1574,18 @@ class VerifiedOrchestrator:
                 await asyncio.sleep(0.1)
                 self.os.click()
             elif action_type == 'select':
+                # Click to open dropdown
                 self.os.move_to(x, y, 0.3)
                 self.os.click()
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.2)
+                # If value provided, type to filter then select
+                value = action.get('value', '')
+                if value:
+                    # Type the first few characters to filter
+                    filter_text = str(value)[:10]
+                    pyautogui.typewrite(filter_text, interval=0.05)
+                    await asyncio.sleep(0.1)
+                # Press enter to select
                 self.os.press_key('enter')
             
             await asyncio.sleep(0.3 / self.speed)
@@ -1832,10 +1841,22 @@ class SimplePlayer:
                             await self.focus_window()
                     
                     elif x is not None and y is not None:
-                        if action_type in ('click', 'button_click', 'select'):
+                        if action_type in ('click', 'button_click'):
                             print(f"   🖱️  Click at ({x},{y})")
                             self.os.move_to(x, y, 0.3)
                             self.os.click()
+                        elif action_type == 'select':
+                            print(f"   📋 Select at ({x},{y})")
+                            self.os.move_to(x, y, 0.3)
+                            self.os.click()
+                            await asyncio.sleep(0.2)
+                            # Type value to filter dropdown
+                            value = action.get('value', '')
+                            if value:
+                                filter_text = str(value)[:10]
+                                pyautogui.typewrite(filter_text, interval=0.05)
+                                await asyncio.sleep(0.1)
+                            self.os.press_key('enter')
                         
                         await asyncio.sleep(0.3 / self.speed)
                         
