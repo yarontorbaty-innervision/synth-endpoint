@@ -60,6 +60,31 @@ def generate_electron_app(
     return output_dir
 
 
+def find_pyinstaller() -> Optional[str]:
+    """Find pyinstaller executable - prefer bundled Python's version."""
+    import platform
+    import os
+    
+    # Check for bundled Python in Synth Studio resources
+    # When running from packaged app, this is in process.resourcesPath
+    bundled_paths = [
+        # Packaged app locations
+        Path(os.environ.get('SYNTH_PYTHON_PATH', '')) / 'bin' / 'pyinstaller',
+        # Development locations  
+        Path(__file__).parent.parent.parent.parent / 'webapp' / 'python-bundle' / 'python' / 'bin' / 'pyinstaller',
+        # Common system locations
+        Path('/usr/local/bin/pyinstaller'),
+        Path('/opt/homebrew/bin/pyinstaller'),
+    ]
+    
+    for pyinstaller_path in bundled_paths:
+        if pyinstaller_path.exists():
+            return str(pyinstaller_path)
+    
+    # Fall back to PATH
+    return 'pyinstaller'
+
+
 def bundle_orchestrator_executable(orchestrator_dir: Path) -> Optional[Path]:
     """
     Bundle the orchestrator Python script into a standalone executable.
@@ -79,11 +104,13 @@ def bundle_orchestrator_executable(orchestrator_dir: Path) -> Optional[Path]:
     exe_name = "orchestrator.exe" if platform.system() == "Windows" else "orchestrator"
     output_exe = orchestrator_dir / exe_name
     
+    pyinstaller_cmd = find_pyinstaller()
+    
     try:
         # Run PyInstaller
         result = subprocess.run(
             [
-                "pyinstaller",
+                pyinstaller_cmd,
                 "--onefile",
                 "--clean",
                 "--noconfirm",

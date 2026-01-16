@@ -97,6 +97,9 @@ MEDIA_PACKAGES="opencv-python-headless numpy imageio imageio-ffmpeg"
 # OS control for orchestrator
 CONTROL_PACKAGES="pyautogui pynput"
 
+# Build tools for creating standalone executables
+BUILD_PACKAGES="pyinstaller"
+
 # macOS specific
 if [[ "$OSTYPE" == "darwin"* ]]; then
     PLATFORM_PACKAGES="pyobjc-framework-Quartz"
@@ -118,6 +121,9 @@ if [ -n "$PLATFORM_PACKAGES" ]; then
     "$PYTHON_BIN" -m pip install $PLATFORM_PACKAGES --quiet
     echo -e "   ${GREEN}✓${NC} Platform: $PLATFORM_PACKAGES"
 fi
+
+"$PYTHON_BIN" -m pip install $BUILD_PACKAGES --quiet
+echo -e "   ${GREEN}✓${NC} Build: $BUILD_PACKAGES"
 
 # Verify packages
 echo ""
