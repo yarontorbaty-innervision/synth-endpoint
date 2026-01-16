@@ -72,6 +72,39 @@ function getBundledPythonPath() {
     return null;
 }
 
+function getBundledNodePath() {
+    // In packaged app: use bundled Node.js
+    if (app.isPackaged) {
+        const bundledNode = path.join(process.resourcesPath, 'node', 'bin', 'node');
+        if (fs.existsSync(bundledNode)) {
+            return bundledNode;
+        }
+    }
+    return null;
+}
+
+function getBundledNpmPath() {
+    // In packaged app: use bundled npm
+    if (app.isPackaged) {
+        const bundledNpm = path.join(process.resourcesPath, 'node', 'bin', 'npm');
+        if (fs.existsSync(bundledNpm)) {
+            return bundledNpm;
+        }
+    }
+    return null;
+}
+
+function getAppTemplatePath() {
+    // Pre-installed node_modules template for app generation
+    if (app.isPackaged) {
+        const templatePath = path.join(process.resourcesPath, 'app-template');
+        if (fs.existsSync(templatePath)) {
+            return templatePath;
+        }
+    }
+    return null;
+}
+
 function getAnalyzerPath() {
     if (app.isPackaged) {
         // Use bundled analyzer
@@ -351,10 +384,61 @@ async function bundleOrchestrator(appPath, sendProgress) {
     });
 }
 
+// Copy node_modules from template if using bundled Node
+async function copyNodeModulesFromTemplate(appPath, sendProgress) {
+    const templatePath = getAppTemplatePath();
+    if (!templatePath) {
+        return false;  // Not using bundled Node, will use system npm
+    }
+    
+    const sourceModules = path.join(templatePath, 'node_modules');
+    const targetModules = path.join(appPath, 'node_modules');
+    
+    if (!fs.existsSync(sourceModules)) {
+        sendProgress('stdout', '   ⚠️  No pre-installed node_modules found\n');
+        return false;
+    }
+    
+    sendProgress('stdout', '   📦 Copying pre-installed dependencies...\n');
+    
+    // Use cp -r for fast copying
+    return new Promise((resolve) => {
+        const cp = spawn('cp', ['-r', sourceModules, targetModules]);
+        cp.on('close', (code) => {
+            if (code === 0) {
+                sendProgress('stdout', '   ✓ Dependencies copied\n');
+                resolve(true);
+            } else {
+                sendProgress('stdout', '   ⚠️  Copy failed, will try npm install\n');
+                resolve(false);
+            }
+        });
+        cp.on('error', () => resolve(false));
+    });
+}
+
+// Get npm command - either bundled or system
+function getNpmCommand() {
+    const bundledNpm = getBundledNpmPath();
+    if (bundledNpm) {
+        return bundledNpm;
+    }
+    return 'npm';
+}
+
 // Package Electron app for distribution
 ipcMain.handle('package-app', async (event, { appPath, platform }) => {
     return new Promise(async (resolve, reject) => {
         sendProgress('stdout', `\n📦 Packaging app for ${platform}...\n`);
+        
+        const npmCmd = getNpmCommand();
+        const usingBundledNode = !!getBundledNodePath();
+        
+        if (usingBundledNode) {
+            sendProgress('stdout', `   Using bundled Node.js/npm\n`);
+        } else {
+            sendProgress('stdout', `   Using system npm: ${npmCmd}\n`);
+        }
         
         // First, bundle the orchestrator
         await bundleOrchestrator(appPath, sendProgress);
@@ -404,40 +488,64 @@ ipcMain.handle('package-app', async (event, { appPath, platform }) => {
         
         fs.writeFileSync(packageJson, JSON.stringify(pkg, null, 2));
         
-        sendProgress('stdout', 'Installing electron-builder...\n');
+        // Try to copy pre-installed node_modules first (faster)
+        const copiedModules = await copyNodeModulesFromTemplate(appPath, sendProgress);
         
-        // Install dependencies
-        const install = spawn('npm', ['install'], { cwd: appPath });
-        
-        install.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
-        install.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
-        
-        install.on('close', (installCode) => {
-            if (installCode !== 0) {
-                reject(new Error('Failed to install dependencies'));
+        if (!copiedModules) {
+            // Fall back to npm install
+            sendProgress('stdout', 'Installing dependencies with npm...\n');
+            
+            try {
+                await new Promise((resolveInstall, rejectInstall) => {
+                    const install = spawn(npmCmd, ['install'], { 
+                        cwd: appPath,
+                        env: { ...process.env }
+                    });
+                    
+                    install.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
+                    install.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
+                    
+                    install.on('close', (code) => {
+                        if (code === 0) {
+                            resolveInstall();
+                        } else {
+                            rejectInstall(new Error('npm install failed'));
+                        }
+                    });
+                    
+                    install.on('error', (err) => {
+                        rejectInstall(new Error(`npm not found: ${err.message}. Install Node.js or run the full build.`));
+                    });
+                });
+            } catch (err) {
+                reject(err);
                 return;
             }
-            
-            sendProgress('stdout', `\nBuilding for ${platform}...\n`);
-            
-            // Build
-            const buildScript = platform === 'mac' ? 'build:mac' : 'build:win';
-            const build = spawn('npm', ['run', buildScript], { 
-                cwd: appPath,
-                env: { ...process.env }
-            });
-            
-            build.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
-            build.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
-            
-            build.on('close', (buildCode) => {
-                if (buildCode === 0) {
-                    const distPath = path.join(appPath, 'dist');
-                    resolve({ success: true, distPath });
-                } else {
-                    reject(new Error('Build failed'));
-                }
-            });
+        }
+        
+        sendProgress('stdout', `\nBuilding for ${platform}...\n`);
+        
+        // Build using npm run
+        const buildScript = platform === 'mac' ? 'build:mac' : 'build:win';
+        const build = spawn(npmCmd, ['run', buildScript], { 
+            cwd: appPath,
+            env: { ...process.env }
+        });
+        
+        build.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
+        build.stderr.on('data', (data) => sendProgress('stderr', data.toString()));
+        
+        build.on('close', (buildCode) => {
+            if (buildCode === 0) {
+                const distPath = path.join(appPath, 'dist');
+                resolve({ success: true, distPath });
+            } else {
+                reject(new Error('Build failed'));
+            }
+        });
+        
+        build.on('error', (err) => {
+            reject(new Error(`Build failed: ${err.message}`));
         });
     });
 });

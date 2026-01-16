@@ -7,12 +7,15 @@
     "start": "electron .",
     "dev": "NODE_ENV=development electron .",
     "bundle-python": "bash scripts/bundle-python.sh",
-    "prebuild": "npm run bundle-python",
+    "bundle-node": "bash scripts/bundle-node.sh",
+    "bundle-all": "npm run bundle-python && npm run bundle-node",
+    "prebuild": "npm run bundle-all",
     "build": "electron-builder",
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",
     "build:linux": "electron-builder --linux",
-    "build:nobundle": "electron-builder"
+    "build:nobundle": "electron-builder",
+    "build:python-only": "npm run bundle-python && electron-builder"
   },
   "dependencies": {},
   "devDependencies": {
@@ -55,6 +58,16 @@
           "!**/venv/**",
           "!**/*.pyc"
         ]
+      },
+      {
+        "from": "node-bundle/node",
+        "to": "node",
+        "filter": ["**/*"]
+      },
+      {
+        "from": "node-bundle/app-template",
+        "to": "app-template",
+        "filter": ["**/*"]
       }
     ],
     "asar": true,
