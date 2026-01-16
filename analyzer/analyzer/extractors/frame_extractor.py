@@ -4,7 +4,7 @@ Video frame extraction.
 
 from __future__ import annotations
 from pathlib import Path
-from typing import Generator, List, Optional
+from typing import Callable, Generator, List, Optional
 import logging
 
 import cv2
@@ -28,7 +28,8 @@ class FrameExtractor:
     def extract(
         self,
         video_path: Path,
-        interval: Optional[float] = None
+        interval: Optional[float] = None,
+        progress_callback: Optional[Callable[[int, int], None]] = None
     ) -> List[Frame]:
         """
         Extract frames from video at regular intervals.
@@ -36,16 +37,18 @@ class FrameExtractor:
         Args:
             video_path: Path to video file
             interval: Time between frames in seconds (overrides config)
+            progress_callback: Optional callback(current, total) for progress updates
             
         Returns:
             List of extracted frames
         """
-        return list(self.extract_streaming(video_path, interval))
+        return list(self.extract_streaming(video_path, interval, progress_callback))
     
     def extract_streaming(
         self,
         video_path: Path,
-        interval: Optional[float] = None
+        interval: Optional[float] = None,
+        progress_callback: Optional[Callable[[int, int], None]] = None
     ) -> Generator[Frame, None, None]:
         """
         Extract frames from video as a generator.
@@ -53,6 +56,7 @@ class FrameExtractor:
         Args:
             video_path: Path to video file
             interval: Time between frames in seconds (overrides config)
+            progress_callback: Optional callback(current, total) for progress updates
             
         Yields:
             Extracted frames
@@ -71,15 +75,18 @@ class FrameExtractor:
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             
-            frame_interval = int(fps * interval)
+            frame_interval = int(fps * interval) if fps > 0 else 1
+            expected_frames = total_frames // frame_interval if frame_interval > 0 else 0
             
             logger.info(f"Video: {video_path.name}")
             logger.info(f"  FPS: {fps}, Total frames: {total_frames}")
             logger.info(f"  Size: {width}x{height}")
             logger.info(f"  Extracting every {frame_interval} frames ({interval}s)")
+            logger.info(f"  Expected output: ~{expected_frames} frames")
             
             frame_count = 0
             extracted_count = 0
+            last_progress_pct = -1
             
             while True:
                 ret, cv_frame = cap.read()
@@ -118,11 +125,22 @@ class FrameExtractor:
                     
                     extracted_count += 1
                     
+                    # Report progress (every 5% or when done)
+                    if progress_callback and expected_frames > 0:
+                        progress_pct = (extracted_count * 100) // expected_frames
+                        if progress_pct != last_progress_pct and (progress_pct % 5 == 0 or extracted_count == expected_frames):
+                            progress_callback(extracted_count, expected_frames)
+                            last_progress_pct = progress_pct
+                    
                     if extracted_count >= self.config.max_frames:
                         logger.warning(f"Reached max frames limit: {self.config.max_frames}")
                         break
                 
                 frame_count += 1
+            
+            # Final progress update
+            if progress_callback and expected_frames > 0:
+                progress_callback(extracted_count, expected_frames)
             
             logger.info(f"Extracted {extracted_count} frames from {frame_count} total")
             

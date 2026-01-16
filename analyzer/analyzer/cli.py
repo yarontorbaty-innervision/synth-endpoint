@@ -261,7 +261,7 @@ def analyze_vlm(
         
         model = model or vision_models[0]
         click.echo(f"   Using local model: {model}")
-        config = VLMConfig.local(model)
+        vlm_config = VLMConfig.local(model)
         
     elif provider == "openai":
         api_key = api_key or os.environ.get("OPENAI_API_KEY")
@@ -270,7 +270,7 @@ def analyze_vlm(
             raise SystemExit(1)
         model = model or "gpt-4o"
         click.echo(f"   Using OpenAI: {model}")
-        config = VLMConfig.openai(api_key, model)
+        vlm_config = VLMConfig.openai(api_key, model)
         
     elif provider == "gemini":
         api_key = api_key or os.environ.get("GEMINI_API_KEY")
@@ -279,19 +279,25 @@ def analyze_vlm(
             raise SystemExit(1)
         model = model or "gemini-1.5-pro"
         click.echo(f"   Using Gemini: {model}")
-        config = VLMConfig.gemini(api_key, model)
+        vlm_config = VLMConfig.gemini(api_key, model)
     
     # Extract frames - FPS takes precedence over interval
     if frame_interval is not None:
-        config = FrameExtractionConfig(interval=frame_interval)
+        frame_config = FrameExtractionConfig(interval=frame_interval)
         click.echo(f"\n📽️  Extracting frames (every {frame_interval}s)...")
     else:
-        config = FrameExtractionConfig(fps=fps)
+        frame_config = FrameExtractionConfig(fps=fps)
         click.echo(f"\n📽️  Extracting frames at {fps} FPS...")
     
-    extractor = FrameExtractor(config)
-    frames = extractor.extract(input)
-    click.echo(f"   Extracted {len(frames)} frames")
+    extractor = FrameExtractor(frame_config)
+    
+    # Extract with progress tracking
+    def progress_update(current: int, total: int):
+        pct = (100 * current // total) if total > 0 else 0
+        click.echo(f"   Frame extraction: {current}/{total} ({pct}%)")
+    
+    frames = extractor.extract(input, progress_callback=progress_update)
+    click.echo(f"   ✓ Extracted {len(frames)} frames")
     
     # Save frames if requested
     if save_frames:
@@ -300,11 +306,13 @@ def analyze_vlm(
         for i, frame in enumerate(frames):
             frame_path = save_frames / f"frame_{i:04d}.jpg"
             frame.image.save(frame_path, quality=85)
-        click.echo(f"   Saved {len(frames)} frames")
+            if (i + 1) % 50 == 0 or i == len(frames) - 1:
+                click.echo(f"   Saved {i + 1}/{len(frames)} frames...")
+        click.echo(f"   ✓ Saved {len(frames)} frames")
     
     # Run VLM analysis
     click.echo(f"\n🧠 Running VLM analysis...")
-    analyzer = VLMAnalyzer(config)
+    analyzer = VLMAnalyzer(vlm_config)
     
     # Run async analysis
     workflow = asyncio.run(analyzer.analyze_workflow(frames))
