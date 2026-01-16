@@ -94,6 +94,7 @@
 - Session duration configuration
 - App packaging for macOS and Windows
 - AWS deployment integration
+- **24/7 Continuous Mode**: Auto-generate random apps and run them indefinitely
 
 #### Scripts:
 ```bash
@@ -101,6 +102,41 @@
 ./scripts/run-synth.sh --build      # Build current platform
 ./scripts/run-synth.sh --build-all  # Build macOS + Windows
 ./scripts/generate-app.sh           # CLI app generation
+```
+
+#### 24/7 Continuous Mode (NEW)
+
+Automatically generates random apps and runs them continuously for testing.
+
+**How it works:**
+1. Randomly picks business type, style, and workflow type
+2. Generates workflow using AI
+3. Packages into macOS app
+4. Launches the app
+5. Repeats with new random selections
+
+**Controls:**
+| Button | Action |
+|--------|--------|
+| **🔄 24/7 Mode** | Start continuous generation |
+| **■ Stop 24/7** | Gracefully stop after current session |
+
+**Console output:**
+```
+🔄 24/7 MODE - Session #1
+   Business: medical | Style: win95 | Workflow: invoice
+
+📝 Generating workflow...
+✅ Generated: .../output/medical-invoice-xxx/workflow.json
+📦 Packaging macOS app...
+🚀 Launching app with orchestrator...
+✅ Session complete!
+
+⏳ Starting next session in 5 seconds...
+
+🔄 24/7 MODE - Session #2
+   Business: retail | Style: sap | Workflow: payment
+...
 ```
 
 ---
@@ -359,17 +395,38 @@ Generates complete Electron apps from workflow definitions:
 
 Generated apps include a control panel:
 ```
-┌────────────────────────────────────────────────────────────────────────────┐
-│ ▶ Play  ■ Stop  ↺ Reset  [✓] 🔍 Verify  [✓] 💭 Distractions  [20%]  Ready │
-└────────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────────┐
+│ ▶ Play  ⏸ Pause  ■ Stop  ↺ Reset  [✓] Verify  [✓] Distractions  [20%]  [✓] Loop  Ready │
+└──────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Play**: Launch bundled orchestrator
-- **Stop**: Terminate orchestrator
-- **Reset**: Reset to first screen
-- **Verify**: Enable VLM verification
-- **Distractions**: Enable random distractions
-- **Provider**: Local (moondream) or Gemini
+| Button | Action |
+|--------|--------|
+| **▶ Play** | Launch bundled orchestrator |
+| **⏸ Pause / ▶ Resume** | Pause/resume playback (SIGSTOP/SIGCONT) |
+| **■ Stop** | Terminate and reset orchestrator |
+| **↺ Reset** | Reset to first screen |
+
+| Checkbox | Purpose |
+|----------|---------|
+| **🔍 Verify** | Enable VLM verification |
+| **💭 Distractions** | Enable random distractions |
+| **🧹 Cleanup** | Clean screenshots after session |
+| **🔄 Loop** | Continuous playback (restart when done) |
+
+| Dropdown | Options |
+|----------|---------|
+| **Provider** | Local (moondream) or Gemini |
+| **Distraction %** | 10%, 20%, 30%, 50% |
+
+**Status Indicator:**
+| Status | Color |
+|--------|-------|
+| Ready | Gray |
+| Running... | 🟢 Green |
+| Paused | 🟠 Amber |
+| Complete | 🟢 Green (bold) |
+| Error | 🔴 Red |
 
 #### 3.3.4 Orchestrator Bundling (NEW)
 
@@ -794,6 +851,15 @@ analyzer check-playback
 
 # With cleanup
 ./orchestrator --workflow workflow.json --verify --cleanup
+
+# With continuous looping
+./orchestrator --workflow workflow.json --loop
+
+# Full options
+./orchestrator --workflow workflow.json \
+    --verify --provider gemini -k $KEY \
+    --distractions --distraction-freq 0.2 \
+    --cleanup --loop
 ```
 
 ---
@@ -825,6 +891,8 @@ IPC Handlers (internal):
 | Handler | Purpose |
 |---------|---------|
 | `start-orchestrator` | Launch bundled orchestrator |
+| `pause-orchestrator` | Pause orchestrator (SIGSTOP) |
+| `resume-orchestrator` | Resume orchestrator (SIGCONT) |
 | `stop-orchestrator` | Stop orchestrator |
 | `orchestrator-output` | Stream orchestrator output |
 | `orchestrator-stopped` | Orchestrator exit notification |
@@ -859,11 +927,14 @@ class DistractionAgent:
 4. **Coordinated playback**: Python controls OS, Electron provides UI state
 5. **IPC over HTTP**: Simple protocol for cross-process communication
 6. **Template + LLM hybrid**: Templates for structure, LLM for data/variation
-7. **macOS title bar offset**: 28px adjustment for accurate mouse targeting
+7. **macOS title bar offset**: Dynamic calculation from window metrics
 8. **VLM Verification**: Self-healing playback catches and recovers from errors
 9. **Distraction simulation**: Realistic multi-tasking makes sessions more authentic
 10. **Frame artifact saving**: Preserves VLM input for debugging and auditing
 11. **PyInstaller bundling**: Self-contained orchestrator for distribution
+12. **Consistent bundle ID**: All generated apps share `com.innervision.synth.app` for single accessibility permission grant
+13. **Unix signals for pause**: SIGSTOP/SIGCONT for true process pause/resume
+14. **24/7 continuous mode**: Automated random generation for hands-off testing
 
 ---
 
@@ -935,4 +1006,4 @@ Synth Endpoint Studio.app/
 
 ---
 
-*Last updated: January 15, 2026*
+*Last updated: January 16, 2026*
