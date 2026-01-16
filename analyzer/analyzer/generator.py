@@ -545,7 +545,9 @@ function getAllElementBounds() {{
       centerX: Math.round(r.x + r.width/2), centerY: Math.round(r.y + r.height/2)
     }};
   }});
-  return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY }}, elements }};
+  // Include title bar height for resolution-independent clicking
+  const titleBarHeight = window.outerHeight - window.innerHeight;
+  return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY, titleBarHeight }}, elements }};
 }}
 
 ipcRenderer.on('get-elements', (e, id) => ipcRenderer.send('elements-response', id, getAllElementBounds()));
@@ -1359,6 +1361,7 @@ class VerifiedOrchestrator:
         self.verifier = VLMVerifier(provider, api_key)
         self.client = httpx.AsyncClient(timeout=10.0)
         self.window_offset = (0, 0)
+        self.title_bar_height = 28  # Default, will be updated from app
         
         # Distraction agent
         self.distractor = None
@@ -1396,7 +1399,12 @@ class VerifiedOrchestrator:
     
     async def get_elements(self) -> dict:
         resp = await self.client.get(f"{self.app_url}/elements")
-        return resp.json()
+        data = resp.json()
+        # Update window offset and title bar height (resolution-independent)
+        if data.get('window'):
+            self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+            self.title_bar_height = data['window'].get('titleBarHeight', 28)
+        return data
     
     async def navigate_to(self, screen_id: str):
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
@@ -1446,10 +1454,10 @@ class VerifiedOrchestrator:
             if target and target in elements:
                 elem = elements[target]
                 x = self.window_offset[0] + elem['centerX']
-                y = self.window_offset[1] + elem['centerY'] + 28
+                y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
             elif action.get('x') is not None and action.get('y') is not None:
                 x = self.window_offset[0] + action['x']
-                y = self.window_offset[1] + action['y'] + 28
+                y = self.window_offset[1] + action['y'] + self.title_bar_height
             
             # Handle type actions - can type at current position if no coords
             if action_type in ('type', 'input', 'text_input'):
@@ -1643,6 +1651,7 @@ class SimplePlayer:
         self.os = OSController(speed)
         self.client = httpx.AsyncClient(timeout=10.0)
         self.window_offset = (0, 0)
+        self.title_bar_height = 28  # Default, will be updated from app
         
         # Distraction agent
         self.distractor = None
@@ -1661,6 +1670,7 @@ class SimplePlayer:
                 data = resp.json()
                 if data.get('window'):
                     self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+                    self.title_bar_height = data['window'].get('titleBarHeight', 28)
                 print(f"   ✓ Connected on attempt {attempt + 1}")
                 return
             except Exception as e:
@@ -1676,7 +1686,12 @@ class SimplePlayer:
     
     async def get_elements(self) -> dict:
         resp = await self.client.get(f"{self.app_url}/elements")
-        return resp.json()
+        data = resp.json()
+        # Update window offset and title bar height (resolution-independent)
+        if data.get('window'):
+            self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+            self.title_bar_height = data['window'].get('titleBarHeight', 28)
+        return data
     
     async def navigate_to(self, screen_id: str):
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
@@ -1723,11 +1738,11 @@ class SimplePlayer:
                     if target and target in elements:
                         elem = elements[target]
                         x = self.window_offset[0] + elem['centerX']
-                        y = self.window_offset[1] + elem['centerY'] + 28
+                        y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                     # Fall back to x,y coordinates from action itself
                     elif action.get('x') is not None and action.get('y') is not None:
                         x = self.window_offset[0] + action['x']
-                        y = self.window_offset[1] + action['y'] + 28
+                        y = self.window_offset[1] + action['y'] + self.title_bar_height
                     
                     # Handle type actions - can type at current position if no coords
                     if action_type in ('type', 'input', 'text_input'):
@@ -1767,7 +1782,7 @@ class SimplePlayer:
                     for elem_id, elem in elements.items():
                         if 'btn' in elem_id:
                             x = self.window_offset[0] + elem['centerX']
-                            y = self.window_offset[1] + elem['centerY'] + 28
+                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                             self.os.move_to(x, y, 0.3)
                             self.os.click()
                             break
