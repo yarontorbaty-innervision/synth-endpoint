@@ -808,12 +808,68 @@ Return ONLY valid JSON, no explanation."""
                 workflow["source"] = "llm_generated"
                 workflow["prompt"] = prompt
                 workflow["iterations"] = num_iterations  # For orchestrator looping
+                
+                # Post-process: assign screen_id to actions based on element_id
+                workflow = self._assign_screen_ids(workflow)
+                
                 return workflow
         except Exception as e:
             logger.warning(f"LLM workflow generation failed: {e}")
         
         # Fallback to template-based
         return await self.generate(prompt, app_name, num_iterations=num_iterations)
+    
+    def _assign_screen_ids(self, workflow: dict) -> dict:
+        """
+        Post-process LLM workflow to assign screen_id to actions.
+        
+        LLM-generated workflows often don't include screen_id in actions.
+        This infers screen_id from element_id by matching to screen elements.
+        """
+        screens = workflow.get("screens", [])
+        actions = workflow.get("actions", [])
+        
+        if not screens or not actions:
+            return workflow
+        
+        # Build element_id -> screen_id mapping
+        element_to_screen = {}
+        for screen in screens:
+            screen_id = screen.get("id")
+            for elem in screen.get("elements", []):
+                elem_id = elem.get("id")
+                if elem_id:
+                    element_to_screen[elem_id] = screen_id
+        
+        # Assign screen_id to each action
+        current_screen_id = screens[0].get("id") if screens else None
+        
+        for action in actions:
+            if action.get("screen_id"):
+                # Already has screen_id, update current
+                current_screen_id = action["screen_id"]
+                continue
+            
+            element_id = action.get("element_id") or action.get("target_element_id")
+            
+            if element_id:
+                # Check if element_id matches a screen (navigation action)
+                if any(s.get("id") == element_id for s in screens):
+                    current_screen_id = element_id
+                    action["screen_id"] = current_screen_id
+                # Check if element belongs to a specific screen
+                elif element_id in element_to_screen:
+                    current_screen_id = element_to_screen[element_id]
+                    action["screen_id"] = current_screen_id
+                else:
+                    # Unknown element, use current screen
+                    action["screen_id"] = current_screen_id
+            else:
+                # No element_id, use current screen
+                action["screen_id"] = current_screen_id
+        
+        workflow["actions"] = actions
+        return workflow
     
     def _get_llm_value(self, data_type: str) -> Optional[str]:
         """Get a value from LLM-generated data."""
