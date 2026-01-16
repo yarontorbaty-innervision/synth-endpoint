@@ -15,6 +15,8 @@
     "build:win": "electron-builder --win",
     "build:linux": "electron-builder --linux",
     "build:nobundle": "electron-builder",
+    "build:dev": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac --config.mac.identity=null",
+    "build:fast": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --config.mac.identity=null",
     "build:python-only": "npm run bundle-python && electron-builder"
   },
   "dependencies": {},
