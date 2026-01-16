@@ -1,81 +1,71 @@
 """
 Optimized prompts for VLM-based video analysis.
 
-These prompts are designed to get structured, actionable output
-from vision language models like moondream, llava, etc.
+These prompts are designed to get structured JSON output
+from vision language models like Gemini, GPT-4V, etc.
 """
 
 # =============================================================================
-# Screen Analysis Prompts
+# Screen Analysis Prompts (JSON-focused for reliable parsing)
 # =============================================================================
 
-SCREEN_ANALYSIS_PROMPT = """Analyze this screenshot and provide:
+SCREEN_ANALYSIS_PROMPT = """Analyze this screenshot. You MUST respond with ONLY a valid JSON object, nothing else.
 
-APP: [application name visible in title bar or UI]
-TYPE: [login/form/list/dashboard/detail/modal/menu]
-ELEMENTS:
-- [element type]: [label/text] at [position description]
-- [element type]: [label/text] at [position description]
-...
+Required JSON format:
+{"app": "application name", "type": "login|form|list|dashboard|detail|modal|menu", "elements": [{"type": "button|input|dropdown|checkbox|link|tab|menu", "label": "element text", "position": "top|middle|bottom left|center|right"}]}
 
-Example response:
-APP: SwipeSimple
-TYPE: login
-ELEMENTS:
-- input: "Username" at top center
-- input: "Password" at middle center  
-- button: "Sign In" at bottom center
-- link: "Forgot Password?" at bottom"""
+Example valid response:
+{"app": "SwipeSimple", "type": "login", "elements": [{"type": "input", "label": "Username", "position": "top center"}, {"type": "input", "label": "Password", "position": "middle center"}, {"type": "button", "label": "Sign In", "position": "bottom center"}]}
 
-UI_ELEMENTS_PROMPT = """List ALL interactive elements visible in this screenshot.
+CRITICAL: Output ONLY the JSON object. No explanation, no markdown, no code blocks. Start with { and end with }"""
 
-For each element, provide:
-TYPE | LABEL | LOCATION
+UI_ELEMENTS_PROMPT = """Analyze this screenshot and identify ALL interactive UI elements.
 
-Types: button, input, dropdown, checkbox, link, tab, menu
+You MUST respond with ONLY a valid JSON object in this exact format:
+{"screen_name": "name of the screen", "screen_description": "what this screen shows", "elements": [{"type": "button|input|dropdown|checkbox|link|tab|menu|text", "text": "element label or text", "bounds": {"x": 0, "y": 0, "width": 100, "height": 30}}]}
 
-Example:
-button | Sign In | bottom center
-input | Email | top center
-dropdown | Select Card | middle left
-checkbox | Remember me | bottom left
+Element types to identify: button, input, dropdown, checkbox, link, tab, menu, text, icon, image
 
-List elements now:"""
+CRITICAL RULES:
+1. Output ONLY valid JSON - no markdown, no code blocks, no explanation
+2. Start your response with { and end with }
+3. Do NOT include any text before or after the JSON
+4. Estimate reasonable x,y coordinates based on position (screen is ~1920x1080)
 
-SCREEN_DIFF_PROMPT = """Compare these two screenshots.
+Example valid response:
+{"screen_name": "Login Screen", "screen_description": "User authentication form", "elements": [{"type": "input", "text": "Email", "bounds": {"x": 500, "y": 300, "width": 300, "height": 40}}, {"type": "button", "text": "Sign In", "bounds": {"x": 500, "y": 400, "width": 150, "height": 40}}]}"""
 
-Answer:
-1. SAME_SCREEN: yes/no
-2. CHANGES: [what changed between them]
-3. ACTION: [what user action caused the change - click/type/scroll/navigate]
-4. TARGET: [what element was interacted with]
+SCREEN_DIFF_PROMPT = """Compare these two screenshots. You MUST respond with ONLY a valid JSON object.
 
-Be specific and brief."""
+Required JSON format:
+{"same_screen": true|false, "changes": "description of what changed", "action": "click|type|scroll|navigate|none", "target": "element that was interacted with"}
+
+CRITICAL: Output ONLY the JSON object. No explanation, no markdown. Start with { and end with }"""
 
 # =============================================================================
-# Action Detection Prompts  
+# Action Detection Prompts (JSON-focused)
 # =============================================================================
 
-ACTION_DETECTION_PROMPT = """Look at these two consecutive screenshots.
+ACTION_DETECTION_PROMPT = """Compare these two consecutive screenshots to detect what user action occurred.
 
-What user action happened between them?
+You MUST respond with ONLY a valid JSON object in this exact format:
+{"action_detected": true|false, "action": {"type": "click|type|select|scroll|navigate|none", "target": "element name or description", "value": "text typed or option selected or null", "target_bounds": {"x": 0, "y": 0, "width": 100, "height": 30}}, "confidence": 0.0-1.0, "screen_changed": true|false}
 
-Answer in this format:
-ACTION: [click/type/select/scroll/navigate/none]
-TARGET: [what was clicked/typed into]
-VALUE: [text typed or option selected, if any]
-RESULT: [what changed after the action]
+CRITICAL RULES:
+1. Output ONLY valid JSON - no markdown, no code blocks, no explanation
+2. Start your response with { and end with }
+3. If no action detected, set action_detected to false
+4. Estimate target_bounds based on where the action occurred
 
-Be specific. If no action detected, say ACTION: none"""
+Example valid response:
+{"action_detected": true, "action": {"type": "click", "target": "Sign In button", "value": null, "target_bounds": {"x": 500, "y": 400, "width": 150, "height": 40}}, "confidence": 0.9, "screen_changed": true}"""
 
-TYPING_DETECTION_PROMPT = """Compare these screenshots.
+TYPING_DETECTION_PROMPT = """Compare these screenshots to detect any text input.
 
-Is there new text typed in any field?
+You MUST respond with ONLY a valid JSON object:
+{"typing_detected": true|false, "field": "field name or null", "text": "text that was typed or null"}
 
-Answer:
-TYPING: yes/no
-FIELD: [which field]
-TEXT: [what was typed]"""
+CRITICAL: Output ONLY the JSON object. Start with { and end with }"""
 
 # =============================================================================
 # Workflow Extraction Prompts
@@ -83,16 +73,10 @@ TEXT: [what was typed]"""
 
 WORKFLOW_SUMMARY_PROMPT = """Analyze this sequence of screenshots showing a user workflow.
 
-Describe:
-1. WORKFLOW_NAME: [descriptive name]
-2. APPLICATION: [main app being used]
-3. STEPS: 
-   - Step 1: [action and purpose]
-   - Step 2: [action and purpose]
-   ...
-4. DATA_ENTERED: [any text/values the user entered]
+You MUST respond with ONLY a valid JSON object:
+{"workflow_name": "descriptive name", "application": "main app name", "steps": [{"action": "what user did", "purpose": "why"}], "data_entered": ["list of values entered"]}
 
-Be specific about what the user did."""
+CRITICAL: Output ONLY the JSON object. Start with { and end with }"""
 
 # =============================================================================
 # Element Extraction (JSON-focused)
@@ -129,11 +113,11 @@ Output JSON only:"""
 # =============================================================================
 
 def get_ui_detection_prompt() -> str:
-    """Get prompt for UI element detection."""
+    """Get prompt for UI element detection (JSON format)."""
     return UI_ELEMENTS_PROMPT
 
 def get_action_detection_prompt() -> str:
-    """Get prompt for action detection between frames."""
+    """Get prompt for action detection between frames (JSON format)."""
     return ACTION_DETECTION_PROMPT
 
 def get_workflow_mapping_prompt() -> str:

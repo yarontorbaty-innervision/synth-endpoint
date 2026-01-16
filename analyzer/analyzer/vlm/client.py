@@ -251,6 +251,7 @@ class GeminiClient(BaseVLMClient):
             "generationConfig": {
                 "temperature": self.config.temperature,
                 "maxOutputTokens": self.config.max_tokens,
+                "responseMimeType": "application/json",  # Force JSON output
             }
         }
         
@@ -303,6 +304,7 @@ class GeminiClient(BaseVLMClient):
             "generationConfig": {
                 "temperature": self.config.temperature,
                 "maxOutputTokens": self.config.max_tokens,
+                "responseMimeType": "application/json",  # Force JSON output
             }
         }
         
