@@ -866,7 +866,7 @@ def from_prompt(
         generator = PromptWorkflowGenerator(llm_generator=llm)
         
         if llm_structure and llm and llm.available:
-            return await generator.generate_full_workflow_with_llm(prompt, name)
+            return await generator.generate_full_workflow_with_llm(prompt, name, num_iterations=iterations)
         else:
             return await generator.generate(
                 prompt=prompt,

@@ -761,14 +761,14 @@ class PromptWorkflowGenerator:
         
         return workflow
     
-    async def generate_full_workflow_with_llm(self, prompt: str, app_name: str = "Generated App") -> dict:
+    async def generate_full_workflow_with_llm(self, prompt: str, app_name: str = "Generated App", num_iterations: int = 1) -> dict:
         """
         Use LLM to generate the entire workflow structure (not just data).
         
         This is more powerful but slower - the LLM designs the screens and actions.
         """
         if not self.llm or not self.llm.available:
-            return await self.generate(prompt, app_name)
+            return await self.generate(prompt, app_name, num_iterations=num_iterations)
         
         llm_prompt = f"""Design a complete workflow for this use case:
 
@@ -807,12 +807,13 @@ Return ONLY valid JSON, no explanation."""
                 workflow["created_at"] = datetime.now().isoformat()
                 workflow["source"] = "llm_generated"
                 workflow["prompt"] = prompt
+                workflow["iterations"] = num_iterations  # For orchestrator looping
                 return workflow
         except Exception as e:
             logger.warning(f"LLM workflow generation failed: {e}")
         
         # Fallback to template-based
-        return await self.generate(prompt, app_name)
+        return await self.generate(prompt, app_name, num_iterations=num_iterations)
     
     def _get_llm_value(self, data_type: str) -> Optional[str]:
         """Get a value from LLM-generated data."""
@@ -946,7 +947,7 @@ async def generate_from_prompt(
     generator = PromptWorkflowGenerator(llm_generator=llm)
     
     if use_llm_structure and llm and llm.available:
-        workflow = await generator.generate_full_workflow_with_llm(prompt, app_name)
+        workflow = await generator.generate_full_workflow_with_llm(prompt, app_name, num_iterations=num_iterations)
     else:
         workflow = await generator.generate(
             prompt=prompt,
