@@ -19,21 +19,18 @@ Example valid response:
 
 CRITICAL: Output ONLY the JSON object. No explanation, no markdown, no code blocks. Start with { and end with }"""
 
-UI_ELEMENTS_PROMPT = """Analyze this screenshot and identify ALL interactive UI elements.
+UI_ELEMENTS_PROMPT = """Identify the TOP 10 most important interactive elements in this screenshot.
 
-You MUST respond with ONLY a valid JSON object in this exact format:
-{"screen_name": "name of the screen", "screen_description": "what this screen shows", "elements": [{"type": "button|input|dropdown|checkbox|link|tab|menu|text", "text": "element label or text", "bounds": {"x": 0, "y": 0, "width": 100, "height": 30}}]}
+Respond with ONLY valid JSON:
+{"screen_name": "screen name", "screen_description": "brief description", "elements": [{"type": "button", "text": "label", "bounds": {"x": 0, "y": 0, "width": 100, "height": 30}}]}
 
-Element types to identify: button, input, dropdown, checkbox, link, tab, menu, text, icon, image
+Types: button, input, dropdown, link, tab, menu
 
-CRITICAL RULES:
-1. Output ONLY valid JSON - no markdown, no code blocks, no explanation
-2. Start your response with { and end with }
-3. Do NOT include any text before or after the JSON
-4. Estimate reasonable x,y coordinates based on position (screen is ~1920x1080)
-
-Example valid response:
-{"screen_name": "Login Screen", "screen_description": "User authentication form", "elements": [{"type": "input", "text": "Email", "bounds": {"x": 500, "y": 300, "width": 300, "height": 40}}, {"type": "button", "text": "Sign In", "bounds": {"x": 500, "y": 400, "width": 150, "height": 40}}]}"""
+RULES:
+1. MAX 10 elements - focus on buttons, inputs, and navigation
+2. Output ONLY JSON - start with { end with }
+3. Keep text labels SHORT (max 20 chars)
+4. Estimate x,y for 1920x1080 screen"""
 
 SCREEN_DIFF_PROMPT = """Compare these two screenshots. You MUST respond with ONLY a valid JSON object.
 

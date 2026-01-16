@@ -487,7 +487,7 @@ class VLMAnalyzer:
         return type_map.get(type_str.lower(), ActionType.CLICK)
     
     def _parse_json_response(self, response: str) -> dict:
-        """Parse JSON from VLM response, handling markdown code blocks."""
+        """Parse JSON from VLM response, with repair for truncated/malformed JSON."""
         # Try to extract JSON from markdown code blocks
         json_match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', response)
         
@@ -501,13 +501,124 @@ class VLMAnalyzer:
             else:
                 json_str = response
         
+        # Try parsing as-is first
         try:
             return json.loads(json_str)
-        except json.JSONDecodeError as e:
-            # Show more context when parsing fails
-            if not response or response.strip() == "":
-                logger.warning(f"Failed to parse JSON: Empty response received")
-            else:
-                logger.warning(f"Failed to parse JSON: {e}")
-                logger.warning(f"Response preview: {response[:200]}..." if len(response) > 200 else f"Response: {response}")
-            return {}
+        except json.JSONDecodeError:
+            pass
+        
+        # Try to repair truncated JSON
+        repaired = self._repair_truncated_json(json_str)
+        if repaired:
+            try:
+                return json.loads(repaired)
+            except json.JSONDecodeError:
+                pass
+        
+        # Try parsing just the essential parts (screen_name, elements array start)
+        minimal = self._extract_minimal_json(json_str)
+        if minimal:
+            try:
+                return json.loads(minimal)
+            except json.JSONDecodeError:
+                pass
+        
+        # Log failure
+        if not response or response.strip() == "":
+            logger.warning(f"Failed to parse JSON: Empty response received")
+        else:
+            logger.warning(f"Failed to parse JSON: Could not repair malformed response")
+            logger.warning(f"Response preview: {response[:200]}..." if len(response) > 200 else f"Response: {response}")
+        return {}
+    
+    def _repair_truncated_json(self, json_str: str) -> str:
+        """Attempt to repair truncated JSON by adding missing brackets."""
+        if not json_str:
+            return None
+        
+        # Count open vs close brackets
+        open_braces = json_str.count('{')
+        close_braces = json_str.count('}')
+        open_brackets = json_str.count('[')
+        close_brackets = json_str.count(']')
+        
+        # If perfectly balanced, not truncated
+        if open_braces == close_braces and open_brackets == close_brackets:
+            return json_str
+        
+        # Try to fix by adding closing brackets
+        repaired = json_str.rstrip()
+        
+        # Remove trailing comma if present
+        if repaired.endswith(','):
+            repaired = repaired[:-1]
+        
+        # Remove incomplete key-value pair at the end
+        # Look for patterns like: , "text": " or , "bounds": {
+        incomplete_patterns = [
+            r',\s*"[^"]*":\s*"[^"]*$',  # Incomplete string value
+            r',\s*"[^"]*":\s*\{[^}]*$',  # Incomplete object
+            r',\s*"[^"]*":\s*$',  # Key with no value
+            r',\s*"[^"]*$',  # Incomplete key
+        ]
+        
+        for pattern in incomplete_patterns:
+            repaired = re.sub(pattern, '', repaired)
+        
+        # Add missing closing brackets
+        missing_brackets = close_brackets - open_brackets
+        missing_braces = close_braces - open_braces
+        
+        # We need to add brackets, not remove them
+        if missing_brackets < 0:
+            repaired += ']' * abs(missing_brackets)
+        if missing_braces < 0:
+            repaired += '}' * abs(missing_braces)
+        
+        return repaired
+    
+    def _extract_minimal_json(self, json_str: str) -> str:
+        """Extract minimal valid JSON with just screen_name and truncated elements."""
+        if not json_str:
+            return None
+        
+        # Try to extract screen_name
+        screen_match = re.search(r'"screen_name"\s*:\s*"([^"]*)"', json_str)
+        desc_match = re.search(r'"screen_description"\s*:\s*"([^"]*)"', json_str)
+        
+        if not screen_match:
+            return None
+        
+        screen_name = screen_match.group(1)
+        description = desc_match.group(1) if desc_match else ""
+        
+        # Try to extract complete elements
+        elements = []
+        # Find all complete element objects
+        element_pattern = r'\{"type"\s*:\s*"([^"]*)"\s*,\s*"text"\s*:\s*"([^"]*)"\s*,\s*"bounds"\s*:\s*\{"x"\s*:\s*(\d+)\s*,\s*"y"\s*:\s*(\d+)\s*,\s*"width"\s*:\s*(\d+)\s*,\s*"height"\s*:\s*(\d+)\s*\}\}'
+        
+        for match in re.finditer(element_pattern, json_str):
+            elements.append({
+                "type": match.group(1),
+                "text": match.group(2),
+                "bounds": {
+                    "x": int(match.group(3)),
+                    "y": int(match.group(4)),
+                    "width": int(match.group(5)),
+                    "height": int(match.group(6))
+                }
+            })
+        
+        if elements:
+            return json.dumps({
+                "screen_name": screen_name,
+                "screen_description": description,
+                "elements": elements
+            })
+        
+        # Return minimal with empty elements
+        return json.dumps({
+            "screen_name": screen_name,
+            "screen_description": description,
+            "elements": []
+        })

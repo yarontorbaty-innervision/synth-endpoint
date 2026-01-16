@@ -33,7 +33,7 @@ class VLMConfig:
     api_key: Optional[str] = None
     base_url: str = "http://localhost:11434"  # Ollama default
     temperature: float = 0.1
-    max_tokens: int = 4096
+    max_tokens: int = 2048  # Reduced to prevent truncation
     timeout: int = 120
     
     @classmethod
