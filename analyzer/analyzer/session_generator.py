@@ -754,6 +754,7 @@ class PromptWorkflowGenerator:
             "prompt": prompt,
             "screens": screens,
             "actions": actions,
+            "iterations": num_iterations,  # For orchestrator to loop through workflow
             "start_screen_id": screens[0]["id"] if screens else None,
             "data_source": "llm" if self._llm_data else "static"
         }

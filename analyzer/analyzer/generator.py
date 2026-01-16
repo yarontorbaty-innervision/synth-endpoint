@@ -1446,6 +1446,34 @@ class VerifiedOrchestrator:
                 x = self.window_offset[0] + action['x']
                 y = self.window_offset[1] + action['y'] + 28
             
+            # Handle type actions - can type at current position if no coords
+            if action_type in ('type', 'input', 'text_input'):
+                text = action.get('value') or action.get('text', 'test')
+                if x is not None and y is not None:
+                    self.os.move_to(x, y, 0.3)
+                    await asyncio.sleep(0.1)
+                    self.os.click()
+                    await asyncio.sleep(0.1)
+                    print(f"   ⌨️  Typing at ({x},{y}): {text}")
+                else:
+                    # Type at current cursor position (assumes previous click positioned it)
+                    print(f"   ⌨️  Typing: {text}")
+                self.os.type_text(str(text))
+                self.os.press_key('tab')
+                await asyncio.sleep(0.3 / self.speed)
+                # Verify typing
+                screenshot = self.capture(target or 'type')
+                success, confidence, _ = await self.verifier.verify(
+                    screenshot, f"Typed '{text[:20]}...'", "Text should be entered"
+                )
+                if success:
+                    print(f"   ✅ Verified ({confidence:.0%})")
+                    self.stats["success"] += 1
+                    return True
+                self.stats["failed"] += 1
+                return False
+            
+            # For non-type actions, coordinates are required
             if x is None or y is None:
                 print(f"   ⚠️  No coordinates for action (element='{target}', x/y missing)")
                 if attempt < self.max_retries:
@@ -1455,16 +1483,7 @@ class VerifiedOrchestrator:
                 return False
             
             # Execute action
-            if action_type in ('type', 'input', 'text_input'):
-                self.os.move_to(x, y, 0.3)
-                await asyncio.sleep(0.1)
-                self.os.click()
-                await asyncio.sleep(0.1)
-                text = action.get('value') or action.get('text', 'test')
-                print(f"   ⌨️  Typing at ({x},{y}): {text}")
-                self.os.type_text(str(text))
-                self.os.press_key('tab')
-            elif action_type in ('click', 'button_click'):
+            if action_type in ('click', 'button_click'):
                 print(f"   🖱️  Click at ({x}, {y})")
                 self.os.move_to(x, y, 0.3)
                 await asyncio.sleep(0.1)
@@ -1508,6 +1527,7 @@ class VerifiedOrchestrator:
     async def play(self):
         screens = self.workflow.get('screens', [])
         actions = self.workflow.get('actions', [])
+        iterations = self.workflow.get('iterations', 1)
         
         # Setup distractions if enabled
         if self.distractor:
@@ -1516,40 +1536,48 @@ class VerifiedOrchestrator:
                 self.workflow.get('description', '')
             )
         
-        for i, screen in enumerate(screens):
-            screen_id = screen['id']
-            print(f"\\n📺 Screen {i+1}/{len(screens)}: {screen.get('name', screen_id)}")
+        total_screens = len(screens) * iterations
+        screen_num = 0
+        
+        for iteration in range(iterations):
+            if iterations > 1:
+                print(f"\\n🔄 Iteration {iteration + 1}/{iterations}")
             
-            state = await self.get_elements()
-            if state.get('screen') != screen_id:
-                await self.navigate_to(screen_id)
-                await asyncio.sleep(0.2)
-                state = await self.get_elements()
-            
-            elements = state.get('elements', {})
-            screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
-            
-            for action in screen_actions:
-                await self.execute_verified(action, elements)
+            for i, screen in enumerate(screens):
+                screen_num += 1
+                screen_id = screen['id']
+                print(f"\\n📺 Screen {screen_num}/{total_screens}: {screen.get('name', screen_id)}")
                 
-                # Maybe do a distraction after action
-                if self.distractor and self.distractor.should_distract():
+                state = await self.get_elements()
+                if state.get('screen') != screen_id:
+                    await self.navigate_to(screen_id)
+                    await asyncio.sleep(0.2)
+                    state = await self.get_elements()
+                
+                elements = state.get('elements', {})
+                screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
+                
+                for action in screen_actions:
+                    await self.execute_verified(action, elements)
+                    
+                    # Maybe do a distraction after action
+                    if self.distractor and self.distractor.should_distract():
+                        await self.distractor.perform_distraction()
+                        self.stats["distractions"] += 1
+                        # Re-focus main app
+                        await self.focus_window()
+                
+                if not screen_actions:
+                    for elem_id, elem in elements.items():
+                        if 'btn' in elem_id or 'button' in elem_id:
+                            await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
+                            break
+                
+                # Maybe distract between screens
+                if self.distractor and screen_num < total_screens and self.distractor.should_distract():
                     await self.distractor.perform_distraction()
                     self.stats["distractions"] += 1
-                    # Re-focus main app
                     await self.focus_window()
-            
-            if not screen_actions:
-                for elem_id, elem in elements.items():
-                    if 'btn' in elem_id or 'button' in elem_id:
-                        await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
-                        break
-            
-            # Maybe distract between screens
-            if self.distractor and i < len(screens) - 1 and self.distractor.should_distract():
-                await self.distractor.perform_distraction()
-                self.stats["distractions"] += 1
-                await self.focus_window()
     
     def print_summary(self):
         print("\\n" + "=" * 50)
@@ -1643,6 +1671,7 @@ class SimplePlayer:
     async def play(self):
         screens = self.workflow.get('screens', [])
         actions = self.workflow.get('actions', [])
+        iterations = self.workflow.get('iterations', 1)
         
         # Setup distractions if enabled
         if self.distractor:
@@ -1651,80 +1680,88 @@ class SimplePlayer:
                 self.workflow.get('description', '')
             )
         
-        for i, screen in enumerate(screens):
-            screen_id = screen['id']
-            print(f"\\n📺 Screen {i+1}/{len(screens)}: {screen.get('name', screen_id)}")
+        total_screens = len(screens) * iterations
+        screen_num = 0
+        
+        for iteration in range(iterations):
+            if iterations > 1:
+                print(f"\\n🔄 Iteration {iteration + 1}/{iterations}")
             
-            state = await self.get_elements()
-            if state.get('screen') != screen_id:
-                await self.navigate_to(screen_id)
+            for i, screen in enumerate(screens):
+                screen_num += 1
+                screen_id = screen['id']
+                print(f"\\n📺 Screen {screen_num}/{total_screens}: {screen.get('name', screen_id)}")
+                
                 state = await self.get_elements()
-            
-            elements = state.get('elements', {})
-            screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
-            
-            for action in screen_actions:
-                action_type = action.get('type', '')
-                x, y = None, None
+                if state.get('screen') != screen_id:
+                    await self.navigate_to(screen_id)
+                    state = await self.get_elements()
                 
-                # Try to get coordinates from element first
-                target = action.get('target_element_id') or action.get('element_id')
-                if target and target in elements:
-                    elem = elements[target]
-                    x = self.window_offset[0] + elem['centerX']
-                    y = self.window_offset[1] + elem['centerY'] + 28
-                # Fall back to x,y coordinates from action itself
-                elif action.get('x') is not None and action.get('y') is not None:
-                    x = self.window_offset[0] + action['x']
-                    y = self.window_offset[1] + action['y'] + 28
+                elements = state.get('elements', {})
+                screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
                 
-                # Handle type actions - can type at current position if no coords
-                if action_type in ('type', 'input', 'text_input'):
-                    text = action.get('value') or action.get('text', 'test')
-                    if x is not None and y is not None:
-                        self.os.move_to(x, y, 0.3)
-                        self.os.click()
-                        await asyncio.sleep(0.1)
-                        print(f"   ⌨️  Typing at ({x},{y}): {text}")
-                    else:
-                        # Type at current cursor position (assumes previous click positioned it)
-                        print(f"   ⌨️  Typing: {text}")
-                    self.os.type_text(str(text))
-                    self.os.press_key('tab')
-                    await asyncio.sleep(0.3 / self.speed)
+                for action in screen_actions:
+                    action_type = action.get('type', '')
+                    x, y = None, None
                     
-                    if self.distractor and self.distractor.should_distract():
-                        await self.distractor.perform_distraction()
-                        await self.focus_window()
-                
-                elif x is not None and y is not None:
-                    if action_type in ('click', 'button_click', 'select'):
-                        print(f"   🖱️  Click at ({x},{y})")
-                        self.os.move_to(x, y, 0.3)
-                        self.os.click()
-                    
-                    await asyncio.sleep(0.3 / self.speed)
-                    
-                    # Maybe distract after action
-                    if self.distractor and self.distractor.should_distract():
-                        await self.distractor.perform_distraction()
-                        await self.focus_window()
-                else:
-                    print(f"   ⚠️  Skipping action (no coordinates): {action_type}")
-            
-            if not screen_actions:
-                for elem_id, elem in elements.items():
-                    if 'btn' in elem_id:
+                    # Try to get coordinates from element first
+                    target = action.get('target_element_id') or action.get('element_id')
+                    if target and target in elements:
+                        elem = elements[target]
                         x = self.window_offset[0] + elem['centerX']
                         y = self.window_offset[1] + elem['centerY'] + 28
-                        self.os.move_to(x, y, 0.3)
-                        self.os.click()
-                        break
-            
-            # Maybe distract between screens
-            if self.distractor and i < len(screens) - 1 and self.distractor.should_distract():
-                await self.distractor.perform_distraction()
-                await self.focus_window()
+                    # Fall back to x,y coordinates from action itself
+                    elif action.get('x') is not None and action.get('y') is not None:
+                        x = self.window_offset[0] + action['x']
+                        y = self.window_offset[1] + action['y'] + 28
+                    
+                    # Handle type actions - can type at current position if no coords
+                    if action_type in ('type', 'input', 'text_input'):
+                        text = action.get('value') or action.get('text', 'test')
+                        if x is not None and y is not None:
+                            self.os.move_to(x, y, 0.3)
+                            self.os.click()
+                            await asyncio.sleep(0.1)
+                            print(f"   ⌨️  Typing at ({x},{y}): {text}")
+                        else:
+                            # Type at current cursor position (assumes previous click positioned it)
+                            print(f"   ⌨️  Typing: {text}")
+                        self.os.type_text(str(text))
+                        self.os.press_key('tab')
+                        await asyncio.sleep(0.3 / self.speed)
+                        
+                        if self.distractor and self.distractor.should_distract():
+                            await self.distractor.perform_distraction()
+                            await self.focus_window()
+                    
+                    elif x is not None and y is not None:
+                        if action_type in ('click', 'button_click', 'select'):
+                            print(f"   🖱️  Click at ({x},{y})")
+                            self.os.move_to(x, y, 0.3)
+                            self.os.click()
+                        
+                        await asyncio.sleep(0.3 / self.speed)
+                        
+                        # Maybe distract after action
+                        if self.distractor and self.distractor.should_distract():
+                            await self.distractor.perform_distraction()
+                            await self.focus_window()
+                    else:
+                        print(f"   ⚠️  Skipping action (no coordinates): {action_type}")
+                
+                if not screen_actions:
+                    for elem_id, elem in elements.items():
+                        if 'btn' in elem_id:
+                            x = self.window_offset[0] + elem['centerX']
+                            y = self.window_offset[1] + elem['centerY'] + 28
+                            self.os.move_to(x, y, 0.3)
+                            self.os.click()
+                            break
+                
+                # Maybe distract between screens
+                if self.distractor and screen_num < total_screens and self.distractor.should_distract():
+                    await self.distractor.perform_distraction()
+                    await self.focus_window()
         
         if self.distractor:
             self.distractor.print_summary()
