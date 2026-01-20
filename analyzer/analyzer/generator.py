@@ -242,6 +242,13 @@ let currentScreen = '{start_screen}';
 const pendingResponses = new Map();
 let responseId = 0;
 
+// Safe IPC send - checks if window still exists
+function safeSend(channel, ...args) {{
+  if (mainWindow && !mainWindow.isDestroyed()) {{
+    mainWindow.webContents.send(channel, ...args);
+  }}
+}}
+
 function createWindow() {{
   mainWindow = new BrowserWindow({{
     width: 1200, height: 800, x: 100, y: 100,
@@ -397,18 +404,18 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     
     orchestratorProcess.stdout.on('data', (data) => {{
       console.log('[Orchestrator]', data.toString());
-      mainWindow.webContents.send('orchestrator-output', data.toString());
+      safeSend('orchestrator-output', data.toString());
     }});
     
     orchestratorProcess.stderr.on('data', (data) => {{
       console.error('[Orchestrator ERR]', data.toString());
-      mainWindow.webContents.send('orchestrator-output', data.toString());
+      safeSend('orchestrator-output', data.toString());
     }});
     
     orchestratorProcess.on('error', (err) => {{
       console.error('[Orchestrator spawn error]', err);
-      mainWindow.webContents.send('orchestrator-output', 'Spawn error: ' + err.message);
-      mainWindow.webContents.send('orchestrator-stopped', 1);
+      safeSend('orchestrator-output', 'Spawn error: ' + err.message);
+      safeSend('orchestrator-stopped', 1);
       orchestratorProcess = null;
       // Clean up temp file
       try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
@@ -417,7 +424,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     orchestratorProcess.on('close', (code) => {{
       console.log('[Orchestrator] exited with code', code);
       orchestratorProcess = null;
-      mainWindow.webContents.send('orchestrator-stopped', code);
+      safeSend('orchestrator-stopped', code);
       // Clean up temp file
       try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
     }});
