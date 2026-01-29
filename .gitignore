@@ -79,6 +79,7 @@ htmlcov/
 *.onnx
 *.h5
 models/
+!analyzer/analyzer/models/
 
 # Extracted frames and temporary files
 frames/
