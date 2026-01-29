@@ -1,16 +1,17 @@
 # Innervision Synth Endpoint
 
-> Automated generation of synthetic workflow software from screen recordings
+> Automated generation of synthetic workflow software from screen recordings or text prompts
 
 ## Overview
 
-Synth Endpoint transforms video recordings of users working on ERP and business software into native desktop applications that faithfully replicate those workflows. The generated applications serve as synthetic endpoints for testing and validating Innervision's AI/ML-powered workflow intelligence platform.
+Synth Endpoint transforms video recordings of users working on ERP and business software into native desktop applications that faithfully replicate those workflows. It can also generate workflows directly from text prompts using LLMs. The generated applications serve as synthetic endpoints for testing and validating Innervision's AI/ML-powered workflow intelligence platform.
 
 ## Purpose
 
 This project creates realistic mock environments that:
 - **Replicate real user workflows** captured from screen recordings
-- **Generate native desktop apps** for both macOS and Windows
+- **Generate workflows from prompts** using Gemini/GPT-4 LLMs
+- **Generate native desktop apps** for macOS (Windows coming soon)
 - **Simulate authentic user behavior** including typing, mouse movements, and interactions
 - **Provide testing endpoints** for Innervision's screen capture and workflow analysis solutions
 
@@ -18,40 +19,43 @@ This project creates realistic mock environments that:
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
-│                         VIDEO INPUT                                  │
-│              Screen recordings of ERP/business software              │
-└─────────────────────────────────┬───────────────────────────────────┘
+│                         INPUT SOURCES                                │
+│    Screen recordings (.mp4, .mov)  │  Text prompts (business type)  │
+└─────────────────────────────────────────────────────────────────────┘
                                   │
                                   ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                      ANALYSIS PIPELINE                               │
+│                    SYNTH ENDPOINT STUDIO                             │
+│                      (Electron webapp/)                              │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌────────────┐ │
-│  │   Frame     │  │    UI       │  │  Workflow   │  │   Action   │ │
-│  │ Extraction  │→ │  Detection  │→ │   Mapping   │→ │  Sequence  │ │
+│  │   Prompt    │  │   Video     │  │   Session   │  │    App     │ │
+│  │ Generation  │  │  Analysis   │  │  Extension  │  │ Packaging  │ │
 │  └─────────────┘  └─────────────┘  └─────────────┘  └────────────┘ │
 └─────────────────────────────────┬───────────────────────────────────┘
                                   │
                                   ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                     WORKFLOW DEFINITION                              │
-│                  (JSON/YAML workflow scripts)                        │
+│                  (JSON workflow scripts)                             │
+│         Screens → Elements → Actions → Transitions                   │
 └─────────────────────────────────┬───────────────────────────────────┘
                                   │
                                   ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                      APP GENERATOR                                   │
+│                      GENERATED APPLICATION                           │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐  ┌────────────┐ │
-│  │    UI       │  │  Workflow   │  │   Behavior  │  │   Native   │ │
-│  │  Builder    │→ │   Engine    │→ │  Simulator  │→ │   Bundle   │ │
+│  │  Electron   │  │    UI       │  │ Orchestrator│  │   Native   │ │
+│  │    App      │→ │  Renderer   │→ │  Playback   │→ │   Bundle   │ │
 │  └─────────────┘  └─────────────┘  └─────────────┘  └────────────┘ │
-└─────────────────────────────────┬───────────────────────────────────┘
+└─────────────────────────────────────────────────────────────────────┘
                                   │
                                   ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                      OUTPUT APPLICATIONS                             │
-│         Native macOS (.app) and Windows (.exe) applications          │
+│              Native macOS (.app/.dmg) applications                   │
 │    - Realistic mock UIs (forms, dropdowns, toggles, tables)         │
 │    - Automated workflow playback with human-like behavior           │
+│    - VLM-verified actions with self-healing                         │
 │    - No backend operations (visual simulation only)                  │
 └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -60,60 +64,74 @@ This project creates realistic mock environments that:
 
 ```
 synth-endpoint/
-├── analyzer/                 # Python video analysis pipeline
-│   ├── extractors/          # Frame and UI element extraction
-│   ├── detectors/           # UI component detection (ML models)
-│   ├── mappers/             # Workflow sequence mapping
-│   └── exporters/           # Workflow definition exporters
-│
-├── generator/               # Desktop app generation (TypeScript/Electron)
+├── webapp/                  # Synth Endpoint Studio (Electron app)
 │   ├── src/
-│   │   ├── builder/        # UI component builders
-│   │   ├── engine/         # Workflow execution engine
-│   │   ├── simulator/      # Human behavior simulation
-│   │   └── components/     # Reusable UI components
-│   └── templates/          # App templates and themes
+│   │   ├── main/           # Electron main process
+│   │   └── renderer/       # UI (HTML/CSS/JS)
+│   ├── scripts/            # Bundling scripts
+│   ├── node-bundle/        # Bundled Node.js for packaging
+│   └── python-bundle/      # Bundled Python for analysis
 │
-├── schemas/                 # Workflow and UI definition schemas
-│   ├── workflow.schema.json
-│   └── ui.schema.json
+├── analyzer/                # Python analysis & generation pipeline
+│   ├── analyzer/
+│   │   ├── vlm/           # VLM integration (Gemini, OpenAI, Ollama)
+│   │   ├── extractors/    # Frame extraction from video
+│   │   ├── detectors/     # UI element detection
+│   │   ├── mappers/       # Workflow mapping
+│   │   ├── playback/      # Orchestrator and playback
+│   │   ├── models/        # Pydantic data models
+│   │   ├── generator.py   # Electron app generator
+│   │   ├── session_generator.py  # LLM workflow generation
+│   │   ├── pipeline.py    # Analysis pipeline
+│   │   └── cli.py         # Command-line interface
+│   └── requirements.txt
 │
-├── examples/               # Example workflows and generated apps
+├── schemas/                 # Workflow JSON schema
+│   └── workflow.schema.json
+│
+├── examples/               # Example workflows
+│
+├── output/                 # Generated apps (gitignored)
 │
 └── docs/                   # Documentation
+    └── ARCHITECTURE.md     # Detailed architecture docs
 ```
 
 ## Key Features
 
-### Video Analysis
-- Frame-by-frame extraction from screen recordings
-- ML-powered UI element detection and classification
-- Action sequence recognition (clicks, typing, navigation)
-- Workflow graph construction
+### Generation Modes
+- **Prompt-only**: Generate workflows from text descriptions (e.g., "Restaurant POS system")
+- **Video-only**: Extract workflows from screen recordings
+- **Video + Extend**: Analyze video, then extend with LLM-generated variations
 
-### UI Generation
-- Authentic form controls: text inputs, dropdowns, date pickers, toggles
-- Data tables with realistic content
-- Navigation elements and menu systems
-- Theme matching to source application aesthetics
+### VLM/LLM Providers
+- **Gemini** (recommended): Google's multimodal AI
+- **OpenAI**: GPT-4 Vision
+- **Ollama**: Local models (LLaVA, etc.)
 
-### Behavior Simulation
-- Human-like typing with variable speed and occasional corrections
+### UI Styles
+- DOS/Terminal
+- Windows 95/98
+- SAP-style
+- Modern/Material
+
+### Playback Features
+- Human-like typing with variable speed
 - Natural mouse movement curves
-- Realistic click timing and hover behaviors
-- Workflow step transitions with appropriate delays
+- VLM-verified actions with self-healing
+- Distraction simulation (browser, notes, etc.)
+- Loop mode for continuous playback
+- Pause/Resume controls
 
-### Cross-Platform Output
-- Native macOS applications (.app bundles)
-- Native Windows applications (.exe)
-- Consistent behavior across platforms
+### 24/7 Continuous Mode
+Automatically generate random workflows and run them indefinitely for long-running test scenarios.
 
 ## Getting Started
 
 ### Prerequisites
 - Python 3.11+
 - Node.js 20+
-- pnpm 8+
+- macOS (for app generation)
 
 ### Installation
 
@@ -122,26 +140,69 @@ synth-endpoint/
 git clone https://github.com/innervision/synth-endpoint.git
 cd synth-endpoint
 
-# Install Python dependencies
+# Install Python dependencies and package
 cd analyzer
 python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+source venv/bin/activate
 pip install -r requirements.txt
+pip install -e .  # Important: Install package in editable mode
 
-# Install Node dependencies
-cd ../generator
-pnpm install
+# Install webapp dependencies
+cd ../webapp
+npm install
 ```
 
-### Quick Start
+### Running Synth Endpoint Studio
 
 ```bash
-# Analyze a video recording
-python -m analyzer.cli analyze --input recording.mp4 --output workflow.json
+cd webapp
+npm start
+```
 
-# Generate a desktop application
-cd generator
-pnpm run generate --workflow ../workflow.json --platform macos
+### Building the Studio App
+
+```bash
+cd webapp
+npm run build        # Full build with code signing
+npm run build:fast   # Fast build without code signing (for development)
+```
+
+### CLI Usage
+
+```bash
+cd analyzer
+source venv/bin/activate
+
+# Generate workflow from prompt
+python -m analyzer.cli from-prompt \
+  --business-type "Restaurant" \
+  --workflow-type "Payment Processing" \
+  --ui-style "modern" \
+  --provider gemini \
+  --output workflow.json
+
+# Analyze a video
+python -m analyzer.cli analyze \
+  --input recording.mp4 \
+  --output workflow.json \
+  --provider gemini
+
+# Generate Electron app from workflow
+python -m analyzer.cli generate \
+  --input workflow.json \
+  --output ./my-app
+
+# Check VLM availability
+python -m analyzer.cli check
+```
+
+## Environment Variables
+
+Create a `.env` file in the project root:
+
+```bash
+GEMINI_API_KEY=your_gemini_api_key
+OPENAI_API_KEY=your_openai_api_key  # Optional
 ```
 
 ## Development
@@ -149,24 +210,14 @@ pnpm run generate --workflow ../workflow.json --platform macos
 ### Running Tests
 
 ```bash
-# Python tests
 cd analyzer
+source venv/bin/activate
 pytest
-
-# TypeScript tests
-cd generator
-pnpm test
 ```
 
-### Building
+### Documentation
 
-```bash
-# Build for macOS
-pnpm run build:macos
-
-# Build for Windows
-pnpm run build:windows
-```
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed technical documentation.
 
 ## License
 
