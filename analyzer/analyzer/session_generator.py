@@ -800,10 +800,21 @@ class PromptWorkflowGenerator:
             all_screens.extend(additional)
             logger.info(f"   Added {len(additional)} more screens (total: {len(all_screens)})")
         
-        # STEP 4: Generate actions in batches
-        logger.info("🎬 Step 4: Generating user actions...")
+        # STEP 4: Add error/exception screens (realistic workflow interruptions)
+        logger.info("⚠️  Step 4: Adding error/exception screens...")
+        error_screens = await self._generate_error_screens(prompt, all_screens)
+        all_screens.extend(error_screens)
+        logger.info(f"   Added {len(error_screens)} error screens (total: {len(all_screens)})")
+        
+        # STEP 5: Generate actions in batches
+        logger.info("🎬 Step 5: Generating user actions...")
         actions = await self._generate_actions_in_batches(prompt, all_screens)
         logger.info(f"   Generated {len(actions)} actions")
+        
+        # STEP 6: Inject error scenarios if not enough in actions
+        error_screens = [s for s in all_screens if s.get("is_error_screen")]
+        actions = self._inject_error_scenarios(actions, error_screens, all_screens)
+        logger.info(f"   Final action count after error injection: {len(actions)}")
         
         # Build final workflow
         workflow = {
@@ -898,16 +909,21 @@ For each screen, include 8-15 realistic UI elements. Think about what a real ent
 - Navigation elements (tabs, breadcrumbs, menus)
 - Data displays (tables, cards, labels)
 
+CRITICAL: Every element MUST have a REAL, DESCRIPTIVE label that describes its purpose.
+NEVER use generic names like "field_1", "field_12", "input_3", "text_5", etc.
+ALWAYS use meaningful labels like "Customer Name", "Invoice Number", "Ship Date", "Total Amount", etc.
+
 Return ONLY a JSON array of screens:
 [
   {{
-    "id": "unique_snake_case_id",
-    "name": "Human Readable Name",
-    "description": "What users do on this screen",
+    "id": "customer_name_field",
+    "name": "Customer Entry",
+    "description": "Enter customer information",
     "elements": [
-      {{"id": "element_id", "type": "text", "label": "Field Label"}},
-      {{"id": "status_dropdown", "type": "select", "label": "Status", "options": ["Active", "Pending", "Closed"]}},
-      {{"id": "submit_btn", "type": "button", "label": "Submit"}}
+      {{"id": "customer_name", "type": "text", "label": "Customer Name"}},
+      {{"id": "customer_email", "type": "email", "label": "Email Address"}},
+      {{"id": "account_status", "type": "select", "label": "Account Status", "options": ["Active", "Suspended", "Closed"]}},
+      {{"id": "save_customer_btn", "type": "button", "label": "Save Customer"}}
     ]
   }}
 ]
@@ -948,22 +964,30 @@ Real enterprise software has many more screens. Add screens for things like:
 - Audit logs and activity history
 - Batch operations
 - Data validation screens
-- Error handling screens
 - Loading/progress screens
 - Empty states
 - Onboarding/tutorial screens
 - Keyboard shortcuts help
 - About/version info
 
+CRITICAL: Every element MUST have a REAL, DESCRIPTIVE label.
+NEVER use generic names like "field_1", "field_12", "input_3", etc.
+ALWAYS use meaningful labels like "Search Query", "Export Format", "Date Range", etc.
+
 Generate 8-12 MORE unique screens that would realistically exist:
 
 Return ONLY a JSON array:
 [
   {{
-    "id": "unique_id",
-    "name": "Screen Name",
-    "description": "Description",
-    "elements": [{{"id": "elem", "type": "button", "label": "Label"}}]
+    "id": "advanced_search",
+    "name": "Advanced Search",
+    "description": "Search with multiple filters",
+    "elements": [
+      {{"id": "search_query", "type": "text", "label": "Search Query"}},
+      {{"id": "date_from", "type": "date", "label": "From Date"}},
+      {{"id": "date_to", "type": "date", "label": "To Date"}},
+      {{"id": "search_btn", "type": "button", "label": "Search"}}
+    ]
   }}
 ]"""
 
@@ -978,6 +1002,128 @@ Return ONLY a JSON array:
             logger.warning(f"Failed to generate additional screens: {e}")
         
         return []
+    
+    async def _generate_error_screens(self, prompt: str, existing_screens: list) -> list:
+        """Agent Step 4: Generate realistic error/exception screens."""
+        
+        error_prompt = f"""Generate ERROR and EXCEPTION screens for this enterprise application.
+
+CONTEXT: {prompt}
+
+Real enterprise applications encounter errors. Generate 3-5 realistic error/modal screens that users might see:
+
+TYPES OF ERRORS TO INCLUDE (pick 3-5 relevant ones):
+- Duplicate record: "A record with this ID/name already exists"
+- Validation error: "Please fill in all required fields" or "Invalid format"
+- Database connection: "Unable to connect to database. Please try again."
+- Permission denied: "You don't have permission to perform this action"
+- Session timeout: "Your session has expired. Please log in again."
+- Network error: "Network connection lost. Check your internet connection."
+- Conflict: "This record was modified by another user. Please refresh."
+- Not found: "The requested record could not be found"
+- Server error: "An unexpected error occurred. Error code: 500"
+- Insufficient funds/inventory: "Insufficient inventory to complete this order"
+- Business rule violation: "Cannot delete a customer with open orders"
+- Rate limit: "Too many requests. Please wait before trying again."
+- Data integrity: "Cannot modify record - related records exist"
+
+Return ONLY a JSON array:
+[
+  {{
+    "id": "error_duplicate_record",
+    "name": "Duplicate Record Error",
+    "description": "Error shown when user tries to create a record that already exists",
+    "is_error_screen": true,
+    "elements": [
+      {{"id": "error_icon", "type": "icon", "label": "⚠️"}},
+      {{"id": "error_title", "type": "label", "label": "Duplicate Entry"}},
+      {{"id": "error_message", "type": "label", "label": "A customer with this email address already exists in the system."}},
+      {{"id": "error_details", "type": "label", "label": "Please use a different email or search for the existing record."}},
+      {{"id": "view_existing_btn", "type": "button", "label": "View Existing Record"}},
+      {{"id": "try_again_btn", "type": "button", "label": "Try Again"}},
+      {{"id": "cancel_btn", "type": "button", "label": "Cancel"}}
+    ]
+  }}
+]
+
+Make error messages SPECIFIC to the application context ({prompt}).
+Generate 3-5 error screens:"""
+
+        try:
+            response = await self.llm._call_gemini(error_prompt)
+            json_start = response.find("[")
+            json_end = response.rfind("]") + 1
+            
+            if json_start >= 0 and json_end > json_start:
+                screens = json.loads(response[json_start:json_end])
+                # Mark all as error screens
+                for screen in screens:
+                    screen["is_error_screen"] = True
+                    if not screen.get("id"):
+                        screen["id"] = f"error_{uuid.uuid4().hex[:6]}"
+                return screens
+        except Exception as e:
+            logger.warning(f"Failed to generate error screens: {e}")
+        
+        # Fallback error screens
+        return self._get_fallback_error_screens(prompt)
+    
+    def _get_fallback_error_screens(self, prompt: str) -> list:
+        """Generate fallback error screens when LLM fails."""
+        return [
+            {
+                "id": "error_duplicate",
+                "name": "Duplicate Record Error",
+                "description": "Record already exists",
+                "is_error_screen": True,
+                "elements": [
+                    {"id": "error_icon", "type": "icon", "label": "⚠️"},
+                    {"id": "error_title", "type": "label", "label": "Duplicate Entry"},
+                    {"id": "error_message", "type": "label", "label": "A record with this ID already exists. Please use a different identifier."},
+                    {"id": "ok_btn", "type": "button", "label": "OK"},
+                    {"id": "cancel_btn", "type": "button", "label": "Cancel"}
+                ]
+            },
+            {
+                "id": "error_validation",
+                "name": "Validation Error",
+                "description": "Required fields missing",
+                "is_error_screen": True,
+                "elements": [
+                    {"id": "error_icon", "type": "icon", "label": "❌"},
+                    {"id": "error_title", "type": "label", "label": "Required Fields Missing"},
+                    {"id": "error_message", "type": "label", "label": "Please fill in all required fields before submitting."},
+                    {"id": "error_field_list", "type": "label", "label": "• Name\n• Email\n• Phone"},
+                    {"id": "go_back_btn", "type": "button", "label": "Go Back"}
+                ]
+            },
+            {
+                "id": "error_connection",
+                "name": "Connection Error",
+                "description": "Database connection failed",
+                "is_error_screen": True,
+                "elements": [
+                    {"id": "error_icon", "type": "icon", "label": "🔌"},
+                    {"id": "error_title", "type": "label", "label": "Connection Failed"},
+                    {"id": "error_message", "type": "label", "label": "Unable to connect to the database. Please check your network connection and try again."},
+                    {"id": "retry_btn", "type": "button", "label": "Retry"},
+                    {"id": "work_offline_btn", "type": "button", "label": "Work Offline"}
+                ]
+            },
+            {
+                "id": "error_permission",
+                "name": "Permission Denied",
+                "description": "User lacks permission",
+                "is_error_screen": True,
+                "elements": [
+                    {"id": "error_icon", "type": "icon", "label": "🔒"},
+                    {"id": "error_title", "type": "label", "label": "Access Denied"},
+                    {"id": "error_message", "type": "label", "label": "You don't have permission to perform this action. Contact your administrator."},
+                    {"id": "request_access_btn", "type": "button", "label": "Request Access"},
+                    {"id": "go_back_btn", "type": "button", "label": "Go Back"}
+                ]
+            }
+        ]
     
     async def _generate_actions_in_batches(self, prompt: str, screens: list) -> list:
         """Agent Step 4: Generate actions in batches to avoid token limits."""
@@ -1001,10 +1147,18 @@ Return ONLY a JSON array:
         self, prompt: str, screens: list, is_first_batch: bool
     ) -> list:
         """Generate actions for a batch of screens."""
+        # Separate error screens from normal screens
+        normal_screens = [s for s in screens if not s.get("is_error_screen")]
+        error_screens = [s for s in screens if s.get("is_error_screen")]
+        
         screen_summary = []
-        for s in screens:
+        for s in normal_screens:
             elems = [f"{e.get('id')}({e.get('type')})" for e in s.get("elements", [])[:12]]
             screen_summary.append(f"- {s.get('id')}: {s.get('name')}\n  Elements: {', '.join(elems)}")
+        
+        error_summary = []
+        for s in error_screens:
+            error_summary.append(f"- {s.get('id')}: {s.get('name')}")
         
         actions_prompt = f"""Generate user actions for these screens in an enterprise application:
 
@@ -1013,7 +1167,13 @@ CONTEXT: {prompt}
 SCREENS:
 {chr(10).join(screen_summary)}
 
+{f'''ERROR SCREENS (use these occasionally after form submissions - about 20% of the time):
+{chr(10).join(error_summary)}
+When showing an error, navigate to the error screen, click OK/Retry, then continue workflow.''' if error_screens else ''}
+
 Generate 15-25 realistic user actions for these screens. {'Start with login/authentication.' if is_first_batch else 'Continue the workflow from previous screens.'}
+
+{'IMPORTANT: Include 2-3 error scenarios where after clicking Submit/Save, navigate to an error screen, handle the error (click OK, fix the issue), then retry successfully.' if error_screens else ''}
 
 For "type" actions, use placeholders: {{email}}, {{password}}, {{name}}, {{company}}, {{phone}}, {{amount}}, {{date}}, {{invoice}}, {{description}}, {{search_term}}
 
@@ -1113,6 +1273,85 @@ ALWAYS include screen_id for each action."""
                         "screen_id": screen_id
                     })
                     action_idx += 1
+        
+        return actions
+    
+    def _inject_error_scenarios(self, actions: list, error_screens: list, all_screens: list) -> list:
+        """
+        Inject error scenarios into the action flow.
+        
+        Looks for submit/save button clicks and randomly inserts error scenarios
+        after ~15-20% of them.
+        """
+        if not error_screens or not actions:
+            return actions
+        
+        # Find actions that could trigger errors (submit, save, create, etc.)
+        trigger_keywords = ["submit", "save", "create", "add", "process", "confirm", "send", "post"]
+        trigger_indices = []
+        
+        for i, action in enumerate(actions):
+            if action.get("type") == "click":
+                element_id = (action.get("element_id") or "").lower()
+                if any(kw in element_id for kw in trigger_keywords):
+                    trigger_indices.append(i)
+        
+        # Randomly select ~15-20% of triggers to show errors
+        num_errors = max(1, len(trigger_indices) // 5)  # At least 1 error
+        if len(trigger_indices) > 0:
+            error_triggers = random.sample(trigger_indices, min(num_errors, len(trigger_indices)))
+            error_triggers.sort(reverse=True)  # Process in reverse to maintain indices
+            
+            for trigger_idx in error_triggers:
+                error_screen = random.choice(error_screens)
+                current_screen_id = actions[trigger_idx].get("screen_id")
+                
+                # Find a dismiss button in the error screen
+                dismiss_btn = None
+                for elem in error_screen.get("elements", []):
+                    if elem.get("type") == "button":
+                        dismiss_btn = elem.get("id")
+                        break
+                
+                # Create error scenario actions
+                error_actions = [
+                    {
+                        "id": f"error_nav_{uuid.uuid4().hex[:6]}",
+                        "type": "navigate",
+                        "target_screen_id": error_screen.get("id"),
+                        "screen_id": current_screen_id,
+                        "_comment": "Error triggered - navigating to error screen"
+                    },
+                    {
+                        "id": f"error_wait_{uuid.uuid4().hex[:6]}",
+                        "type": "wait",
+                        "duration": 2000,
+                        "screen_id": error_screen.get("id"),
+                        "_comment": "User reads error message"
+                    }
+                ]
+                
+                if dismiss_btn:
+                    error_actions.append({
+                        "id": f"error_dismiss_{uuid.uuid4().hex[:6]}",
+                        "type": "click",
+                        "element_id": dismiss_btn,
+                        "screen_id": error_screen.get("id"),
+                        "_comment": "User dismisses error"
+                    })
+                
+                # Navigate back to original screen to retry
+                error_actions.append({
+                    "id": f"error_return_{uuid.uuid4().hex[:6]}",
+                    "type": "navigate",
+                    "target_screen_id": current_screen_id,
+                    "screen_id": error_screen.get("id"),
+                    "_comment": "Return to fix and retry"
+                })
+                
+                # Insert error actions after the trigger
+                for j, err_action in enumerate(error_actions):
+                    actions.insert(trigger_idx + 1 + j, err_action)
         
         return actions
     
