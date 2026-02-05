@@ -124,15 +124,6 @@ mkdir -p "$(dirname "$OUTPUT")"
 # Generate
 if [ -n "$WORKFLOW" ]; then
     echo -e "${GREEN}📋 Generating app from workflow: $WORKFLOW${NC}"
-    python -m analyzer.cli from-prompt \
-        -p "Generate from existing workflow" \
-        -o "$OUTPUT/workflow.json" \
-        -n "$NAME" \
-        -s "$STYLE" \
-        --generate-app \
-        -a "$OUTPUT/app" \
-        ${API_KEY:+-k "$API_KEY"}
-    
     # Actually just copy the workflow and generate
     cp "$WORKFLOW" "$OUTPUT/workflow.json"
     python -c "
