@@ -282,6 +282,13 @@ function startControlServer() {{
       mainWindow.webContents.send('get-elements', id);
       return;
     }}
+    if (req.method === 'GET' && url.pathname === '/screen-text') {{
+      const id = ++responseId;
+      const timeout = setTimeout(() => {{ pendingResponses.delete(id); res.end(JSON.stringify({{ screen: '', lines: [], elements: [] }})); }}, 2000);
+      pendingResponses.set(id, {{ resolve: (d) => res.end(JSON.stringify(d)), timeout }});
+      mainWindow.webContents.send('get-screen-text', id);
+      return;
+    }}
     if (req.method === 'POST' && url.pathname.startsWith('/navigate/')) {{
       currentScreen = url.pathname.replace('/navigate/', '');
       mainWindow.webContents.send('navigate', currentScreen);
@@ -313,6 +320,10 @@ function startControlServer() {{
 ipcMain.on('elements-response', (event, id, elements) => {{
   const p = pendingResponses.get(id);
   if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(elements); }}
+}});
+ipcMain.on('screen-text-response', (event, id, data) => {{
+  const p = pendingResponses.get(id);
+  if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
 }});
 ipcMain.on('screen-changed', (event, screenId) => {{ currentScreen = screenId; }});
 
@@ -595,7 +606,46 @@ function getAllElementBounds() {{
   return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY, titleBarHeight }}, elements }};
 }}
 
+function getScreenText() {{
+  const lines = [];
+  const elements = [];
+  document.querySelectorAll('[data-element-id]').forEach(el => {{
+    const id = el.dataset.elementId;
+    const formGroup = el.closest('.form-group');
+    const labelEl = formGroup ? formGroup.querySelector('label') : null;
+    const label = labelEl ? labelEl.textContent.trim() : '';
+    let type = 'text';
+    let value = '';
+    let placeholder = '';
+    if (el.tagName === 'INPUT') {{
+      type = el.type || 'text';
+      value = (el.value || '').trim();
+      placeholder = (el.placeholder || '').trim();
+      if (label) lines.push(label);
+      if (placeholder) lines.push(placeholder);
+      if (value) lines.push(value);
+    }} else if (el.tagName === 'SELECT') {{
+      type = 'select';
+      const opt = el.options[el.selectedIndex];
+      value = opt ? opt.text.trim() : '';
+      if (label) lines.push(label);
+      if (value) lines.push(value);
+    }} else if (el.tagName === 'BUTTON') {{
+      type = 'button';
+      value = (el.textContent || '').trim();
+      if (value) lines.push(value);
+    }} else {{
+      value = (el.textContent || el.value || '').trim();
+      if (label) lines.push(label);
+      if (value) lines.push(value);
+    }}
+    elements.push({{ id, type, label: label || undefined, value: value || undefined, placeholder: placeholder || undefined }});
+  }});
+  return {{ screen: currentScreenId, lines, elements }};
+}}
+
 ipcRenderer.on('get-elements', (e, id) => ipcRenderer.send('elements-response', id, getAllElementBounds()));
+ipcRenderer.on('get-screen-text', (e, id) => ipcRenderer.send('screen-text-response', id, getScreenText()));
 ipcRenderer.on('navigate', (e, screenId) => renderScreen(screenId));
 ipcRenderer.on('highlight-element', (e, elemId) => {{
   const el = document.querySelector(`[data-element-id="${{elemId}}"]`);
@@ -1493,6 +1543,14 @@ class VerifiedOrchestrator:
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
     
+    async def get_screen_text(self) -> dict:
+        """Fetch current screen text from app (for OCR ground truth). Returns {} on failure."""
+        try:
+            resp = await self.client.get(f"{self.app_url}/screen-text")
+            return resp.json()
+        except Exception:
+            return {}
+    
     async def execute_recovery(self, recovery: str) -> bool:
         print(f"   🔧 Recovery: {recovery}")
         try:
@@ -1669,6 +1727,7 @@ class VerifiedOrchestrator:
                     await asyncio.sleep(0.2)
                     state = await self.get_elements()
                 
+                ground_truth_text = await self.get_screen_text()
                 self.session_log.append({
                     "timestamp": datetime.now().isoformat(),
                     "event": "screen",
@@ -1676,6 +1735,7 @@ class VerifiedOrchestrator:
                     "screen_name": screen_name,
                     "iteration": iteration + 1,
                     "screen_index": i + 1,
+                    "ground_truth_text": ground_truth_text,
                 })
                 
                 elements = state.get('elements', {})
@@ -1684,6 +1744,7 @@ class VerifiedOrchestrator:
                 for action in screen_actions:
                     success = await self.execute_verified(action, elements)
                     target = action.get('target_element_id') or action.get('element_id')
+                    ground_truth_text = await self.get_screen_text()
                     self.session_log.append({
                         "timestamp": datetime.now().isoformat(),
                         "event": "action",
@@ -1694,6 +1755,7 @@ class VerifiedOrchestrator:
                         "success": success,
                         "iteration": iteration + 1,
                         "screen_index": i + 1,
+                        "ground_truth_text": ground_truth_text,
                     })
                     
                     # Maybe do a distraction after action
@@ -1707,6 +1769,7 @@ class VerifiedOrchestrator:
                     for elem_id, elem in elements.items():
                         if 'btn' in elem_id or 'button' in elem_id:
                             success = await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
+                            ground_truth_text = await self.get_screen_text()
                             self.session_log.append({
                                 "timestamp": datetime.now().isoformat(),
                                 "event": "action",
@@ -1717,6 +1780,7 @@ class VerifiedOrchestrator:
                                 "success": success,
                                 "iteration": iteration + 1,
                                 "screen_index": i + 1,
+                                "ground_truth_text": ground_truth_text,
                             })
                             break
                 
@@ -1853,6 +1917,14 @@ class SimplePlayer:
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
     
+    async def get_screen_text(self) -> dict:
+        """Fetch current screen text from app (for OCR ground truth). Returns {} on failure."""
+        try:
+            resp = await self.client.get(f"{self.app_url}/screen-text")
+            return resp.json()
+        except Exception:
+            return {}
+    
     def _save_session_log(self) -> Optional[str]:
         """Write session log to JSON. Returns path or None."""
         if not self.session_log:
@@ -1906,6 +1978,7 @@ class SimplePlayer:
                     await self.navigate_to(screen_id)
                     state = await self.get_elements()
                 
+                ground_truth_text = await self.get_screen_text()
                 self.session_log.append({
                     "timestamp": datetime.now().isoformat(),
                     "event": "screen",
@@ -1913,6 +1986,7 @@ class SimplePlayer:
                     "screen_name": screen_name,
                     "iteration": iteration + 1,
                     "screen_index": i + 1,
+                    "ground_truth_text": ground_truth_text,
                 })
                 
                 elements = state.get('elements', {})
@@ -1980,6 +2054,7 @@ class SimplePlayer:
                     else:
                         print(f"   ⚠️  Skipping action (no coordinates): {action_type}")
                         action_success = False
+                    ground_truth_text = await self.get_screen_text()
                     self.session_log.append({
                         "timestamp": datetime.now().isoformat(),
                         "event": "action",
@@ -1990,6 +2065,7 @@ class SimplePlayer:
                         "success": action_success,
                         "iteration": iteration + 1,
                         "screen_index": i + 1,
+                        "ground_truth_text": ground_truth_text,
                     })
                 
                 if not screen_actions:
@@ -1999,6 +2075,7 @@ class SimplePlayer:
                             y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                             self.os.move_to(x, y, 0.3)
                             self.os.click()
+                            ground_truth_text = await self.get_screen_text()
                             self.session_log.append({
                                 "timestamp": datetime.now().isoformat(),
                                 "event": "action",
@@ -2009,6 +2086,7 @@ class SimplePlayer:
                                 "success": True,
                                 "iteration": iteration + 1,
                                 "screen_index": i + 1,
+                                "ground_truth_text": ground_truth_text,
                             })
                             break
                 
