@@ -1127,29 +1127,6 @@ def _screen_name(screen):
     return screen.get("name") or screen.get("screen_name") or _screen_id(screen)
 
 
-def _resolve_element_key(target, elements):
-    """Resolve action target to an element key; handle LLM naming mismatches (e.g. _field vs _input)."""
-    if not target or not elements:
-        return None
-    if target in elements:
-        return target
-    # Common LLM aliases: actions often use _field / _btn while screens use _input / _button
-    for candidate in (
-        target.replace("_field", "_input"),
-        target.replace("_btn", "_button"),
-        target.replace("_dropdown", "_select"),
-        target.replace("_select", "_dropdown"),
-    ):
-        if candidate in elements:
-            return candidate
-    # Prefix match: e.g. review_payment -> review_payment_button
-    base = target.replace("_field", "").replace("_btn", "").rstrip("_")
-    for key in elements:
-        if key == base or (base and key.startswith(base + "_")):
-            return key
-    return None
-
-
 # =============================================================================
 # Recovery Actions
 # =============================================================================
@@ -1686,19 +1663,38 @@ class VerifiedOrchestrator:
     async def execute_verified(self, action: dict, elements: dict) -> bool:
         action_type = action.get('type', '')
         target = action.get('target_element_id') or action.get('element_id')
-        resolved = _resolve_element_key(target, elements) if target else None
         self.stats["total"] += 1
         
         for attempt in range(self.max_retries + 1):
-            # Get coordinates - try element first (use resolved for LLM naming mismatches), fall back to action x,y
+            # Get coordinates - try element first, fall back to action x,y
             x, y = None, None
-            if resolved and resolved in elements:
-                elem = elements[resolved]
+            if target and target in elements:
+                elem = elements[target]
                 x = self.window_offset[0] + elem['centerX']
                 y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
             elif action.get('x') is not None and action.get('y') is not None:
                 x = self.window_offset[0] + action['x']
                 y = self.window_offset[1] + action['y'] + self.title_bar_height
+            
+            # Handle wait (auto-success, no coordinates needed)
+            if action_type == 'wait':
+                duration_ms = action.get('duration') or 1000
+                await asyncio.sleep(duration_ms / 1000.0)
+                print(f"   ⏳ Waiting {duration_ms}ms")
+                self.stats["success"] += 1
+                return True
+            # Handle navigate (no coordinates needed)
+            if action_type == 'navigate':
+                target_sid = action.get('target_screen_id')
+                if target_sid:
+                    print(f"   🔀 Navigating to {target_sid}")
+                    await self.navigate_to(target_sid)
+                    await asyncio.sleep(0.3 / self.speed)
+                    self.stats["success"] += 1
+                    return True
+                print(f"   ⚠️  Navigate with no target_screen_id")
+                self.stats["failed"] += 1
+                return False
             
             # Handle type actions - can type at current position if no coords
             if action_type in ('type', 'input', 'text_input'):
@@ -2109,13 +2105,12 @@ class SimplePlayer:
                 for action in screen_actions:
                     action_type = action.get('type', '')
                     target = action.get('target_element_id') or action.get('element_id')
-                    resolved = _resolve_element_key(target, elements) if target else None
                     x, y = None, None
                     action_success = True
                     
-                    # Try to get coordinates from element first (use resolved key for LLM naming mismatches)
-                    if resolved and resolved in elements:
-                        elem = elements[resolved]
+                    # Try to get coordinates from element first
+                    if target and target in elements:
+                        elem = elements[target]
                         x = self.window_offset[0] + elem['centerX']
                         y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                     # Fall back to x,y coordinates from action itself
@@ -2123,8 +2118,25 @@ class SimplePlayer:
                         x = self.window_offset[0] + action['x']
                         y = self.window_offset[1] + action['y'] + self.title_bar_height
                     
+                    # Handle wait (auto-success)
+                    if action_type == 'wait':
+                        duration_ms = action.get('duration') or 1000
+                        await asyncio.sleep(duration_ms / 1000.0)
+                        print(f"   ⏳ Waiting {duration_ms}ms")
+                    # Handle navigate
+                    elif action_type == 'navigate':
+                        target_sid = action.get('target_screen_id')
+                        if target_sid:
+                            print(f"   🔀 Navigating to {target_sid}")
+                            await self.navigate_to(target_sid)
+                            await asyncio.sleep(0.3 / self.speed)
+                            state = await self.get_elements()
+                            elements = state.get('elements', {})
+                        else:
+                            print(f"   ⚠️  Navigate with no target_screen_id")
+                            action_success = False
                     # Handle type actions - can type at current position if no coords
-                    if action_type in ('type', 'input', 'text_input'):
+                    elif action_type in ('type', 'input', 'text_input'):
                         text = action.get('value') or action.get('text', 'test')
                         if x is not None and y is not None:
                             self.os.move_to(x, y, 0.3)
