@@ -58,7 +58,7 @@ class LLMScreenList(BaseModel):
 
 
 class LLMAction(BaseModel):
-    type: Literal["click", "type", "select", "navigate", "wait", "scroll"]
+    type: Literal["CLICK", "TYPE", "SCROLL", "DRAG", "HOVER", "WAIT", "NAVIGATE"]
     screen_id: str = Field(description="ID of the screen that contains the target element")
     element_id: Optional[str] = Field(default=None, description="ID of the element to interact with")
     target_screen_id: Optional[str] = Field(default=None, description="For navigate: destination screen ID")
@@ -122,7 +122,7 @@ def _check_action_references(actions: list, screens: list[dict]) -> list[str]:
                     f"screen '{a_screen}'. Available: {', '.join(sorted(avail))}"
                 )
 
-        if a_type == "navigate" and a_target and a_target not in valid_screen_ids:
+        if (a_type or "").upper() == "NAVIGATE" and a_target and a_target not in valid_screen_ids:
             errors.append(
                 f"Action {i} (navigate): target_screen_id '{a_target}' "
                 f"doesn't exist. Valid: {', '.join(sorted(valid_screen_ids))}"
@@ -480,7 +480,7 @@ class WorkflowExtender:
                 break_duration = random.uniform(30, 180)  # 30s to 3min
                 extended_actions.append({
                     "id": f"break_{i}",
-                    "type": "wait",
+                    "type": "WAIT",
                     "duration": break_duration * 1000,
                     "screen_id": self.screens[0]["id"] if self.screens else None,
                     "timestamp": current_time
@@ -541,17 +541,17 @@ class WorkflowExtender:
     
     def _action_duration(self, action: dict) -> float:
         """Estimate duration of a single action in seconds."""
-        action_type = action.get("type", "click")
+        action_type = (action.get("type") or "click").upper()
         
-        if action_type == "wait":
+        if action_type == "WAIT":
             return (action.get("duration") or 1000) / 1000
-        elif action_type == "type":
+        elif action_type == "TYPE":
             text = str(action.get("value", ""))
             return len(text) * 0.1  # ~100ms per character
-        elif action_type == "navigate":
+        elif action_type == "NAVIGATE":
             return 1.5
         else:
-            return 0.5  # clicks, selects, etc.
+            return 0.5  # clicks, scrolls, hovers, etc.
     
     def _generate_iteration(self, iteration: int, variation: float) -> List[dict]:
         """Generate one iteration with variations."""
@@ -587,9 +587,9 @@ class WorkflowExtender:
     def _vary_action(self, action: dict, iteration: int) -> dict:
         """Apply variation to an action."""
         action = action.copy()
-        action_type = action.get("type", "")
+        action_type = (action.get("type") or "").upper()
         
-        if action_type == "type":
+        if action_type == "TYPE":
             value = action.get("value", "")
             
             # Try LLM data first, then fallback
@@ -614,11 +614,7 @@ class WorkflowExtender:
                     new_val = self._get_llm_value("description")
                     action["value"] = new_val or f"Transaction {iteration+1}"
         
-        elif action_type == "select":
-            # Could vary select options if we knew the options
-            pass
-        
-        elif action_type == "wait":
+        elif action_type == "WAIT":
             # Vary wait times slightly
             base_duration = action.get("duration", 1000)
             action["duration"] = int(base_duration * random.uniform(0.8, 1.2))
@@ -655,11 +651,11 @@ class PromptWorkflowGenerator:
                 }
             ],
             "actions": [
-                {"type": "click", "element_id": "username"},
-                {"type": "type", "value": "{email}"},
-                {"type": "click", "element_id": "password"},
-                {"type": "type", "value": "{password}"},
-                {"type": "click", "element_id": "login_btn"}
+                {"type": "CLICK", "element_id": "username"},
+                {"type": "TYPE", "value": "{email}"},
+                {"type": "CLICK", "element_id": "password"},
+                {"type": "TYPE", "value": "{password}"},
+                {"type": "CLICK", "element_id": "login_btn"}
             ]
         },
         "payment": {
@@ -677,12 +673,13 @@ class PromptWorkflowGenerator:
                 }
             ],
             "actions": [
-                {"type": "click", "element_id": "amount"},
-                {"type": "type", "value": "{amount}"},
-                {"type": "select", "element_id": "card", "value": "{card}"},
-                {"type": "click", "element_id": "description"},
-                {"type": "type", "value": "{description}"},
-                {"type": "click", "element_id": "pay_btn"}
+                {"type": "CLICK", "element_id": "amount"},
+                {"type": "TYPE", "value": "{amount}"},
+                {"type": "CLICK", "element_id": "card"},
+                {"type": "TYPE", "element_id": "card", "value": "{card}"},
+                {"type": "CLICK", "element_id": "description"},
+                {"type": "TYPE", "value": "{description}"},
+                {"type": "CLICK", "element_id": "pay_btn"}
             ]
         },
         "form": {
@@ -701,14 +698,15 @@ class PromptWorkflowGenerator:
                 }
             ],
             "actions": [
-                {"type": "click", "element_id": "field1"},
-                {"type": "type", "value": "{name}"},
-                {"type": "click", "element_id": "field2"},
-                {"type": "type", "value": "{email}"},
-                {"type": "click", "element_id": "field3"},
-                {"type": "type", "value": "{phone}"},
-                {"type": "select", "element_id": "field4", "value": "{category}"},
-                {"type": "click", "element_id": "submit_btn"}
+                {"type": "CLICK", "element_id": "field1"},
+                {"type": "TYPE", "value": "{name}"},
+                {"type": "CLICK", "element_id": "field2"},
+                {"type": "TYPE", "value": "{email}"},
+                {"type": "CLICK", "element_id": "field3"},
+                {"type": "TYPE", "value": "{phone}"},
+                {"type": "CLICK", "element_id": "field4"},
+                {"type": "TYPE", "element_id": "field4", "value": "{category}"},
+                {"type": "CLICK", "element_id": "submit_btn"}
             ]
         },
         "list_detail": {
@@ -735,11 +733,11 @@ class PromptWorkflowGenerator:
                 }
             ],
             "actions": [
-                {"type": "click", "element_id": "search"},
-                {"type": "type", "value": "{search_term}"},
-                {"type": "click", "element_id": "item_1"},
-                {"type": "wait", "duration": 1000},
-                {"type": "click", "element_id": "back_btn"}
+                {"type": "CLICK", "element_id": "search"},
+                {"type": "TYPE", "value": "{search_term}"},
+                {"type": "CLICK", "element_id": "item_1"},
+                {"type": "WAIT", "duration": 1000},
+                {"type": "CLICK", "element_id": "back_btn"}
             ]
         },
         "confirmation": {
@@ -754,8 +752,8 @@ class PromptWorkflowGenerator:
                 }
             ],
             "actions": [
-                {"type": "wait", "duration": 500},
-                {"type": "click", "element_id": "confirm_btn"}
+                {"type": "WAIT", "duration": 500},
+                {"type": "CLICK", "element_id": "confirm_btn"}
             ]
         }
     }
@@ -1323,18 +1321,31 @@ Generate 15-25 realistic user actions for these screens. {'Start with login/auth
 
 {'IMPORTANT: Include 2-3 error scenarios where after clicking Submit/Save, navigate to an error screen, handle the error (click OK, fix the issue), then retry successfully.' if error_screens else ''}
 
-For "type" actions, use placeholders: {{email}}, {{password}}, {{name}}, {{company}}, {{phone}}, {{amount}}, {{date}}, {{invoice}}, {{description}}, {{search_term}}
+For TYPE actions, use placeholders: {{email}}, {{password}}, {{name}}, {{company}}, {{phone}}, {{amount}}, {{date}}, {{invoice}}, {{description}}, {{search_term}}
+
+IMPORTANT: Every action must be an ATOMIC, single OS-level operation. Use ONLY these types (UPPERCASE):
+- CLICK: a single mouse click on an element
+- TYPE: keyboard text entry into the currently focused element
+- SCROLL: mouse wheel scroll
+- HOVER: mouse hover over an element
+- DRAG: mouse drag from one position to another
+- WAIT: pause/delay (no OS interaction)
+- NAVIGATE: transition to a different screen
+
+For dropdowns/selects: use CLICK to open the dropdown, then TYPE to filter/enter the value.
+For text fields: use CLICK to focus the field, then TYPE to enter text.
+NEVER combine a click-to-focus and typing into a single action.
 
 Return ONLY a JSON array:
 [
-  {{"type": "click", "element_id": "element_id", "screen_id": "screen_id"}},
-  {{"type": "type", "element_id": "input_field", "value": "{{email}}", "screen_id": "screen_id"}},
-  {{"type": "select", "element_id": "dropdown", "value": "Option", "screen_id": "screen_id"}},
-  {{"type": "navigate", "target_screen_id": "next_screen", "screen_id": "current_screen"}},
-  {{"type": "wait", "duration": 1000, "screen_id": "screen_id"}}
+  {{"type": "CLICK", "element_id": "element_id", "screen_id": "screen_id"}},
+  {{"type": "TYPE", "element_id": "input_field", "value": "{{email}}", "screen_id": "screen_id"}},
+  {{"type": "CLICK", "element_id": "dropdown", "screen_id": "screen_id"}},
+  {{"type": "TYPE", "element_id": "dropdown", "value": "Option", "screen_id": "screen_id"}},
+  {{"type": "NAVIGATE", "target_screen_id": "next_screen", "screen_id": "current_screen"}},
+  {{"type": "WAIT", "duration": 1000, "screen_id": "screen_id"}}
 ]
 
-Action types: click, type, select, navigate, wait, scroll
 ALWAYS include screen_id for each action.
 CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only use element IDs and screen IDs from the SCREENS list above."""
 
@@ -1392,10 +1403,10 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
                 elem_type = elem.get("type", "button")
                 
                 if elem_type in ["text", "password", "email", "number", "date"]:
-                    # Click then type
+                    # CLICK to focus, then TYPE to enter value
                     actions.append({
                         "id": f"action_{action_idx}",
-                        "type": "click",
+                        "type": "CLICK",
                         "element_id": elem_id,
                         "screen_id": screen_id
                     })
@@ -1415,7 +1426,7 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
                     
                     actions.append({
                         "id": f"action_{action_idx}",
-                        "type": "type",
+                        "type": "TYPE",
                         "element_id": elem_id,
                         "value": value,
                         "screen_id": screen_id
@@ -1423,12 +1434,21 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
                     action_idx += 1
                     
                 elif elem_type == "select":
+                    # Decompose select into CLICK (open dropdown) + TYPE (filter/choose)
                     options = elem.get("options", ["Option A", "Option B"])
+                    selected = random.choice(options) if options else "Option A"
                     actions.append({
                         "id": f"action_{action_idx}",
-                        "type": "select",
+                        "type": "CLICK",
                         "element_id": elem_id,
-                        "value": random.choice(options) if options else "Option A",
+                        "screen_id": screen_id
+                    })
+                    action_idx += 1
+                    actions.append({
+                        "id": f"action_{action_idx}",
+                        "type": "TYPE",
+                        "element_id": elem_id,
+                        "value": selected,
                         "screen_id": screen_id
                     })
                     action_idx += 1
@@ -1436,7 +1456,7 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
                 elif elem_type == "button":
                     actions.append({
                         "id": f"action_{action_idx}",
-                        "type": "click",
+                        "type": "CLICK",
                         "element_id": elem_id,
                         "screen_id": screen_id
                     })
@@ -1485,14 +1505,14 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
                 error_actions = [
                     {
                         "id": f"error_nav_{uuid.uuid4().hex[:6]}",
-                        "type": "navigate",
+                        "type": "NAVIGATE",
                         "target_screen_id": error_screen.get("id"),
                         "screen_id": current_screen_id,
                         "_comment": "Error triggered - navigating to error screen"
                     },
                     {
                         "id": f"error_wait_{uuid.uuid4().hex[:6]}",
-                        "type": "wait",
+                        "type": "WAIT",
                         "duration": 2000,
                         "screen_id": error_screen.get("id"),
                         "_comment": "User reads error message"
@@ -1502,7 +1522,7 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
                 if dismiss_btn:
                     error_actions.append({
                         "id": f"error_dismiss_{uuid.uuid4().hex[:6]}",
-                        "type": "click",
+                        "type": "CLICK",
                         "element_id": dismiss_btn,
                         "screen_id": error_screen.get("id"),
                         "_comment": "User dismisses error"
@@ -1511,7 +1531,7 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
                 # Navigate back to original screen to retry
                 error_actions.append({
                     "id": f"error_return_{uuid.uuid4().hex[:6]}",
-                    "type": "navigate",
+                    "type": "NAVIGATE",
                     "target_screen_id": current_screen_id,
                     "screen_id": error_screen.get("id"),
                     "_comment": "Return to fix and retry"

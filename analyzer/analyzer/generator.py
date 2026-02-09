@@ -45,6 +45,7 @@ def _humanize_label(element_id: str) -> str:
     return element_id.replace("_", " ").strip().title() or ""
 
 
+
 def _expand_elements_with_inputs(elements_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """When a label looks like a prompt (e.g. 'Verification Code:') with no following input, add one."""
     ids = {_element_id(e) for e in elements_list}
@@ -1652,9 +1653,10 @@ class VerifiedOrchestrator:
             print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom})")
             self.session_log.append({
                 "timestamp": datetime.now().isoformat(),
-                "event": "scroll",
+                "event": "action",
+                "action_type": "SCROLL",
                 "direction": direction,
-                "target_element": element_id,
+                "target": element_id,
                 "element_cy": cy,
                 "safe_bottom": safe_bottom,
                 "scroll_iteration": scroll_num + 1,
@@ -1707,7 +1709,7 @@ class VerifiedOrchestrator:
             return None
     
     async def execute_verified(self, action: dict, elements: dict) -> bool:
-        action_type = action.get('type', '')
+        action_type = (action.get('type') or '').lower()
         target = action.get('target_element_id') or action.get('element_id')
         self.stats["total"] += 1
         
@@ -1807,20 +1809,6 @@ class VerifiedOrchestrator:
                 self.os.move_to(x, y, 0.3)
                 await asyncio.sleep(0.1)
                 self.os.click()
-            elif action_type == 'select':
-                # Click to open dropdown
-                self.os.move_to(x, y, 0.3)
-                self.os.click()
-                await asyncio.sleep(0.2)
-                # If value provided, type to filter then select
-                value = action.get('value', '')
-                if value:
-                    # Type the first few characters to filter
-                    filter_text = str(value)[:10]
-                    pyautogui.typewrite(filter_text, interval=0.05)
-                    await asyncio.sleep(0.1)
-                # Press enter to select
-                self.os.press_key('enter')
             
             await asyncio.sleep(0.3 / self.speed)
             
@@ -1936,7 +1924,7 @@ class VerifiedOrchestrator:
                                 "event": "action",
                                 "screen_id": screen_id,
                                 "screen_name": screen_name,
-                                "action_type": "click",
+                                "action_type": "CLICK",
                                 "target": elem_id,
                                 "success": success,
                                 "iteration": iteration + 1,
@@ -2110,9 +2098,10 @@ class SimplePlayer:
             print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom})")
             self.session_log.append({
                 "timestamp": datetime.now().isoformat(),
-                "event": "scroll",
+                "event": "action",
+                "action_type": "SCROLL",
                 "direction": direction,
-                "target_element": element_id,
+                "target": element_id,
                 "element_cy": cy,
                 "safe_bottom": safe_bottom,
                 "scroll_iteration": scroll_num + 1,
@@ -2199,7 +2188,7 @@ class SimplePlayer:
                 screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
                 for action in screen_actions:
-                    action_type = action.get('type', '')
+                    action_type = (action.get('type') or '').lower()
                     target = action.get('target_element_id') or action.get('element_id')
                     x, y = None, None
                     action_success = True
@@ -2273,18 +2262,6 @@ class SimplePlayer:
                             print(f"   🖱️  Click at ({x},{y})")
                             self.os.move_to(x, y, 0.3)
                             self.os.click()
-                        elif action_type == 'select':
-                            print(f"   📋 Select at ({x},{y})")
-                            self.os.move_to(x, y, 0.3)
-                            self.os.click()
-                            await asyncio.sleep(0.2)
-                            # Type value to filter dropdown
-                            value = action.get('value', '')
-                            if value:
-                                filter_text = str(value)[:10]
-                                pyautogui.typewrite(filter_text, interval=0.05)
-                                await asyncio.sleep(0.1)
-                            self.os.press_key('enter')
                         
                         await asyncio.sleep(0.3 / self.speed)
                         
@@ -2301,7 +2278,7 @@ class SimplePlayer:
                         "event": "action",
                         "screen_id": screen_id,
                         "screen_name": screen_name,
-                        "action_type": action_type,
+                        "action_type": action.get('type', ''),
                         "target": target,
                         "success": action_success,
                         "iteration": iteration + 1,
@@ -2326,7 +2303,7 @@ class SimplePlayer:
                                 "event": "action",
                                 "screen_id": screen_id,
                                 "screen_name": screen_name,
-                                "action_type": "click",
+                                "action_type": "CLICK",
                                 "target": elem_id,
                                 "success": True,
                                 "iteration": iteration + 1,
