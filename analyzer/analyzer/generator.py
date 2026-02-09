@@ -16,20 +16,25 @@ from typing import Optional
 def find_npm() -> Optional[str]:
     """Find npm executable - prefer bundled Node.js version."""
     # Check for bundled Node.js in Synth Studio resources
-    bundled_paths = [
-        # Environment variable override
-        Path(os.environ.get('SYNTH_NPM_PATH', '')),
-        # Packaged app location (set by Electron main process)
-        Path(os.environ.get('SYNTH_NODE_PATH', '')) / 'bin' / 'npm',
-        # Development locations
+    bundled_paths = []
+    
+    # Environment variable override (only if set)
+    if os.environ.get('SYNTH_NPM_PATH'):
+        bundled_paths.append(Path(os.environ['SYNTH_NPM_PATH']))
+    
+    # Packaged app location (only if SYNTH_NODE_PATH is set)
+    if os.environ.get('SYNTH_NODE_PATH'):
+        bundled_paths.append(Path(os.environ['SYNTH_NODE_PATH']) / 'bin' / 'npm')
+    
+    # Development and system locations
+    bundled_paths.extend([
         Path(__file__).parent.parent.parent.parent / 'webapp' / 'node-bundle' / 'node' / 'bin' / 'npm',
-        # Common system locations
         Path('/usr/local/bin/npm'),
         Path('/opt/homebrew/bin/npm'),
-    ]
+    ])
     
     for npm_path in bundled_paths:
-        if npm_path and npm_path.exists():
+        if npm_path.is_file():
             return str(npm_path)
     
     # Fall back to PATH
@@ -91,22 +96,23 @@ def generate_electron_app(
 def find_pyinstaller() -> Optional[str]:
     """Find pyinstaller executable - prefer bundled Python's version."""
     import platform
-    import os
     
     # Check for bundled Python in Synth Studio resources
-    # When running from packaged app, this is in process.resourcesPath
-    bundled_paths = [
-        # Packaged app locations
-        Path(os.environ.get('SYNTH_PYTHON_PATH', '')) / 'bin' / 'pyinstaller',
-        # Development locations  
+    bundled_paths = []
+    
+    # Packaged app location (only if SYNTH_PYTHON_PATH is set)
+    if os.environ.get('SYNTH_PYTHON_PATH'):
+        bundled_paths.append(Path(os.environ['SYNTH_PYTHON_PATH']) / 'bin' / 'pyinstaller')
+    
+    # Development and system locations
+    bundled_paths.extend([
         Path(__file__).parent.parent.parent.parent / 'webapp' / 'python-bundle' / 'python' / 'bin' / 'pyinstaller',
-        # Common system locations
         Path('/usr/local/bin/pyinstaller'),
         Path('/opt/homebrew/bin/pyinstaller'),
-    ]
+    ])
     
     for pyinstaller_path in bundled_paths:
-        if pyinstaller_path.exists():
+        if pyinstaller_path.is_file():
             return str(pyinstaller_path)
     
     # Fall back to PATH
@@ -1448,6 +1454,8 @@ class VerifiedOrchestrator:
         
         os.makedirs(screenshots_dir, exist_ok=True)
         self.stats = {"total": 0, "success": 0, "failed": 0, "retried": 0, "distractions": 0}
+        self.session_log = []
+        self.session_start = datetime.now().isoformat()
     
     async def connect(self, max_retries: int = 10, delay: float = 1.0):
         """Connect to the Electron app with retries."""
@@ -1652,7 +1660,8 @@ class VerifiedOrchestrator:
             for i, screen in enumerate(screens):
                 screen_num += 1
                 screen_id = screen['id']
-                print(f"\\n📺 Screen {screen_num}/{total_screens}: {screen.get('name', screen_id)}")
+                screen_name = screen.get('name', screen_id)
+                print(f"\\n📺 Screen {screen_num}/{total_screens}: {screen_name}")
                 
                 state = await self.get_elements()
                 if state.get('screen') != screen_id:
@@ -1660,11 +1669,32 @@ class VerifiedOrchestrator:
                     await asyncio.sleep(0.2)
                     state = await self.get_elements()
                 
+                self.session_log.append({
+                    "timestamp": datetime.now().isoformat(),
+                    "event": "screen",
+                    "screen_id": screen_id,
+                    "screen_name": screen_name,
+                    "iteration": iteration + 1,
+                    "screen_index": i + 1,
+                })
+                
                 elements = state.get('elements', {})
                 screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
                 
                 for action in screen_actions:
-                    await self.execute_verified(action, elements)
+                    success = await self.execute_verified(action, elements)
+                    target = action.get('target_element_id') or action.get('element_id')
+                    self.session_log.append({
+                        "timestamp": datetime.now().isoformat(),
+                        "event": "action",
+                        "screen_id": screen_id,
+                        "screen_name": screen_name,
+                        "action_type": action.get('type', ''),
+                        "target": target,
+                        "success": success,
+                        "iteration": iteration + 1,
+                        "screen_index": i + 1,
+                    })
                     
                     # Maybe do a distraction after action
                     if self.distractor and self.distractor.should_distract():
@@ -1676,7 +1706,18 @@ class VerifiedOrchestrator:
                 if not screen_actions:
                     for elem_id, elem in elements.items():
                         if 'btn' in elem_id or 'button' in elem_id:
-                            await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
+                            success = await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
+                            self.session_log.append({
+                                "timestamp": datetime.now().isoformat(),
+                                "event": "action",
+                                "screen_id": screen_id,
+                                "screen_name": screen_name,
+                                "action_type": "click",
+                                "target": elem_id,
+                                "success": success,
+                                "iteration": iteration + 1,
+                                "screen_index": i + 1,
+                            })
                             break
                 
                 # Maybe distract between screens
@@ -1684,6 +1725,30 @@ class VerifiedOrchestrator:
                     await self.distractor.perform_distraction()
                     self.stats["distractions"] += 1
                     await self.focus_window()
+    
+    def save_session_log(self) -> Optional[str]:
+        """Write session log (screens and actions by timestamp) to JSON. Returns path or None."""
+        if not self.session_log:
+            return None
+        try:
+            ended_at = datetime.now().isoformat()
+            log_path = os.path.join(
+                self.screenshots_dir,
+                f"session_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            )
+            with open(log_path, "w") as f:
+                json.dump({
+                    "workflow_name": self.workflow.get("name", "Workflow"),
+                    "started_at": self.session_start,
+                    "ended_at": ended_at,
+                    "screenshots_dir": self.screenshots_dir,
+                    "stats": self.stats,
+                    "events": self.session_log,
+                }, f, indent=2)
+            return log_path
+        except Exception as e:
+            print(f"   ⚠️  Could not save session log: {e}")
+            return None
     
     def print_summary(self):
         print("\\n" + "=" * 50)
@@ -1699,6 +1764,9 @@ class VerifiedOrchestrator:
             rate = self.stats['success'] / self.stats['total'] * 100
             print(f"   📈 Success rate: {rate:.1f}%")
         print(f"   📁 Screenshots: {self.screenshots_dir}")
+        log_path = self.save_session_log()
+        if log_path:
+            print(f"   📄 Session log: {log_path}")
         print("=" * 50)
         
         if self.distractor:
@@ -1736,6 +1804,10 @@ class SimplePlayer:
         self.client = httpx.AsyncClient(timeout=10.0)
         self.window_offset = (0, 0)
         self.title_bar_height = 28  # Default, will be updated from app
+        self.session_log = []
+        self.session_start = datetime.now().isoformat()
+        import tempfile
+        self.log_dir = os.path.join(tempfile.gettempdir(), 'synth-session-logs')
         
         # Distraction agent
         self.distractor = None
@@ -1781,6 +1853,29 @@ class SimplePlayer:
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
     
+    def _save_session_log(self) -> Optional[str]:
+        """Write session log to JSON. Returns path or None."""
+        if not self.session_log:
+            return None
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+            ended_at = datetime.now().isoformat()
+            log_path = os.path.join(
+                self.log_dir,
+                f"session_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            )
+            with open(log_path, "w") as f:
+                json.dump({
+                    "workflow_name": self.workflow.get("name", "Workflow"),
+                    "started_at": self.session_start,
+                    "ended_at": ended_at,
+                    "events": self.session_log,
+                }, f, indent=2)
+            return log_path
+        except Exception as e:
+            print(f"   ⚠️  Could not save session log: {e}")
+            return None
+    
     async def play(self):
         screens = self.workflow.get('screens', [])
         actions = self.workflow.get('actions', [])
@@ -1803,22 +1898,33 @@ class SimplePlayer:
             for i, screen in enumerate(screens):
                 screen_num += 1
                 screen_id = screen['id']
-                print(f"\\n📺 Screen {screen_num}/{total_screens}: {screen.get('name', screen_id)}")
+                screen_name = screen.get('name', screen_id)
+                print(f"\\n📺 Screen {screen_num}/{total_screens}: {screen_name}")
                 
                 state = await self.get_elements()
                 if state.get('screen') != screen_id:
                     await self.navigate_to(screen_id)
                     state = await self.get_elements()
                 
+                self.session_log.append({
+                    "timestamp": datetime.now().isoformat(),
+                    "event": "screen",
+                    "screen_id": screen_id,
+                    "screen_name": screen_name,
+                    "iteration": iteration + 1,
+                    "screen_index": i + 1,
+                })
+                
                 elements = state.get('elements', {})
                 screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
                 
                 for action in screen_actions:
                     action_type = action.get('type', '')
+                    target = action.get('target_element_id') or action.get('element_id')
                     x, y = None, None
+                    action_success = True
                     
                     # Try to get coordinates from element first
-                    target = action.get('target_element_id') or action.get('element_id')
                     if target and target in elements:
                         elem = elements[target]
                         x = self.window_offset[0] + elem['centerX']
@@ -1873,6 +1979,18 @@ class SimplePlayer:
                             await self.focus_window()
                     else:
                         print(f"   ⚠️  Skipping action (no coordinates): {action_type}")
+                        action_success = False
+                    self.session_log.append({
+                        "timestamp": datetime.now().isoformat(),
+                        "event": "action",
+                        "screen_id": screen_id,
+                        "screen_name": screen_name,
+                        "action_type": action_type,
+                        "target": target,
+                        "success": action_success,
+                        "iteration": iteration + 1,
+                        "screen_index": i + 1,
+                    })
                 
                 if not screen_actions:
                     for elem_id, elem in elements.items():
@@ -1881,6 +1999,17 @@ class SimplePlayer:
                             y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                             self.os.move_to(x, y, 0.3)
                             self.os.click()
+                            self.session_log.append({
+                                "timestamp": datetime.now().isoformat(),
+                                "event": "action",
+                                "screen_id": screen_id,
+                                "screen_name": screen_name,
+                                "action_type": "click",
+                                "target": elem_id,
+                                "success": True,
+                                "iteration": iteration + 1,
+                                "screen_index": i + 1,
+                            })
                             break
                 
                 # Maybe distract between screens
@@ -1888,9 +2017,12 @@ class SimplePlayer:
                     await self.distractor.perform_distraction()
                     await self.focus_window()
         
+        log_path = self._save_session_log()
+        if log_path:
+            print(f"\\n📄 Session log: {log_path}")
         if self.distractor:
             self.distractor.print_summary()
-            self.distractor.save_log("./logs")
+            self.distractor.save_log(self.log_dir)
 
 
 # =============================================================================
