@@ -1137,7 +1137,8 @@ def _resolve_element_key(target, elements):
     for candidate in (
         target.replace("_field", "_input"),
         target.replace("_btn", "_button"),
-        target.replace("_dropdown", "_select").replace("_select", "_dropdown"),
+        target.replace("_dropdown", "_select"),
+        target.replace("_select", "_dropdown"),
     ):
         if candidate in elements:
             return candidate
