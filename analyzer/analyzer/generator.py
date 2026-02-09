@@ -10,7 +10,67 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+
+def _screen_id(screen: dict[str, Any]) -> str:
+    """Canonical screen id: support both id and screen_id (SAP/enterprise schema)."""
+    return screen.get("id") or screen.get("screen_id") or ""
+
+
+def _screen_name(screen: dict[str, Any]) -> str:
+    """Canonical screen name: support both name and screen_name."""
+    return screen.get("name") or screen.get("screen_name") or _screen_id(screen)
+
+
+def _element_id(e: dict[str, Any]) -> str:
+    """Canonical element id: support both id and element_id (SAP/enterprise schema)."""
+    return e.get("id") or e.get("element_id") or ""
+
+
+def _element_type(e: dict[str, Any]) -> str:
+    """Canonical element type: support both type and element_type."""
+    return e.get("type") or e.get("element_type") or "text"
+
+
+def _humanize_label(element_id: str) -> str:
+    """Turn element_id into a readable label (e.g. verification_code_input -> Verification code)."""
+    if not element_id:
+        return ""
+    # Strip common suffixes so we don't get "Verification code input"
+    for suffix in ("_input", "_field", "_dropdown", "_label", "_button", "_btn", "_checkbox"):
+        if element_id.lower().endswith(suffix):
+            element_id = element_id[: -len(suffix)]
+            break
+    return element_id.replace("_", " ").strip().title() or ""
+
+
+def _expand_elements_with_inputs(elements_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """When a label looks like a prompt (e.g. 'Verification Code:') with no following input, add one."""
+    ids = {_element_id(e) for e in elements_list}
+    result: list[dict[str, Any]] = []
+    input_like_types = ("text", "password", "number", "email", "input")
+    for e in elements_list:
+        result.append(e)
+        etype = (_element_type(e) or "").lower()
+        eid = _element_id(e)
+        if etype != "label" or not eid.endswith("_label"):
+            continue
+        base = eid[:-6]  # strip _label
+        input_id = base + "_input"
+        if input_id in ids:
+            continue
+        label_text = e.get("label") or e.get("text") or _humanize_label(base)
+        result.append({
+            "id": input_id,
+            "element_id": input_id,
+            "type": "text",
+            "element_type": "text",
+            "label": label_text,
+            "placeholder": e.get("placeholder") or f"Enter {_humanize_label(base).lower()}",
+        })
+        ids.add(input_id)
+    return result
 
 
 def find_npm() -> Optional[str]:
@@ -233,7 +293,7 @@ class PythonAppGenerator:
         
     def _write_main_js(self) -> None:
         start_screen = self.workflow.get("start_screen_id") or \
-                       (self.workflow["screens"][0]["id"] if self.workflow.get("screens") else "screen_1")
+                       (_screen_id(self.workflow["screens"][0]) if self.workflow.get("screens") else "screen_1")
         
         code = f'''const {{ app, BrowserWindow, ipcMain }} = require('electron');
 const {{ spawn }} = require('child_process');
@@ -282,6 +342,13 @@ function startControlServer() {{
       mainWindow.webContents.send('get-elements', id);
       return;
     }}
+    if (req.method === 'GET' && url.pathname === '/screen-text') {{
+      const id = ++responseId;
+      const timeout = setTimeout(() => {{ pendingResponses.delete(id); res.end(JSON.stringify({{ screen: '', lines: [], elements: [] }})); }}, 2000);
+      pendingResponses.set(id, {{ resolve: (d) => res.end(JSON.stringify(d)), timeout }});
+      mainWindow.webContents.send('get-screen-text', id);
+      return;
+    }}
     if (req.method === 'POST' && url.pathname.startsWith('/navigate/')) {{
       currentScreen = url.pathname.replace('/navigate/', '');
       mainWindow.webContents.send('navigate', currentScreen);
@@ -313,6 +380,10 @@ function startControlServer() {{
 ipcMain.on('elements-response', (event, id, elements) => {{
   const p = pendingResponses.get(id);
   if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(elements); }}
+}});
+ipcMain.on('screen-text-response', (event, id, data) => {{
+  const p = pendingResponses.get(id);
+  if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
 }});
 ipcMain.on('screen-changed', (event, screenId) => {{ currentScreen = screenId; }});
 
@@ -536,7 +607,7 @@ app.on('window-all-closed', () => {{
         screens_config = self._build_screens_config()
         navigation = self._build_navigation()
         start_screen = self.workflow.get("start_screen_id") or \
-                       (self.workflow["screens"][0]["id"] if self.workflow.get("screens") else "screen_1")
+                       (_screen_id(self.workflow["screens"][0]) if self.workflow.get("screens") else "screen_1")
         
         code = f'''const {{ ipcRenderer }} = require('electron');
 
@@ -568,12 +639,14 @@ function renderScreen(screenId) {{
 function renderElement(el) {{
   const attrs = `id="${{el.id}}" data-element-id="${{el.id}}" tabindex="${{el.tabIndex || 0}}"`;
   switch (el.type) {{
-    case 'text': case 'password': case 'email':
+    case 'text': case 'password': case 'email': case 'number':
       return `<div class="form-group"><label>${{el.label}}</label><input type="${{el.type}}" ${{attrs}} placeholder="${{el.placeholder || el.label}}"/></div>`;
     case 'select':
       return `<div class="form-group"><label>${{el.label}}</label><select ${{attrs}}><option value="">Select...</option>${{(el.options||[]).map(o => `<option value="${{o}}">${{o}}</option>`).join('')}}</select></div>`;
     case 'button':
       return `<div class="form-group button-group"><button type="button" ${{attrs}} class="btn">${{el.label}}</button></div>`;
+    case 'checkbox':
+      return `<div class="form-group"><label>${{el.label}}</label><input type="checkbox" ${{attrs}} /></div>`;
     default:
       return `<div class="form-group"><label>${{el.label}}</label><span ${{attrs}}>${{el.value || ''}}</span></div>`;
   }}
@@ -595,7 +668,46 @@ function getAllElementBounds() {{
   return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY, titleBarHeight }}, elements }};
 }}
 
+function getScreenText() {{
+  const lines = [];
+  const elements = [];
+  document.querySelectorAll('[data-element-id]').forEach(el => {{
+    const id = el.dataset.elementId;
+    const formGroup = el.closest('.form-group');
+    const labelEl = formGroup ? formGroup.querySelector('label') : null;
+    const label = labelEl ? labelEl.textContent.trim() : '';
+    let type = 'text';
+    let value = '';
+    let placeholder = '';
+    if (el.tagName === 'INPUT') {{
+      type = el.type || 'text';
+      value = (el.value || '').trim();
+      placeholder = (el.placeholder || '').trim();
+      if (label) lines.push(label);
+      if (placeholder) lines.push(placeholder);
+      if (value) lines.push(value);
+    }} else if (el.tagName === 'SELECT') {{
+      type = 'select';
+      const opt = el.options[el.selectedIndex];
+      value = opt ? opt.text.trim() : '';
+      if (label) lines.push(label);
+      if (value) lines.push(value);
+    }} else if (el.tagName === 'BUTTON') {{
+      type = 'button';
+      value = (el.textContent || '').trim();
+      if (value) lines.push(value);
+    }} else {{
+      value = (el.textContent || el.value || '').trim();
+      if (label) lines.push(label);
+      if (value) lines.push(value);
+    }}
+    elements.push({{ id, type, label: label || undefined, value: value || undefined, placeholder: placeholder || undefined }});
+  }});
+  return {{ screen: currentScreenId, lines, elements }};
+}}
+
 ipcRenderer.on('get-elements', (e, id) => ipcRenderer.send('elements-response', id, getAllElementBounds()));
+ipcRenderer.on('get-screen-text', (e, id) => ipcRenderer.send('screen-text-response', id, getScreenText()));
 ipcRenderer.on('navigate', (e, screenId) => renderScreen(screenId));
 ipcRenderer.on('highlight-element', (e, elemId) => {{
   const el = document.querySelector(`[data-element-id="${{elemId}}"]`);
@@ -726,14 +838,16 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
     def _build_screens_config(self) -> dict:
         config = {}
         for screen in self.workflow.get("screens", []):
-            elements = screen.get("elements") or self._default_elements(screen)
-            config[screen["id"]] = {
-                "title": screen.get("name", screen["id"]),
+            raw = screen.get("elements") or self._default_elements(screen)
+            elements = _expand_elements_with_inputs(raw)
+            sid = _screen_id(screen)
+            config[sid] = {
+                "title": _screen_name(screen),
                 "elements": [
                     {
-                        "id": e.get("id", f"elem_{i}"),
-                        "type": self._map_type(e.get("type", "text")),
-                        "label": e.get("label") or e.get("text") or f"Field {i+1}",
+                        "id": _element_id(e) or f"elem_{i}",
+                        "type": self._map_type(_element_type(e)),
+                        "label": e.get("label") or e.get("text") or e.get("placeholder") or _humanize_label(_element_id(e)) or f"Field {i+1}",
                         "placeholder": e.get("placeholder"),
                         "options": e.get("options"),
                         "tabIndex": i + 1
@@ -744,7 +858,7 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
         return config
     
     def _default_elements(self, screen: dict) -> list:
-        name = (screen.get("name") or "").lower()
+        name = (_screen_name(screen) or "").lower()
         if "login" in name:
             return [
                 {"id": "username", "type": "text", "label": "Username"},
@@ -768,9 +882,11 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
         screens = self.workflow.get("screens", [])
         for i, screen in enumerate(screens[:-1]):
             elements = screen.get("elements") or self._default_elements(screen)
-            for e in elements:
-                if e.get("type") == "button":
-                    nav[e.get("id", f"btn_{i}")] = screens[i + 1]["id"]
+            next_sid = _screen_id(screens[i + 1])
+            for j, e in enumerate(elements):
+                if _element_type(e) == "button":
+                    eid = _element_id(e) or f"btn_{j}"
+                    nav[eid] = next_sid
         return nav
         
     def _write_styles_css(self) -> None:
@@ -999,6 +1115,39 @@ try:
 except ImportError as e:
     print(f"ERROR: {e.name} not installed. Run: pip install pyautogui pynput httpx pillow")
     sys.exit(1)
+
+
+def _screen_id(screen):
+    """Canonical screen id: support both id and screen_id (SAP/enterprise schema)."""
+    return screen.get("id") or screen.get("screen_id") or ""
+
+
+def _screen_name(screen):
+    """Canonical screen name: support both name and screen_name."""
+    return screen.get("name") or screen.get("screen_name") or _screen_id(screen)
+
+
+def _resolve_element_key(target, elements):
+    """Resolve action target to an element key; handle LLM naming mismatches (e.g. _field vs _input)."""
+    if not target or not elements:
+        return None
+    if target in elements:
+        return target
+    # Common LLM aliases: actions often use _field / _btn while screens use _input / _button
+    for candidate in (
+        target.replace("_field", "_input"),
+        target.replace("_btn", "_button"),
+        target.replace("_dropdown", "_select"),
+        target.replace("_select", "_dropdown"),
+    ):
+        if candidate in elements:
+            return candidate
+    # Prefix match: e.g. review_payment -> review_payment_button
+    base = target.replace("_field", "").replace("_btn", "").rstrip("_")
+    for key in elements:
+        if key == base or (base and key.startswith(base + "_")):
+            return key
+    return None
 
 
 # =============================================================================
@@ -1493,6 +1642,14 @@ class VerifiedOrchestrator:
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
     
+    async def get_screen_text(self) -> dict:
+        """Fetch current screen text from app (for OCR ground truth). Returns {} on failure."""
+        try:
+            resp = await self.client.get(f"{self.app_url}/screen-text")
+            return resp.json()
+        except Exception:
+            return {}
+    
     async def execute_recovery(self, recovery: str) -> bool:
         print(f"   🔧 Recovery: {recovery}")
         try:
@@ -1529,13 +1686,14 @@ class VerifiedOrchestrator:
     async def execute_verified(self, action: dict, elements: dict) -> bool:
         action_type = action.get('type', '')
         target = action.get('target_element_id') or action.get('element_id')
+        resolved = _resolve_element_key(target, elements) if target else None
         self.stats["total"] += 1
         
         for attempt in range(self.max_retries + 1):
-            # Get coordinates - try element first, fall back to action x,y
+            # Get coordinates - try element first (use resolved for LLM naming mismatches), fall back to action x,y
             x, y = None, None
-            if target and target in elements:
-                elem = elements[target]
+            if resolved and resolved in elements:
+                elem = elements[resolved]
                 x = self.window_offset[0] + elem['centerX']
                 y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
             elif action.get('x') is not None and action.get('y') is not None:
@@ -1552,8 +1710,22 @@ class VerifiedOrchestrator:
                     await asyncio.sleep(0.1)
                     print(f"   ⌨️  Typing at ({x},{y}): {text}")
                 else:
-                    # Type at current cursor position (assumes previous click positioned it)
-                    print(f"   ⌨️  Typing: {text}")
+                    # No coords: focus app then try to click first input-like element
+                    await self.focus_window()
+                    await asyncio.sleep(0.15)
+                    input_like = ('username', 'password', 'input', 'email', 'search', 'field', 'code', 'text')
+                    for eid, elem in elements.items():
+                        if any(k in eid.lower() for k in input_like):
+                            x = self.window_offset[0] + elem['centerX']
+                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                            self.os.move_to(x, y, 0.3)
+                            await asyncio.sleep(0.1)
+                            self.os.click()
+                            await asyncio.sleep(0.1)
+                            print(f"   ⌨️  Typing into {eid!r}: {text}")
+                            break
+                    else:
+                        print(f"   ⌨️  Typing: {text}")
                 self.os.type_text(str(text))
                 self.os.press_key('tab')
                 await asyncio.sleep(0.3 / self.speed)
@@ -1659,8 +1831,8 @@ class VerifiedOrchestrator:
             
             for i, screen in enumerate(screens):
                 screen_num += 1
-                screen_id = screen['id']
-                screen_name = screen.get('name', screen_id)
+                screen_id = _screen_id(screen)
+                screen_name = _screen_name(screen)
                 print(f"\\n📺 Screen {screen_num}/{total_screens}: {screen_name}")
                 
                 state = await self.get_elements()
@@ -1669,6 +1841,7 @@ class VerifiedOrchestrator:
                     await asyncio.sleep(0.2)
                     state = await self.get_elements()
                 
+                ground_truth_text = await self.get_screen_text()
                 self.session_log.append({
                     "timestamp": datetime.now().isoformat(),
                     "event": "screen",
@@ -1676,14 +1849,16 @@ class VerifiedOrchestrator:
                     "screen_name": screen_name,
                     "iteration": iteration + 1,
                     "screen_index": i + 1,
+                    "ground_truth_text": ground_truth_text,
                 })
                 
                 elements = state.get('elements', {})
-                screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
+                screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
                 for action in screen_actions:
                     success = await self.execute_verified(action, elements)
                     target = action.get('target_element_id') or action.get('element_id')
+                    ground_truth_text = await self.get_screen_text()
                     self.session_log.append({
                         "timestamp": datetime.now().isoformat(),
                         "event": "action",
@@ -1694,6 +1869,7 @@ class VerifiedOrchestrator:
                         "success": success,
                         "iteration": iteration + 1,
                         "screen_index": i + 1,
+                        "ground_truth_text": ground_truth_text,
                     })
                     
                     # Maybe do a distraction after action
@@ -1707,6 +1883,7 @@ class VerifiedOrchestrator:
                     for elem_id, elem in elements.items():
                         if 'btn' in elem_id or 'button' in elem_id:
                             success = await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
+                            ground_truth_text = await self.get_screen_text()
                             self.session_log.append({
                                 "timestamp": datetime.now().isoformat(),
                                 "event": "action",
@@ -1717,6 +1894,7 @@ class VerifiedOrchestrator:
                                 "success": success,
                                 "iteration": iteration + 1,
                                 "screen_index": i + 1,
+                                "ground_truth_text": ground_truth_text,
                             })
                             break
                 
@@ -1853,6 +2031,14 @@ class SimplePlayer:
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
     
+    async def get_screen_text(self) -> dict:
+        """Fetch current screen text from app (for OCR ground truth). Returns {} on failure."""
+        try:
+            resp = await self.client.get(f"{self.app_url}/screen-text")
+            return resp.json()
+        except Exception:
+            return {}
+    
     def _save_session_log(self) -> Optional[str]:
         """Write session log to JSON. Returns path or None."""
         if not self.session_log:
@@ -1897,8 +2083,8 @@ class SimplePlayer:
             
             for i, screen in enumerate(screens):
                 screen_num += 1
-                screen_id = screen['id']
-                screen_name = screen.get('name', screen_id)
+                screen_id = _screen_id(screen)
+                screen_name = _screen_name(screen)
                 print(f"\\n📺 Screen {screen_num}/{total_screens}: {screen_name}")
                 
                 state = await self.get_elements()
@@ -1906,6 +2092,7 @@ class SimplePlayer:
                     await self.navigate_to(screen_id)
                     state = await self.get_elements()
                 
+                ground_truth_text = await self.get_screen_text()
                 self.session_log.append({
                     "timestamp": datetime.now().isoformat(),
                     "event": "screen",
@@ -1913,20 +2100,22 @@ class SimplePlayer:
                     "screen_name": screen_name,
                     "iteration": iteration + 1,
                     "screen_index": i + 1,
+                    "ground_truth_text": ground_truth_text,
                 })
                 
                 elements = state.get('elements', {})
-                screen_actions = [a for a in actions if a.get('screen_id') == screen_id]
+                screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
                 for action in screen_actions:
                     action_type = action.get('type', '')
                     target = action.get('target_element_id') or action.get('element_id')
+                    resolved = _resolve_element_key(target, elements) if target else None
                     x, y = None, None
                     action_success = True
                     
-                    # Try to get coordinates from element first
-                    if target and target in elements:
-                        elem = elements[target]
+                    # Try to get coordinates from element first (use resolved key for LLM naming mismatches)
+                    if resolved and resolved in elements:
+                        elem = elements[resolved]
                         x = self.window_offset[0] + elem['centerX']
                         y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                     # Fall back to x,y coordinates from action itself
@@ -1943,8 +2132,21 @@ class SimplePlayer:
                             await asyncio.sleep(0.1)
                             print(f"   ⌨️  Typing at ({x},{y}): {text}")
                         else:
-                            # Type at current cursor position (assumes previous click positioned it)
-                            print(f"   ⌨️  Typing: {text}")
+                            # No coords: focus app then try to click first input-like element so text goes into the app
+                            await self.focus_window()
+                            await asyncio.sleep(0.15)
+                            input_like = ('username', 'password', 'input', 'email', 'search', 'field', 'code', 'text')
+                            for eid, elem in elements.items():
+                                if any(k in eid.lower() for k in input_like):
+                                    x = self.window_offset[0] + elem['centerX']
+                                    y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                                    self.os.move_to(x, y, 0.3)
+                                    self.os.click()
+                                    await asyncio.sleep(0.1)
+                                    print(f"   ⌨️  Typing into {eid!r}: {text}")
+                                    break
+                            else:
+                                print(f"   ⌨️  Typing: {text}")
                         self.os.type_text(str(text))
                         self.os.press_key('tab')
                         await asyncio.sleep(0.3 / self.speed)
@@ -1980,6 +2182,7 @@ class SimplePlayer:
                     else:
                         print(f"   ⚠️  Skipping action (no coordinates): {action_type}")
                         action_success = False
+                    ground_truth_text = await self.get_screen_text()
                     self.session_log.append({
                         "timestamp": datetime.now().isoformat(),
                         "event": "action",
@@ -1990,6 +2193,7 @@ class SimplePlayer:
                         "success": action_success,
                         "iteration": iteration + 1,
                         "screen_index": i + 1,
+                        "ground_truth_text": ground_truth_text,
                     })
                 
                 if not screen_actions:
@@ -1999,6 +2203,7 @@ class SimplePlayer:
                             y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                             self.os.move_to(x, y, 0.3)
                             self.os.click()
+                            ground_truth_text = await self.get_screen_text()
                             self.session_log.append({
                                 "timestamp": datetime.now().isoformat(),
                                 "event": "action",
@@ -2009,6 +2214,7 @@ class SimplePlayer:
                                 "success": True,
                                 "iteration": iteration + 1,
                                 "screen_index": i + 1,
+                                "ground_truth_text": ground_truth_text,
                             })
                             break
                 
