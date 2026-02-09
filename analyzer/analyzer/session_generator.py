@@ -16,10 +16,119 @@ import uuid
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 import logging
 
+from pydantic import BaseModel, Field
+
+from pydantic_ai import Agent
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.providers.google import GoogleProvider
+
 logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Pydantic models for LLM structured output (Gemini response_json_schema)
+# =============================================================================
+
+class LLMElement(BaseModel):
+    id: str = Field(description="Unique, descriptive element ID like 'customer_name' or 'save_btn'")
+    type: Literal[
+        "text", "password", "email", "number", "date", "select", "button",
+        "checkbox", "label", "link", "icon", "image", "status", "menu",
+        "datagrid", "data_tile", "data_grid", "status_indicator"
+    ] = Field(description="UI element type")
+    label: str = Field(description="Human-readable label")
+    placeholder: Optional[str] = None
+    options: Optional[List[str]] = None
+    value: Optional[str] = None
+
+
+class LLMScreen(BaseModel):
+    id: str = Field(description="Unique screen ID like 'login_screen' or 'invoice_list'")
+    name: str = Field(description="Human-readable screen name")
+    description: Optional[str] = None
+    elements: List[LLMElement] = Field(min_length=1)
+    is_error_screen: Optional[bool] = None
+
+
+class LLMScreenList(BaseModel):
+    screens: List[LLMScreen]
+
+
+class LLMAction(BaseModel):
+    type: Literal["click", "type", "select", "navigate", "wait", "scroll"]
+    screen_id: str = Field(description="ID of the screen that contains the target element")
+    element_id: Optional[str] = Field(default=None, description="ID of the element to interact with")
+    target_screen_id: Optional[str] = Field(default=None, description="For navigate: destination screen ID")
+    value: Optional[str] = None
+    duration: Optional[int] = None
+
+
+class LLMActionList(BaseModel):
+    actions: List[LLMAction]
+
+
+class LLMCategory(BaseModel):
+    name: str
+    screen_count: int
+    examples: List[str]
+
+
+class LLMCategoryList(BaseModel):
+    categories: List[LLMCategory]
+
+
+# =============================================================================
+# Action reference validation (used after LLMActionList is returned by the agent)
+# =============================================================================
+
+def _check_action_references(actions: list, screens: list[dict]) -> list[str]:
+    """Check that action element_ids and screen_ids reference valid targets."""
+    screen_elements: dict[str, set[str]] = {}
+    valid_screen_ids: set[str] = set()
+    for s in screens:
+        sid = s.get("id") or s.get("screen_id") or ""
+        if sid:
+            valid_screen_ids.add(sid)
+            screen_elements[sid] = {
+                e.get("id") or e.get("element_id") or ""
+                for e in s.get("elements", [])
+            } - {""}
+
+    errors: list[str] = []
+    for i, action in enumerate(actions):
+        a_type = action.type if hasattr(action, "type") else action.get("type", "?")
+        a_screen = action.screen_id if hasattr(action, "screen_id") else action.get("screen_id")
+        a_elem = action.element_id if hasattr(action, "element_id") else action.get("element_id")
+        a_target = (
+            action.target_screen_id if hasattr(action, "target_screen_id")
+            else action.get("target_screen_id")
+        )
+
+        if a_screen and a_screen not in valid_screen_ids:
+            errors.append(
+                f"Action {i} ({a_type}): screen_id '{a_screen}' doesn't exist. "
+                f"Valid: {', '.join(sorted(valid_screen_ids))}"
+            )
+            continue
+
+        if a_elem and a_screen:
+            avail = screen_elements.get(a_screen, set())
+            if a_elem not in avail:
+                errors.append(
+                    f"Action {i} ({a_type}): element_id '{a_elem}' not on "
+                    f"screen '{a_screen}'. Available: {', '.join(sorted(avail))}"
+                )
+
+        if a_type == "navigate" and a_target and a_target not in valid_screen_ids:
+            errors.append(
+                f"Action {i} (navigate): target_screen_id '{a_target}' "
+                f"doesn't exist. Valid: {', '.join(sorted(valid_screen_ids))}"
+            )
+
+    return errors
 
 
 # =============================================================================
@@ -51,12 +160,20 @@ class LLMDataGenerator:
             self._httpx = httpx.AsyncClient(timeout=30.0)
         return self._httpx
     
-    async def _call_gemini(self, prompt: str) -> str:
-        """Make a call to Gemini API."""
+    async def _call_gemini(self, prompt: str, response_schema: Optional[Dict[str, Any]] = None) -> str:
+        """Make a call to Gemini API. If response_schema is provided, use structured JSON output."""
         if not self.api_key:
             raise ValueError("No Gemini API key configured")
         
         client = await self._get_client()
+        
+        config: Dict[str, Any] = {
+            "temperature": 0.9,
+            "maxOutputTokens": 4096
+        }
+        if response_schema:
+            config["responseMimeType"] = "application/json"
+            config["responseJsonSchema"] = response_schema
         
         response = await client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent",
@@ -66,10 +183,7 @@ class LLMDataGenerator:
             },
             json={
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.9,
-                    "maxOutputTokens": 2048
-                }
+                "generationConfig": config
             }
         )
         
@@ -656,6 +770,54 @@ class PromptWorkflowGenerator:
         self.llm = llm_generator
         self._llm_data: Optional[Dict[str, List[str]]] = None
         self._data_indices: Dict[str, int] = {}
+
+        # pydantic-ai agents for validated LLM structured output
+        self._categories_agent: Optional[Agent] = None
+        self._screens_agent: Optional[Agent] = None
+        self._actions_agent: Optional[Agent] = None
+
+        if llm_generator and llm_generator.api_key:
+            self._init_agents(llm_generator.api_key, llm_generator.model)
+    
+    def _init_agents(self, api_key: str, model_name: str):
+        """Create pydantic-ai agents for structured LLM output with validation."""
+        provider = GoogleProvider(api_key=api_key)
+        model = GoogleModel(model_name, provider=provider)
+
+        try:
+            self._categories_agent = Agent(
+                model,
+                output_type=LLMCategoryList,
+                retries=2,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to initialise categories agent: {e}")
+            self._categories_agent = None
+
+        try:
+            self._screens_agent = Agent(
+                model,
+                output_type=LLMScreenList,
+                retries=2,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to initialise screens agent: {e}")
+            self._screens_agent = None
+
+        try:
+            self._actions_agent = Agent(
+                model,
+                output_type=LLMActionList,
+                retries=3,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to initialise actions agent: {e}")
+            self._actions_agent = None
+
+        if self._categories_agent or self._screens_agent or self._actions_agent:
+            logger.info("pydantic-ai agents initialised for structured LLM output")
+        else:
+            logger.warning("All pydantic-ai agents failed to initialise; structured validation disabled")
     
     async def generate(
         self,
@@ -866,15 +1028,14 @@ Include categories for:
 - Help and support
 - Confirmations and modals
 
-Return ONLY the JSON array:"""
+Return your answer as a list of category objects."""
 
         try:
-            response = await self.llm._call_gemini(plan_prompt)
-            json_start = response.find("[")
-            json_end = response.rfind("]") + 1
-            
-            if json_start >= 0 and json_end > json_start:
-                return json.loads(response[json_start:json_end])
+            result = await self._categories_agent.run(
+                plan_prompt,
+                model_settings={'temperature': 0.9, 'max_tokens': 4096},
+            )
+            return [c.model_dump() for c in result.output.categories]
         except Exception as e:
             logger.warning(f"Failed to plan categories: {e}")
         
@@ -928,20 +1089,18 @@ Return ONLY a JSON array of screens:
   }}
 ]
 
-Generate {category.get('screen_count', 4)} detailed screens:"""
+Generate {category.get('screen_count', 4)} detailed screens."""
 
         try:
-            response = await self.llm._call_gemini(category_prompt)
-            json_start = response.find("[")
-            json_end = response.rfind("]") + 1
-            
-            if json_start >= 0 and json_end > json_start:
-                screens = json.loads(response[json_start:json_end])
-                # Ensure unique IDs
-                for screen in screens:
-                    if not screen.get("id"):
-                        screen["id"] = f"screen_{uuid.uuid4().hex[:6]}"
-                return screens
+            result = await self._screens_agent.run(
+                category_prompt,
+                model_settings={'temperature': 0.9, 'max_tokens': 4096},
+            )
+            screens = [s.model_dump() for s in result.output.screens]
+            for screen in screens:
+                if not screen.get("id"):
+                    screen["id"] = f"screen_{uuid.uuid4().hex[:6]}"
+            return screens
         except Exception as e:
             logger.warning(f"Failed to generate screens for {category['name']}: {e}")
         
@@ -974,30 +1133,14 @@ CRITICAL: Every element MUST have a REAL, DESCRIPTIVE label.
 NEVER use generic names like "field_1", "field_12", "input_3", etc.
 ALWAYS use meaningful labels like "Search Query", "Export Format", "Date Range", etc.
 
-Generate 8-12 MORE unique screens that would realistically exist:
-
-Return ONLY a JSON array:
-[
-  {{
-    "id": "advanced_search",
-    "name": "Advanced Search",
-    "description": "Search with multiple filters",
-    "elements": [
-      {{"id": "search_query", "type": "text", "label": "Search Query"}},
-      {{"id": "date_from", "type": "date", "label": "From Date"}},
-      {{"id": "date_to", "type": "date", "label": "To Date"}},
-      {{"id": "search_btn", "type": "button", "label": "Search"}}
-    ]
-  }}
-]"""
+Generate 8-12 MORE unique screens that would realistically exist."""
 
         try:
-            response = await self.llm._call_gemini(expand_prompt)
-            json_start = response.find("[")
-            json_end = response.rfind("]") + 1
-            
-            if json_start >= 0 and json_end > json_start:
-                return json.loads(response[json_start:json_end])
+            result = await self._screens_agent.run(
+                expand_prompt,
+                model_settings={'temperature': 0.9, 'max_tokens': 4096},
+            )
+            return [s.model_dump() for s in result.output.screens]
         except Exception as e:
             logger.warning(f"Failed to generate additional screens: {e}")
         
@@ -1047,21 +1190,19 @@ Return ONLY a JSON array:
 ]
 
 Make error messages SPECIFIC to the application context ({prompt}).
-Generate 3-5 error screens:"""
+Generate 3-5 error screens."""
 
         try:
-            response = await self.llm._call_gemini(error_prompt)
-            json_start = response.find("[")
-            json_end = response.rfind("]") + 1
-            
-            if json_start >= 0 and json_end > json_start:
-                screens = json.loads(response[json_start:json_end])
-                # Mark all as error screens
-                for screen in screens:
-                    screen["is_error_screen"] = True
-                    if not screen.get("id"):
-                        screen["id"] = f"error_{uuid.uuid4().hex[:6]}"
-                return screens
+            result = await self._screens_agent.run(
+                error_prompt,
+                model_settings={'temperature': 0.9, 'max_tokens': 4096},
+            )
+            screens = [s.model_dump() for s in result.output.screens]
+            for screen in screens:
+                screen["is_error_screen"] = True
+                if not screen.get("id"):
+                    screen["id"] = f"error_{uuid.uuid4().hex[:6]}"
+            return screens
         except Exception as e:
             logger.warning(f"Failed to generate error screens: {e}")
         
@@ -1153,12 +1294,19 @@ Generate 3-5 error screens:"""
         
         screen_summary = []
         for s in normal_screens:
-            elems = [f"{e.get('id')}({e.get('type')})" for e in s.get("elements", [])[:12]]
-            screen_summary.append(f"- {s.get('id')}: {s.get('name')}\n  Elements: {', '.join(elems)}")
+            sid = s.get("id") or s.get("screen_id")
+            sname = s.get("name") or s.get("screen_name")
+            elems = [
+                f"{e.get('id') or e.get('element_id') or '?'}({e.get('type') or e.get('element_type') or '?'})"
+                for e in s.get("elements", [])[:12]
+            ]
+            screen_summary.append(f"- {sid}: {sname}\n  Elements: {', '.join(elems)}")
         
         error_summary = []
         for s in error_screens:
-            error_summary.append(f"- {s.get('id')}: {s.get('name')}")
+            sid = s.get("id") or s.get("screen_id")
+            sname = s.get("name") or s.get("screen_name")
+            error_summary.append(f"- {sid}: {sname}")
         
         actions_prompt = f"""Generate user actions for these screens in an enterprise application:
 
@@ -1187,26 +1335,46 @@ Return ONLY a JSON array:
 ]
 
 Action types: click, type, select, navigate, wait, scroll
-ALWAYS include screen_id for each action."""
+ALWAYS include screen_id for each action.
+CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only use element IDs and screen IDs from the SCREENS list above."""
 
-        try:
-            response = await self.llm._call_gemini(actions_prompt)
-            json_start = response.find("[")
-            json_end = response.rfind("]") + 1
-            
-            if json_start >= 0 and json_end > json_start:
-                actions = json.loads(response[json_start:json_end])
-                
-                # Post-process actions
+        screens_deps = normal_screens + error_screens
+        max_validation_retries = 2  # initial run + one retry with error feedback
+
+        for attempt in range(max_validation_retries):
+            try:
+                if not self._actions_agent:
+                    break
+                result = await self._actions_agent.run(
+                    actions_prompt,
+                    deps={"screens": screens_deps},
+                    model_settings={'temperature': 0.9, 'max_tokens': 4096},
+                )
+                action_list = result.output  # LLMActionList
+                actions_pydantic = action_list.actions
+                errors = _check_action_references(actions_pydantic, screens_deps)
+                if errors:
+                    if attempt < max_validation_retries - 1:
+                        actions_prompt += (
+                            "\n\nPREVIOUS RESPONSE HAD ERRORS - fix and try again:\n"
+                            + "\n".join(errors)
+                        )
+                        continue
+                    logger.warning(
+                        "Action reference validation failed after retry; using fallback. Errors: %s",
+                        errors[:5],
+                    )
+                    break
+                actions = [a.model_dump() for a in actions_pydantic]
                 for action in actions:
-                    if "value" in action and isinstance(action["value"], str):
-                        action["value"] = self._substitute_value(action["value"])
                     action["id"] = f"action_{uuid.uuid4().hex[:6]}"
-                
+                    if action.get("value") and isinstance(action["value"], str):
+                        action["value"] = self._substitute_value(action["value"])
                 return actions
-        except Exception as e:
-            logger.warning(f"Failed to generate actions for batch: {e}")
-        
+            except Exception as e:
+                logger.warning(f"Failed to generate actions for batch: {e}")
+                break
+
         # Fallback
         return self._generate_basic_actions(screens)
     
@@ -1357,10 +1525,8 @@ ALWAYS include screen_id for each action."""
     
     def _assign_screen_ids(self, workflow: dict) -> dict:
         """
-        Post-process LLM workflow to assign screen_id to actions.
-        
-        LLM-generated workflows often don't include screen_id in actions.
-        This infers screen_id from element_id by matching to screen elements.
+        Post-process LLM workflow: use canonical screen/element keys and overwrite
+        action screen_id from element_to_screen when element_id is known.
         """
         screens = workflow.get("screens", [])
         actions = workflow.get("actions", [])
@@ -1368,41 +1534,38 @@ ALWAYS include screen_id for each action."""
         if not screens or not actions:
             return workflow
         
-        # Build element_id -> screen_id mapping
-        element_to_screen = {}
-        for screen in screens:
-            screen_id = screen.get("id")
-            for elem in screen.get("elements", []):
-                elem_id = elem.get("id")
-                if elem_id:
-                    element_to_screen[elem_id] = screen_id
+        # Canonical screen id per screen
+        def screen_id(s: dict) -> str:
+            return s.get("id") or s.get("screen_id") or ""
         
-        # Assign screen_id to each action
-        current_screen_id = screens[0].get("id") if screens else None
+        def elem_id(e: dict) -> str:
+            return e.get("id") or e.get("element_id") or ""
+        
+        valid_screen_ids = {screen_id(s) for s in screens if screen_id(s)}
+        element_to_screen: Dict[str, str] = {}
+        for screen in screens:
+            sid = screen_id(screen)
+            if not sid:
+                continue
+            for elem in screen.get("elements", []):
+                eid = elem_id(elem)
+                if eid:
+                    element_to_screen[eid] = sid
+        
+        current_screen_id = screen_id(screens[0]) if screens else None
         
         for action in actions:
-            if action.get("screen_id"):
-                # Already has screen_id, update current
+            eid = action.get("element_id") or action.get("target_element_id")
+            # Overwrite screen_id from element map when we know which screen has this element
+            if eid and eid in element_to_screen:
+                action["screen_id"] = element_to_screen[eid]
                 current_screen_id = action["screen_id"]
                 continue
-            
-            element_id = action.get("element_id") or action.get("target_element_id")
-            
-            if element_id:
-                # Check if element_id matches a screen (navigation action)
-                if any(s.get("id") == element_id for s in screens):
-                    current_screen_id = element_id
-                    action["screen_id"] = current_screen_id
-                # Check if element belongs to a specific screen
-                elif element_id in element_to_screen:
-                    current_screen_id = element_to_screen[element_id]
-                    action["screen_id"] = current_screen_id
-                else:
-                    # Unknown element, use current screen
-                    action["screen_id"] = current_screen_id
+            # No element or unknown element: keep or set from current
+            if action.get("screen_id") and action["screen_id"] in valid_screen_ids:
+                current_screen_id = action["screen_id"]
             else:
-                # No element_id, use current screen
-                action["screen_id"] = current_screen_id
+                action["screen_id"] = current_screen_id or (screen_id(screens[0]) if screens else "")
         
         workflow["actions"] = actions
         return workflow
