@@ -631,6 +631,7 @@ function renderScreen(screenId) {{
     if (next) {{ btn.classList.add('clicked'); setTimeout(() => renderScreen(next), 200); }}
   }}));
   
+  window.scrollTo(0, 0);
   ipcRenderer.send('screen-changed', screenId);
   const first = document.querySelector('input, select, button');
   if (first) first.focus();
@@ -665,7 +666,7 @@ function getAllElementBounds() {{
   }});
   // Include title bar height for resolution-independent clicking
   const titleBarHeight = window.outerHeight - window.innerHeight;
-  return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY, titleBarHeight }}, elements }};
+  return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY, titleBarHeight, innerWidth: window.innerWidth, innerHeight: window.innerHeight }}, elements }};
 }}
 
 function getScreenText() {{
@@ -1569,6 +1570,8 @@ class VerifiedOrchestrator:
         self.client = httpx.AsyncClient(timeout=10.0)
         self.window_offset = (0, 0)
         self.title_bar_height = 28  # Default, will be updated from app
+        self.viewport_width = 1200   # Default, will be updated from app
+        self.viewport_height = 800   # Default, will be updated from app
         
         # Distraction agent
         self.distractor = None
@@ -1609,15 +1612,58 @@ class VerifiedOrchestrator:
     async def get_elements(self) -> dict:
         resp = await self.client.get(f"{self.app_url}/elements")
         data = resp.json()
-        # Update window offset and title bar height (resolution-independent)
+        # Update window offset, title bar height, and viewport size
         if data.get('window'):
             self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
             self.title_bar_height = data['window'].get('titleBarHeight', 28)
+            self.viewport_width = data['window'].get('innerWidth', self.viewport_width)
+            self.viewport_height = data['window'].get('innerHeight', self.viewport_height)
         return data
     
     async def navigate_to(self, screen_id: str):
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
+    
+    async def ensure_element_visible(self, element_id: str, elements: dict) -> dict:
+        """Scroll with the mouse wheel until the target element is within the visible viewport.
+        
+        The safe zone excludes the fixed control panel at the bottom (~60px).
+        Log panel starts hidden so we only reserve space for the control bar.
+        Returns the refreshed elements dict after any scrolling.
+        """
+        PANEL_RESERVED = 60  # control panel (~52px) + small margin
+        safe_bottom = self.viewport_height - PANEL_RESERVED
+        max_scrolls = 10
+        for scroll_num in range(max_scrolls):
+            elem = elements.get(element_id)
+            if not elem:
+                return elements
+            cy = elem['centerY']
+            # Element is within the safe clickable area — no scroll needed
+            if 0 <= cy <= safe_bottom:
+                return elements
+            # Move mouse to center of app, then scroll
+            center_x = self.window_offset[0] + self.viewport_width // 2
+            center_y = self.window_offset[1] + self.viewport_height // 2 + self.title_bar_height
+            self.os.move_to(center_x, center_y, 0.15)
+            direction = 'down' if cy > safe_bottom else 'up'
+            scroll_amount = -3 if direction == 'down' else 3
+            pyautogui.scroll(scroll_amount)
+            print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom})")
+            self.session_log.append({
+                "timestamp": datetime.now().isoformat(),
+                "event": "scroll",
+                "direction": direction,
+                "target_element": element_id,
+                "element_cy": cy,
+                "safe_bottom": safe_bottom,
+                "scroll_iteration": scroll_num + 1,
+            })
+            await asyncio.sleep(0.2)
+            # Re-query bounds after scrolling
+            state = await self.get_elements()
+            elements = state.get('elements', {})
+        return elements
     
     async def get_screen_text(self) -> dict:
         """Fetch current screen text from app (for OCR ground truth). Returns {} on failure."""
@@ -1666,12 +1712,14 @@ class VerifiedOrchestrator:
         self.stats["total"] += 1
         
         for attempt in range(self.max_retries + 1):
-            # Get coordinates - try element first, fall back to action x,y
+            # Ensure target is scrolled into the visible viewport, then resolve coords
             x, y = None, None
             if target and target in elements:
-                elem = elements[target]
-                x = self.window_offset[0] + elem['centerX']
-                y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                elements = await self.ensure_element_visible(target, elements)
+                if target in elements:
+                    elem = elements[target]
+                    x = self.window_offset[0] + elem['centerX']
+                    y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
             elif action.get('x') is not None and action.get('y') is not None:
                 x = self.window_offset[0] + action['x']
                 y = self.window_offset[1] + action['y'] + self.title_bar_height
@@ -1706,12 +1754,15 @@ class VerifiedOrchestrator:
                     await asyncio.sleep(0.1)
                     print(f"   ⌨️  Typing at ({x},{y}): {text}")
                 else:
-                    # No coords: focus app then try to click first input-like element
+                    # No coords: focus app, scroll input into view & click it
                     await self.focus_window()
                     await asyncio.sleep(0.15)
                     input_like = ('username', 'password', 'input', 'email', 'search', 'field', 'code', 'text')
                     for eid, elem in elements.items():
                         if any(k in eid.lower() for k in input_like):
+                            elements = await self.ensure_element_visible(eid, elements)
+                            if eid in elements:
+                                elem = elements[eid]
                             x = self.window_offset[0] + elem['centerX']
                             y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                             self.os.move_to(x, y, 0.3)
@@ -1978,6 +2029,8 @@ class SimplePlayer:
         self.client = httpx.AsyncClient(timeout=10.0)
         self.window_offset = (0, 0)
         self.title_bar_height = 28  # Default, will be updated from app
+        self.viewport_width = 1200   # Default, will be updated from app
+        self.viewport_height = 800   # Default, will be updated from app
         self.session_log = []
         self.session_start = datetime.now().isoformat()
         import tempfile
@@ -2017,15 +2070,58 @@ class SimplePlayer:
     async def get_elements(self) -> dict:
         resp = await self.client.get(f"{self.app_url}/elements")
         data = resp.json()
-        # Update window offset and title bar height (resolution-independent)
+        # Update window offset, title bar height, and viewport size
         if data.get('window'):
             self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
             self.title_bar_height = data['window'].get('titleBarHeight', 28)
+            self.viewport_width = data['window'].get('innerWidth', self.viewport_width)
+            self.viewport_height = data['window'].get('innerHeight', self.viewport_height)
         return data
     
     async def navigate_to(self, screen_id: str):
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
+    
+    async def ensure_element_visible(self, element_id: str, elements: dict) -> dict:
+        """Scroll with the mouse wheel until the target element is within the visible viewport.
+        
+        The safe zone excludes the fixed control panel at the bottom (~60px).
+        Log panel starts hidden so we only reserve space for the control bar.
+        Returns the refreshed elements dict after any scrolling.
+        """
+        PANEL_RESERVED = 60  # control panel (~52px) + small margin
+        safe_bottom = self.viewport_height - PANEL_RESERVED
+        max_scrolls = 10
+        for scroll_num in range(max_scrolls):
+            elem = elements.get(element_id)
+            if not elem:
+                return elements
+            cy = elem['centerY']
+            # Element is within the safe clickable area — no scroll needed
+            if 0 <= cy <= safe_bottom:
+                return elements
+            # Move mouse to center of app, then scroll
+            center_x = self.window_offset[0] + self.viewport_width // 2
+            center_y = self.window_offset[1] + self.viewport_height // 2 + self.title_bar_height
+            self.os.move_to(center_x, center_y, 0.15)
+            direction = 'down' if cy > safe_bottom else 'up'
+            scroll_amount = -3 if direction == 'down' else 3
+            pyautogui.scroll(scroll_amount)
+            print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom})")
+            self.session_log.append({
+                "timestamp": datetime.now().isoformat(),
+                "event": "scroll",
+                "direction": direction,
+                "target_element": element_id,
+                "element_cy": cy,
+                "safe_bottom": safe_bottom,
+                "scroll_iteration": scroll_num + 1,
+            })
+            await asyncio.sleep(0.2)
+            # Re-query bounds after scrolling
+            state = await self.get_elements()
+            elements = state.get('elements', {})
+        return elements
     
     async def get_screen_text(self) -> dict:
         """Fetch current screen text from app (for OCR ground truth). Returns {} on failure."""
@@ -2108,11 +2204,13 @@ class SimplePlayer:
                     x, y = None, None
                     action_success = True
                     
-                    # Try to get coordinates from element first
+                    # Ensure target is scrolled into the visible viewport, then resolve coords
                     if target and target in elements:
-                        elem = elements[target]
-                        x = self.window_offset[0] + elem['centerX']
-                        y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                        elements = await self.ensure_element_visible(target, elements)
+                        if target in elements:
+                            elem = elements[target]
+                            x = self.window_offset[0] + elem['centerX']
+                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                     # Fall back to x,y coordinates from action itself
                     elif action.get('x') is not None and action.get('y') is not None:
                         x = self.window_offset[0] + action['x']
@@ -2144,12 +2242,15 @@ class SimplePlayer:
                             await asyncio.sleep(0.1)
                             print(f"   ⌨️  Typing at ({x},{y}): {text}")
                         else:
-                            # No coords: focus app then try to click first input-like element so text goes into the app
+                            # No coords: focus app, scroll input into view & click it
                             await self.focus_window()
                             await asyncio.sleep(0.15)
                             input_like = ('username', 'password', 'input', 'email', 'search', 'field', 'code', 'text')
                             for eid, elem in elements.items():
                                 if any(k in eid.lower() for k in input_like):
+                                    elements = await self.ensure_element_visible(eid, elements)
+                                    if eid in elements:
+                                        elem = elements[eid]
                                     x = self.window_offset[0] + elem['centerX']
                                     y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                                     self.os.move_to(x, y, 0.3)
@@ -2210,7 +2311,11 @@ class SimplePlayer:
                 
                 if not screen_actions:
                     for elem_id, elem in elements.items():
-                        if 'btn' in elem_id:
+                        if 'btn' in elem_id or 'button' in elem_id:
+                            # Scroll element into view with mouse wheel
+                            elements = await self.ensure_element_visible(elem_id, elements)
+                            if elem_id in elements:
+                                elem = elements[elem_id]
                             x = self.window_offset[0] + elem['centerX']
                             y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                             self.os.move_to(x, y, 0.3)

@@ -21,7 +21,7 @@ import logging
 
 from pydantic import BaseModel, Field
 
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google import GoogleProvider
 
@@ -81,7 +81,7 @@ class LLMCategoryList(BaseModel):
 
 
 # =============================================================================
-# pydantic-ai output function: validated action generation
+# Action reference validation (used after LLMActionList is returned by the agent)
 # =============================================================================
 
 def _check_action_references(actions: list, screens: list[dict]) -> list[str]:
@@ -129,22 +129,6 @@ def _check_action_references(actions: list, screens: list[dict]) -> list[str]:
             )
 
     return errors
-
-
-def _validate_actions_output(ctx: RunContext[dict], actions: list[LLMAction]) -> list[dict]:
-    """Return validated user actions for the workflow screens.
-
-    Each action's element_id must exist on its screen_id, and all
-    screen_id / target_screen_id values must reference real screens.
-    """
-    screens = ctx.deps["screens"]
-    errors = _check_action_references(actions, screens)
-    if errors:
-        raise ModelRetry(
-            "Some actions reference invalid screen_id or element_id values. "
-            "Fix these errors and regenerate:\n" + "\n".join(errors)
-        )
-    return [a.model_dump() for a in actions]
 
 
 # =============================================================================
@@ -797,31 +781,43 @@ class PromptWorkflowGenerator:
     
     def _init_agents(self, api_key: str, model_name: str):
         """Create pydantic-ai agents for structured LLM output with validation."""
-        try:
-            provider = GoogleProvider(api_key=api_key)
-            model = GoogleModel(model_name, provider=provider)
+        provider = GoogleProvider(api_key=api_key)
+        model = GoogleModel(model_name, provider=provider)
 
+        try:
             self._categories_agent = Agent(
                 model,
                 output_type=LLMCategoryList,
                 retries=2,
             )
+        except Exception as e:
+            logger.warning(f"Failed to initialise categories agent: {e}")
+            self._categories_agent = None
+
+        try:
             self._screens_agent = Agent(
                 model,
                 output_type=LLMScreenList,
                 retries=2,
             )
+        except Exception as e:
+            logger.warning(f"Failed to initialise screens agent: {e}")
+            self._screens_agent = None
+
+        try:
             self._actions_agent = Agent(
                 model,
-                output_type=_validate_actions_output,
+                output_type=LLMActionList,
                 retries=3,
             )
-            logger.info("pydantic-ai agents initialised for structured LLM output")
         except Exception as e:
-            logger.warning(f"Failed to initialise pydantic-ai agents: {e}")
-            self._categories_agent = None
-            self._screens_agent = None
+            logger.warning(f"Failed to initialise actions agent: {e}")
             self._actions_agent = None
+
+        if self._categories_agent or self._screens_agent or self._actions_agent:
+            logger.info("pydantic-ai agents initialised for structured LLM output")
+        else:
+            logger.warning("All pydantic-ai agents failed to initialise; structured validation disabled")
     
     async def generate(
         self,
@@ -1342,21 +1338,43 @@ Action types: click, type, select, navigate, wait, scroll
 ALWAYS include screen_id for each action.
 CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only use element IDs and screen IDs from the SCREENS list above."""
 
-        try:
-            result = await self._actions_agent.run(
-                actions_prompt,
-                deps={"screens": normal_screens + error_screens},
-                model_settings={'temperature': 0.9, 'max_tokens': 4096},
-            )
-            actions = result.output  # list[dict] from _validate_actions_output
-            for action in actions:
-                action["id"] = f"action_{uuid.uuid4().hex[:6]}"
-                if action.get("value") and isinstance(action["value"], str):
-                    action["value"] = self._substitute_value(action["value"])
-            return actions
-        except Exception as e:
-            logger.warning(f"Failed to generate actions for batch: {e}")
-        
+        screens_deps = normal_screens + error_screens
+        max_validation_retries = 2  # initial run + one retry with error feedback
+
+        for attempt in range(max_validation_retries):
+            try:
+                if not self._actions_agent:
+                    break
+                result = await self._actions_agent.run(
+                    actions_prompt,
+                    deps={"screens": screens_deps},
+                    model_settings={'temperature': 0.9, 'max_tokens': 4096},
+                )
+                action_list = result.output  # LLMActionList
+                actions_pydantic = action_list.actions
+                errors = _check_action_references(actions_pydantic, screens_deps)
+                if errors:
+                    if attempt < max_validation_retries - 1:
+                        actions_prompt += (
+                            "\n\nPREVIOUS RESPONSE HAD ERRORS - fix and try again:\n"
+                            + "\n".join(errors)
+                        )
+                        continue
+                    logger.warning(
+                        "Action reference validation failed after retry; using fallback. Errors: %s",
+                        errors[:5],
+                    )
+                    break
+                actions = [a.model_dump() for a in actions_pydantic]
+                for action in actions:
+                    action["id"] = f"action_{uuid.uuid4().hex[:6]}"
+                    if action.get("value") and isinstance(action["value"], str):
+                        action["value"] = self._substitute_value(action["value"])
+                return actions
+            except Exception as e:
+                logger.warning(f"Failed to generate actions for batch: {e}")
+                break
+
         # Fallback
         return self._generate_basic_actions(screens)
     
