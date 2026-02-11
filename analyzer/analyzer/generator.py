@@ -1708,11 +1708,12 @@ class VerifiedOrchestrator:
             print(f"   ⚠️  Screenshot failed (grant Screen Recording permission): {e}")
             return None
     
-    async def execute_verified(self, action: dict, elements: dict) -> bool:
+    async def execute_verified(self, action: dict, elements: dict) -> tuple[bool, list[dict]]:
         action_type = (action.get('type') or '').lower()
         target = action.get('target_element_id') or action.get('element_id')
         self.stats["total"] += 1
-        
+        events: list[dict] = []
+
         for attempt in range(self.max_retries + 1):
             # Ensure target is scrolled into the visible viewport, then resolve coords
             x, y = None, None
@@ -1729,32 +1730,45 @@ class VerifiedOrchestrator:
             # Handle wait (auto-success, no coordinates needed)
             if action_type == 'wait':
                 duration_ms = action.get('duration') or 1000
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
                 await asyncio.sleep(duration_ms / 1000.0)
                 print(f"   ⏳ Waiting {duration_ms}ms")
                 self.stats["success"] += 1
-                return True
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "wait", "target": target or ""}]
+                return (True, events)
             # Handle navigate (no coordinates needed)
             if action_type == 'navigate':
                 target_sid = action.get('target_screen_id')
                 if target_sid:
+                    ts = datetime.now().isoformat()
+                    gt = await self.get_screen_text()
                     print(f"   🔀 Navigating to {target_sid}")
                     await self.navigate_to(target_sid)
                     await asyncio.sleep(0.3 / self.speed)
                     self.stats["success"] += 1
-                    return True
+                    events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": target_sid}]
+                    return (True, events)
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
                 print(f"   ⚠️  Navigate with no target_screen_id")
                 self.stats["failed"] += 1
-                return False
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": ""}]
+                return (False, events)
             
-            # Handle type actions - can type at current position if no coords
+            # Handle type actions — emit click event + type event when focus click present
             if action_type in ('type', 'input', 'text_input'):
                 text = action.get('value') or action.get('text', 'test')
+                events = []
                 if x is not None and y is not None:
                     self.os.move_to(x, y, 0.3)
                     await asyncio.sleep(0.1)
+                    click_ts = datetime.now().isoformat()
+                    click_gt = await self.get_screen_text()
                     self.os.click()
                     await asyncio.sleep(0.1)
                     print(f"   ⌨️  Typing at ({x},{y}): {text}")
+                    events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": target or "input"})
                 else:
                     # No coords: focus app, scroll input into view & click it
                     await self.focus_window()
@@ -1769,30 +1783,37 @@ class VerifiedOrchestrator:
                             y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                             self.os.move_to(x, y, 0.3)
                             await asyncio.sleep(0.1)
+                            click_ts = datetime.now().isoformat()
+                            click_gt = await self.get_screen_text()
                             self.os.click()
                             await asyncio.sleep(0.1)
                             print(f"   ⌨️  Typing into {eid!r}: {text}")
+                            events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": eid})
                             break
                     else:
                         print(f"   ⌨️  Typing: {text}")
+                # Capture GT right before type_text
+                type_ts = datetime.now().isoformat()
+                type_gt = await self.get_screen_text()
                 self.os.type_text(str(text))
                 self.os.press_key('tab')
                 await asyncio.sleep(0.3 / self.speed)
+                events.append({"timestamp": type_ts, "ground_truth_text": type_gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text})
                 # Verify typing (skip if screenshot fails)
                 screenshot = self.capture(target or 'type')
                 if screenshot is None:
                     print(f"   ✅ Assumed success (no screenshot)")
                     self.stats["success"] += 1
-                    return True
+                    return (True, events)
                 success, confidence, _ = await self.verifier.verify(
                     screenshot, f"Typed '{text[:20]}...'", "Text should be entered"
                 )
                 if success:
                     print(f"   ✅ Verified ({confidence:.0%})")
                     self.stats["success"] += 1
-                    return True
+                    return (True, events)
                 self.stats["failed"] += 1
-                return False
+                return (False, events)
             
             # For non-type actions, coordinates are required
             if x is None or y is None:
@@ -1800,16 +1821,22 @@ class VerifiedOrchestrator:
                 if attempt < self.max_retries:
                     await self.execute_recovery(Recovery.SCROLL_DOWN)
                     continue
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
                 self.stats["failed"] += 1
-                return False
-            
-            # Execute action
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}]
+                return (False, events)
+
+            # Execute action (click / button_click)
             if action_type in ('click', 'button_click'):
                 print(f"   🖱️  Click at ({x}, {y})")
                 self.os.move_to(x, y, 0.3)
                 await asyncio.sleep(0.1)
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
                 self.os.click()
-            
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}]
+
             await asyncio.sleep(0.3 / self.speed)
             
             # Verify (skip if screenshot fails)
@@ -1817,8 +1844,8 @@ class VerifiedOrchestrator:
             if screenshot is None:
                 print(f"   ✅ Assumed success (no screenshot)")
                 self.stats["success"] += 1
-                return True
-            
+                return (True, events)
+
             success, confidence, recovery = await self.verifier.verify(
                 screenshot,
                 f"Performed {action_type} on {target}",
@@ -1828,7 +1855,7 @@ class VerifiedOrchestrator:
             if success:
                 print(f"   ✅ Verified ({confidence:.0%})")
                 self.stats["success"] += 1
-                return True
+                return (True, events)
             else:
                 print(f"   ⚠️  Verification failed")
                 if recovery and recovery != Recovery.SKIP:
@@ -1837,13 +1864,13 @@ class VerifiedOrchestrator:
                 elif recovery == Recovery.SKIP:
                     print(f"   ⏭️  Skipping")
                     self.stats["failed"] += 1
-                    return False
-                
+                    return (False, events)
+
                 if attempt < self.max_retries:
                     print(f"   🔄 Retry {attempt + 1}/{self.max_retries}")
         
         self.stats["failed"] += 1
-        return False
+        return (False, events)
     
     async def play(self):
         screens = self.workflow.get('screens', [])
@@ -1891,21 +1918,23 @@ class VerifiedOrchestrator:
                 screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
                 for action in screen_actions:
-                    success = await self.execute_verified(action, elements)
-                    target = action.get('target_element_id') or action.get('element_id')
-                    ground_truth_text = await self.get_screen_text()
-                    self.session_log.append({
-                        "timestamp": datetime.now().isoformat(),
-                        "event": "action",
-                        "screen_id": screen_id,
-                        "screen_name": screen_name,
-                        "action_type": action.get('type', ''),
-                        "target": target,
-                        "success": success,
-                        "iteration": iteration + 1,
-                        "screen_index": i + 1,
-                        "ground_truth_text": ground_truth_text,
-                    })
+                    success, action_events = await self.execute_verified(action, elements)
+                    for evt in action_events:
+                        entry = {
+                            "timestamp": evt["timestamp"],
+                            "event": "action",
+                            "screen_id": screen_id,
+                            "screen_name": screen_name,
+                            "action_type": evt["action_type"],
+                            "target": evt["target"],
+                            "success": success,
+                            "iteration": iteration + 1,
+                            "screen_index": i + 1,
+                            "ground_truth_text": evt["ground_truth_text"],
+                        }
+                        if "value" in evt:
+                            entry["value"] = evt["value"]
+                        self.session_log.append(entry)
                     
                     # Maybe do a distraction after action
                     if self.distractor and self.distractor.should_distract():
@@ -1917,20 +1946,23 @@ class VerifiedOrchestrator:
                 if not screen_actions:
                     for elem_id, elem in elements.items():
                         if 'btn' in elem_id or 'button' in elem_id:
-                            success = await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
-                            ground_truth_text = await self.get_screen_text()
-                            self.session_log.append({
-                                "timestamp": datetime.now().isoformat(),
-                                "event": "action",
-                                "screen_id": screen_id,
-                                "screen_name": screen_name,
-                                "action_type": "CLICK",
-                                "target": elem_id,
-                                "success": success,
-                                "iteration": iteration + 1,
-                                "screen_index": i + 1,
-                                "ground_truth_text": ground_truth_text,
-                            })
+                            success, action_events = await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
+                            for evt in action_events:
+                                entry = {
+                                    "timestamp": evt["timestamp"],
+                                    "event": "action",
+                                    "screen_id": screen_id,
+                                    "screen_name": screen_name,
+                                    "action_type": evt["action_type"],
+                                    "target": evt["target"],
+                                    "success": success,
+                                    "iteration": iteration + 1,
+                                    "screen_index": i + 1,
+                                    "ground_truth_text": evt["ground_truth_text"],
+                                }
+                                if "value" in evt:
+                                    entry["value"] = evt["value"]
+                                self.session_log.append(entry)
                             break
                 
                 # Maybe distract between screens
@@ -2205,6 +2237,9 @@ class SimplePlayer:
                         x = self.window_offset[0] + action['x']
                         y = self.window_offset[1] + action['y'] + self.title_bar_height
                     
+                    ground_truth_text: dict = {}
+                    action_timestamp: str = ""
+                    action_events: list[dict] | None = None  # set by type branch only
                     # Handle wait (auto-success)
                     if action_type == 'wait':
                         duration_ms = action.get('duration') or 1000
@@ -2222,14 +2257,18 @@ class SimplePlayer:
                         else:
                             print(f"   ⚠️  Navigate with no target_screen_id")
                             action_success = False
-                    # Handle type actions - can type at current position if no coords
+                    # Handle type actions — emit click event + type event when focus click present
                     elif action_type in ('type', 'input', 'text_input'):
                         text = action.get('value') or action.get('text', 'test')
+                        action_events = []
                         if x is not None and y is not None:
                             self.os.move_to(x, y, 0.3)
+                            click_ts = datetime.now().isoformat()
+                            click_gt = await self.get_screen_text()
                             self.os.click()
                             await asyncio.sleep(0.1)
                             print(f"   ⌨️  Typing at ({x},{y}): {text}")
+                            action_events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": target or "input"})
                         else:
                             # No coords: focus app, scroll input into view & click it
                             await self.focus_window()
@@ -2243,15 +2282,22 @@ class SimplePlayer:
                                     x = self.window_offset[0] + elem['centerX']
                                     y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                                     self.os.move_to(x, y, 0.3)
+                                    click_ts = datetime.now().isoformat()
+                                    click_gt = await self.get_screen_text()
                                     self.os.click()
                                     await asyncio.sleep(0.1)
                                     print(f"   ⌨️  Typing into {eid!r}: {text}")
+                                    action_events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": eid})
                                     break
                             else:
                                 print(f"   ⌨️  Typing: {text}")
+                        # Capture GT right before type_text
+                        type_ts = datetime.now().isoformat()
+                        type_gt = await self.get_screen_text()
                         self.os.type_text(str(text))
                         self.os.press_key('tab')
                         await asyncio.sleep(0.3 / self.speed)
+                        action_events.append({"timestamp": type_ts, "ground_truth_text": type_gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text})
                         
                         if self.distractor and self.distractor.should_distract():
                             await self.distractor.perform_distraction()
@@ -2272,19 +2318,37 @@ class SimplePlayer:
                     else:
                         print(f"   ⚠️  Skipping action (no coordinates): {action_type}")
                         action_success = False
-                    ground_truth_text = await self.get_screen_text()
-                    self.session_log.append({
-                        "timestamp": datetime.now().isoformat(),
-                        "event": "action",
-                        "screen_id": screen_id,
-                        "screen_name": screen_name,
-                        "action_type": action.get('type', ''),
-                        "target": target,
-                        "success": action_success,
-                        "iteration": iteration + 1,
-                        "screen_index": i + 1,
-                        "ground_truth_text": ground_truth_text,
-                    })
+                    # Append to session log — type branch uses action_events list, others single entry
+                    if action_events is not None:
+                        for evt in action_events:
+                            entry = {
+                                "timestamp": evt["timestamp"],
+                                "event": "action",
+                                "screen_id": screen_id,
+                                "screen_name": screen_name,
+                                "action_type": evt["action_type"],
+                                "target": evt["target"],
+                                "success": action_success,
+                                "iteration": iteration + 1,
+                                "screen_index": i + 1,
+                                "ground_truth_text": evt["ground_truth_text"],
+                            }
+                            if "value" in evt:
+                                entry["value"] = evt["value"]
+                            self.session_log.append(entry)
+                    else:
+                        self.session_log.append({
+                            "timestamp": action_timestamp,
+                            "event": "action",
+                            "screen_id": screen_id,
+                            "screen_name": screen_name,
+                            "action_type": action.get('type', ''),
+                            "target": target,
+                            "success": action_success,
+                            "iteration": iteration + 1,
+                            "screen_index": i + 1,
+                            "ground_truth_text": ground_truth_text,
+                        })
                 
                 if not screen_actions:
                     for elem_id, elem in elements.items():
