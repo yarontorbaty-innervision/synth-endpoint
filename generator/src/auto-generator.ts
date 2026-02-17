@@ -419,6 +419,8 @@ function renderElement(el) {
     case 'text':
     case 'password':
     case 'email':
+    case 'date':
+    case 'number':
       return \`
         <div class="form-group" data-element-container="\${el.id}">
           <label for="\${el.id}">\${el.label}</label>

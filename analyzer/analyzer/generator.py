@@ -46,34 +46,6 @@ def _humanize_label(element_id: str) -> str:
 
 
 
-def _expand_elements_with_inputs(elements_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """When a label looks like a prompt (e.g. 'Verification Code:') with no following input, add one."""
-    ids = {_element_id(e) for e in elements_list}
-    result: list[dict[str, Any]] = []
-    input_like_types = ("text", "password", "number", "email", "input")
-    for e in elements_list:
-        result.append(e)
-        etype = (_element_type(e) or "").lower()
-        eid = _element_id(e)
-        if etype != "label" or not eid.endswith("_label"):
-            continue
-        base = eid[:-6]  # strip _label
-        input_id = base + "_input"
-        if input_id in ids:
-            continue
-        label_text = e.get("label") or e.get("text") or _humanize_label(base)
-        result.append({
-            "id": input_id,
-            "element_id": input_id,
-            "type": "text",
-            "element_type": "text",
-            "label": label_text,
-            "placeholder": e.get("placeholder") or f"Enter {_humanize_label(base).lower()}",
-        })
-        ids.add(input_id)
-    return result
-
-
 def find_npm() -> Optional[str]:
     """Find npm executable - prefer bundled Node.js version."""
     # Check for bundled Node.js in Synth Studio resources
@@ -642,7 +614,7 @@ function renderElement(el) {{
   const tt = el.tooltip ? ` data-tooltip="${{el.tooltip}}"` : (el.type === 'button' ? ` data-tooltip="Click to ${{el.label}}"` : '');
   const attrs = `id="${{el.id}}" data-element-id="${{el.id}}" tabindex="${{el.tabIndex || 0}}"${{tt}}`;
   switch (el.type) {{
-    case 'text': case 'password': case 'email': case 'number':
+    case 'text': case 'password': case 'email': case 'number': case 'date':
       return `<div class="form-group"><label>${{el.label}}</label><input type="${{el.type}}" ${{attrs}} placeholder="${{el.placeholder || el.label}}"/></div>`;
     case 'select':
       return `<div class="form-group"><label>${{el.label}}</label><select ${{attrs}}><option value="">Select...</option>${{(el.options||[]).map(o => `<option value="${{o}}">${{o}}</option>`).join('')}}</select></div>`;
@@ -652,6 +624,8 @@ function renderElement(el) {{
       return `<div class="form-group"><label>${{el.label}}</label><input type="checkbox" ${{attrs}} /></div>`;
     case 'slider': case 'range':
       return `<div class="form-group"><label>${{el.label}}: <span id="${{el.id}}_val">${{el.value || 50}}</span></label><input type="range" ${{attrs}} min="${{el.min || 0}}" max="${{el.max || 100}}" value="${{el.value || 50}}" oninput="document.getElementById('${{el.id}}_val').textContent=this.value" /></div>`;
+    case 'label':
+      return `<div class="form-group readonly"><label>${{el.label}}</label><span ${{attrs}} class="display-value">${{el.value || ''}}</span></div>`;
     default:
       return `<div class="form-group"><label>${{el.label}}</label><span ${{attrs}}>${{el.value || ''}}</span></div>`;
   }}
@@ -852,8 +826,7 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
     def _build_screens_config(self) -> dict:
         config = {}
         for screen in self.workflow.get("screens", []):
-            raw = screen.get("elements") or self._default_elements(screen)
-            elements = _expand_elements_with_inputs(raw)
+            elements = screen.get("elements") or self._default_elements(screen)
             sid = _screen_id(screen)
             config[sid] = {
                 "title": _screen_name(screen),
@@ -864,6 +837,10 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
                         "label": e.get("label") or e.get("text") or e.get("placeholder") or _humanize_label(_element_id(e)) or f"Field {i+1}",
                         "placeholder": e.get("placeholder"),
                         "options": e.get("options"),
+                        "value": e.get("value"),
+                        "tooltip": e.get("tooltip"),
+                        "min": e.get("min"),
+                        "max": e.get("max"),
                         "tabIndex": i + 1
                     }
                     for i, e in enumerate(elements)
@@ -954,6 +931,18 @@ input[type="range"]::-webkit-slider-thumb {
   box-shadow: 0 1px 4px rgba(0,0,0,0.3);
 }
 input[type="range"]::-webkit-slider-thumb:active { cursor: grabbing; }
+/* Read-only label display values */
+.readonly { display: flex; align-items: baseline; gap: 8px; }
+.display-value {
+  display: inline-block;
+  padding: 8px 12px;
+  background: var(--input-bg, #0d1b2a);
+  border: 1px solid var(--border, #1b3a5c);
+  border-radius: 6px;
+  font-weight: 600;
+  color: var(--accent, #e94560);
+  flex: 1;
+}
 '''
     
     def _get_control_panel_css(self) -> str:

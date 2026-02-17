@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 import logging
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+from typing import Annotated, Union
 
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
@@ -30,19 +31,82 @@ logger = logging.getLogger(__name__)
 
 # =============================================================================
 # Pydantic models for LLM structured output (Gemini response_json_schema)
+#
+# Each element type is its own class with structurally required fields.
+# Pydantic-ai sends the JSON schema to the model and retries with validation
+# errors, so the LLM is forced to produce correctly shaped output.
 # =============================================================================
 
-class LLMElement(BaseModel):
+
+class _ElementBase(BaseModel):
+    """Shared fields for all UI elements."""
     id: str = Field(description="Unique, descriptive element ID like 'customer_name' or 'save_btn'")
-    type: Literal[
-        "text", "password", "email", "number", "date", "select", "button",
-        "checkbox", "label", "link", "icon", "image", "status", "menu",
-        "datagrid", "data_tile", "data_grid", "status_indicator", "slider"
-    ] = Field(description="UI element type")
     label: str = Field(description="Human-readable label")
+    tooltip: Optional[str] = None
+
+
+class InputElement(_ElementBase):
+    """A text-entry field the user types into."""
+    type: Literal["text", "password", "email", "number", "date"]
     placeholder: Optional[str] = None
-    options: Optional[List[str]] = None
+    value: Optional[str] = Field(default=None, description="Pre-filled value, if any")
+
+
+class SelectElement(_ElementBase):
+    """A dropdown the user picks from. Options are required."""
+    type: Literal["select"]
+    options: List[str] = Field(min_length=1, description="Dropdown choices — at least one required")
     value: Optional[str] = None
+
+
+class ButtonElement(_ElementBase):
+    """A clickable action button."""
+    type: Literal["button"]
+
+
+class CheckboxElement(_ElementBase):
+    """A toggleable checkbox."""
+    type: Literal["checkbox"]
+    value: Optional[bool] = None
+
+
+class SliderElement(_ElementBase):
+    """A draggable range slider. min, max, and value are required."""
+    type: Literal["slider"]
+    min: int = Field(default=0, description="Minimum slider value")
+    max: int = Field(default=100, description="Maximum slider value")
+    value: int = Field(default=50, description="Current slider value")
+
+    @field_validator("value")
+    @classmethod
+    def value_in_range(cls, v: int, info) -> int:
+        mn = info.data.get("min", 0)
+        mx = info.data.get("max", 100)
+        return max(mn, min(v, mx))
+
+
+class LabelElement(_ElementBase):
+    """A read-only display field (e.g. on confirmation/summary screens).
+    value is REQUIRED — it is the displayed data."""
+    type: Literal["label"]
+    value: str = Field(description="The displayed value — required for read-only labels")
+
+
+class DisplayElement(_ElementBase):
+    """Other non-interactive display elements."""
+    type: Literal["link", "icon", "image", "status_indicator",
+                   "menu", "datagrid", "data_tile", "data_grid"]
+    value: Optional[str] = None
+    options: Optional[List[str]] = None
+
+
+LLMElement = Annotated[
+    Union[
+        InputElement, SelectElement, ButtonElement, CheckboxElement,
+        SliderElement, LabelElement, DisplayElement,
+    ],
+    Field(discriminator="type"),
+]
 
 
 class LLMScreen(BaseModel):
@@ -51,6 +115,17 @@ class LLMScreen(BaseModel):
     description: Optional[str] = None
     elements: List[LLMElement] = Field(min_length=1)
     is_error_screen: Optional[bool] = None
+
+    @model_validator(mode="after")
+    def no_duplicate_element_ids(self) -> "LLMScreen":
+        seen: set[str] = set()
+        deduped = []
+        for elem in self.elements:
+            if elem.id not in seen:
+                seen.add(elem.id)
+                deduped.append(elem)
+        self.elements = deduped
+        return self
 
 
 class LLMScreenList(BaseModel):
@@ -61,9 +136,9 @@ class LLMAction(BaseModel):
     type: Literal["CLICK", "TYPE", "SCROLL", "DRAG", "HOVER", "WAIT", "NAVIGATE"]
     screen_id: str = Field(description="ID of the screen that contains the target element")
     element_id: Optional[str] = Field(default=None, description="ID of the element to interact with")
-    target_screen_id: Optional[str] = Field(default=None, description="For navigate: destination screen ID")
-    value: Optional[str] = None
-    duration: Optional[int] = None
+    target_screen_id: Optional[str] = Field(default=None, description="For NAVIGATE: destination screen ID")
+    value: Optional[str] = Field(default=None, description="For TYPE: text to enter. For DRAG: target slider value.")
+    duration: Optional[int] = Field(default=None, description="For WAIT: duration in milliseconds")
 
 
 class LLMActionList(BaseModel):
@@ -986,10 +1061,6 @@ class PromptWorkflowGenerator:
         all_screens.extend(error_screens)
         logger.info(f"   Added {len(error_screens)} error screens (total: {len(all_screens)})")
         
-        # STEP 4b: Fix LLM element issues (wrong types, duplicates)
-        for screen in all_screens:
-            self._fix_screen_elements(screen)
-
         # STEP 5: Generate actions in batches
         logger.info("🎬 Step 5: Generating user actions...")
         actions = await self._generate_actions_in_batches(prompt, all_screens)
@@ -1093,20 +1164,26 @@ For each screen, include 8-15 realistic UI elements. Think about what a real ent
 - Form fields with proper types (text, email, phone, date, number, password)
 - Dropdowns with realistic options (not just "Option A, B, C")
 - Action buttons (Save, Cancel, Submit, Back, Next, Delete, Edit)
-- Navigation elements (tabs, breadcrumbs, menus)
-- Data displays (tables, cards, labels)
 - Sliders for adjustable thresholds, percentages, or ranges (type "slider" with min/max/value)
 
 Include at least 1 slider element across your screens (e.g. a threshold, priority level, discount percentage, volume control, or similar adjustable setting). Use type "slider" with min, max, and value fields.
+
+ELEMENT TYPE RULES — these are strictly enforced:
+- Use "text", "email", "password", "number", "date" for fields the user types into
+- Use "select" for dropdowns
+- Use "button" for clickable actions
+- Use "slider" for adjustable ranges (MUST include min, max, value)
+- Use "label" ONLY for read-only display values (e.g. on confirmation/summary screens). ALWAYS set the "value" field when using type "label".
+- NEVER use "label" for form field headings — the label property on inputs already handles that
 
 CRITICAL: Every element MUST have a REAL, DESCRIPTIVE label that describes its purpose.
 NEVER use generic names like "field_1", "field_12", "input_3", "text_5", etc.
 ALWAYS use meaningful labels like "Customer Name", "Invoice Number", "Ship Date", "Total Amount", etc.
 
-Return ONLY a JSON array of screens:
+Return ONLY a JSON array of screens. Here is a form screen example and a read-only confirmation screen example:
 [
   {{
-    "id": "customer_name_field",
+    "id": "customer_entry_screen",
     "name": "Customer Entry",
     "description": "Enter customer information",
     "elements": [
@@ -1115,6 +1192,17 @@ Return ONLY a JSON array of screens:
       {{"id": "account_status", "type": "select", "label": "Account Status", "options": ["Active", "Suspended", "Closed"]}},
       {{"id": "priority_slider", "type": "slider", "label": "Priority Level", "min": 0, "max": 100, "value": 50, "tooltip": "Set priority level"}},
       {{"id": "save_customer_btn", "type": "button", "label": "Save Customer"}}
+    ]
+  }},
+  {{
+    "id": "order_confirmation_screen",
+    "name": "Order Confirmation",
+    "description": "Displays order summary after submission",
+    "elements": [
+      {{"id": "order_id_display", "type": "label", "label": "Order ID", "value": "#ORD-2026-1234"}},
+      {{"id": "total_display", "type": "label", "label": "Total Amount", "value": "$1,250.00"}},
+      {{"id": "status_display", "type": "label", "label": "Status", "value": "Confirmed"}},
+      {{"id": "print_btn", "type": "button", "label": "Print Confirmation"}}
     ]
   }}
 ]
@@ -1517,46 +1605,6 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
         
         return actions
     
-    @staticmethod
-    def _fix_screen_elements(screen: dict) -> None:
-        """Fix common LLM element generation issues in-place.
-
-        1. Elements whose id contains 'slider' but have the wrong type
-           are corrected to type "slider" with sensible min/max/value.
-        2. Duplicate elements (same id) are removed, keeping the first.
-        """
-        elements = screen.get("elements")
-        if not elements:
-            return
-
-        # De-duplicate by id
-        seen_ids: set[str] = set()
-        deduped: list[dict] = []
-        for elem in elements:
-            eid = elem.get("id", "")
-            if eid in seen_ids:
-                continue
-            seen_ids.add(eid)
-            deduped.append(elem)
-        screen["elements"] = deduped
-
-        # Fix slider types
-        for elem in deduped:
-            eid = (elem.get("id") or "").lower()
-            if "slider" in eid and elem.get("type") not in ("slider", "range"):
-                elem["type"] = "slider"
-                elem.setdefault("min", 0)
-                elem.setdefault("max", 100)
-                if elem.get("value") is not None:
-                    try:
-                        elem["value"] = int(float(elem["value"]))
-                    except (ValueError, TypeError):
-                        elem["value"] = 50
-                else:
-                    elem["value"] = 50
-                elem.setdefault("tooltip", f"Adjust {elem.get('label', 'value')}")
-                elem.pop("placeholder", None)
-
     def _inject_error_scenarios(self, actions: list, error_screens: list, all_screens: list) -> list:
         """
         Inject error scenarios into the action flow.
