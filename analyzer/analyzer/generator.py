@@ -674,6 +674,8 @@ function getScreenText() {{
   const lines = [];
   const elements = [];
   document.querySelectorAll('[data-element-id]').forEach(el => {{
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) return;
     const id = el.dataset.elementId;
     const formGroup = el.closest('.form-group');
     const labelEl = formGroup ? formGroup.querySelector('label') : null;
@@ -685,9 +687,16 @@ function getScreenText() {{
       type = el.type || 'text';
       value = (el.value || '').trim();
       placeholder = (el.placeholder || '').trim();
-      if (label) lines.push(label);
-      if (placeholder) lines.push(placeholder);
-      if (value) lines.push(value);
+      if (type === 'checkbox') {{
+        if (label) lines.push(label);
+      }} else if (type === 'password') {{
+        if (label) lines.push(label);
+        if (!value && placeholder) lines.push(placeholder);
+      }} else {{
+        if (label) lines.push(label);
+        if (value) lines.push(value);
+        else if (placeholder) lines.push(placeholder);
+      }}
     }} else if (el.tagName === 'SELECT') {{
       type = 'select';
       const opt = el.options[el.selectedIndex];
@@ -1722,16 +1731,16 @@ class VerifiedOrchestrator:
         return ts, gt
 
     async def _type_and_capture(self, text: str) -> tuple[str, dict]:
-        """Type text and capture (timestamp, ground_truth) mirroring production timing.
+        """Type text and capture (timestamp, ground_truth) after typing completes.
 
-        Production keyboard logger captures keyboardEventUnixMs before the async
-        context lookup, so timestamp is recorded right before the keystrokes.
-        Ground truth is fetched first (pre-type screen state showing the focused field).
+        Captures post-type screen state so GT matches what the frame recorder
+        sees (keyboard frames are captured during/after keystrokes).
         """
-        gt = await self.get_screen_text()
-        ts = datetime.now().isoformat()
         self.os.type_text(str(text))
         self.os.press_key('tab')
+        await asyncio.sleep(0.15)
+        ts = datetime.now().isoformat()
+        gt = await self.get_screen_text()
         await asyncio.sleep(0.5 / self.speed)
         return ts, gt
 
@@ -1757,11 +1766,10 @@ class VerifiedOrchestrator:
             # Handle wait (auto-success, no coordinates needed)
             if action_type == 'wait':
                 duration_ms = action.get('duration') or 1000
-                # GT first, then timestamp at start of wait
-                gt = await self.get_screen_text()
-                ts = datetime.now().isoformat()
                 await asyncio.sleep(duration_ms / 1000.0)
                 print(f"   ⏳ Waiting {duration_ms}ms")
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
                 self.stats["success"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "wait", "target": target or ""}]
                 return (True, events)
@@ -1769,17 +1777,16 @@ class VerifiedOrchestrator:
             if action_type == 'navigate':
                 target_sid = action.get('target_screen_id')
                 if target_sid:
-                    # GT first, then timestamp at moment of navigate
-                    gt = await self.get_screen_text()
-                    ts = datetime.now().isoformat()
                     print(f"   🔀 Navigating to {target_sid}")
                     await self.navigate_to(target_sid)
                     await asyncio.sleep(0.3 / self.speed)
+                    ts = datetime.now().isoformat()
+                    gt = await self.get_screen_text()
                     self.stats["success"] += 1
                     events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": target_sid}]
                     return (True, events)
-                gt = await self.get_screen_text()
                 ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
                 print(f"   ⚠️  Navigate with no target_screen_id")
                 self.stats["failed"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": ""}]
@@ -1839,8 +1846,8 @@ class VerifiedOrchestrator:
                 if attempt < self.max_retries:
                     await self.execute_recovery(Recovery.SCROLL_DOWN)
                     continue
-                gt = await self.get_screen_text()
                 ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
                 self.stats["failed"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}]
                 return (False, events)
@@ -2182,17 +2189,17 @@ class SimplePlayer:
         return ts, gt
 
     async def _type_and_capture(self, text: str) -> tuple[str, dict]:
-        """Type text and capture (timestamp, ground_truth) mirroring production timing.
+        """Type text and capture (timestamp, ground_truth) after typing completes.
 
-        Production keyboard logger captures keyboardEventUnixMs before the async
-        context lookup, so timestamp is recorded right before the keystrokes.
-        Ground truth is fetched first (pre-type screen state showing the focused field).
+        Captures post-type screen state so GT matches what the frame recorder
+        sees (keyboard frames are captured during/after keystrokes).
         """
-        gt = await self.get_screen_text()
-        ts = datetime.now().isoformat()
         self.os.type_text(str(text))
         self.os.press_key('tab')
-        await asyncio.sleep(0.3 / self.speed)
+        await asyncio.sleep(0.15)
+        ts = datetime.now().isoformat()
+        gt = await self.get_screen_text()
+        await asyncio.sleep(0.5 / self.speed)
         return ts, gt
 
     def _save_session_log(self) -> Optional[str]:
@@ -2288,6 +2295,8 @@ class SimplePlayer:
                         duration_ms = action.get('duration') or 1000
                         await asyncio.sleep(duration_ms / 1000.0)
                         print(f"   ⏳ Waiting {duration_ms}ms")
+                        action_timestamp = datetime.now().isoformat()
+                        ground_truth_text = await self.get_screen_text()
                     # Handle navigate
                     elif action_type == 'navigate':
                         target_sid = action.get('target_screen_id')
@@ -2297,6 +2306,8 @@ class SimplePlayer:
                             await asyncio.sleep(0.3 / self.speed)
                             state = await self.get_elements()
                             elements = state.get('elements', {})
+                            action_timestamp = datetime.now().isoformat()
+                            ground_truth_text = await self.get_screen_text()
                         else:
                             print(f"   ⚠️  Navigate with no target_screen_id")
                             action_success = False
