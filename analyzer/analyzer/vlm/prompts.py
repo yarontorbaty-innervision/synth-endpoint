@@ -35,7 +35,7 @@ RULES:
 SCREEN_DIFF_PROMPT = """Compare these two screenshots. You MUST respond with ONLY a valid JSON object.
 
 Required JSON format:
-{"same_screen": true|false, "changes": "description of what changed", "action": "click|type|scroll|navigate|none", "target": "element that was interacted with"}
+{"same_screen": true|false, "changes": "description of what changed", "action": "click|type|scroll|navigate|hover|drag|none", "target": "element that was interacted with"}
 
 CRITICAL: Output ONLY the JSON object. No explanation, no markdown. Start with { and end with }"""
 
@@ -46,7 +46,7 @@ CRITICAL: Output ONLY the JSON object. No explanation, no markdown. Start with {
 ACTION_DETECTION_PROMPT = """Compare these two consecutive screenshots to detect what user action occurred.
 
 You MUST respond with ONLY a valid JSON object in this exact format:
-{"action_detected": true|false, "action": {"type": "click|type|select|scroll|navigate|none", "target": "element name or description", "value": "text typed or option selected or null", "target_bounds": {"x": 0, "y": 0, "width": 100, "height": 30}}, "confidence": 0.0-1.0, "screen_changed": true|false}
+{"action_detected": true|false, "action": {"type": "click|type|select|scroll|navigate|hover|drag|none", "target": "element name or description", "value": "text typed or option selected or null", "target_bounds": {"x": 0, "y": 0, "width": 100, "height": 30}}, "confidence": 0.0-1.0, "screen_changed": true|false}
 
 CRITICAL RULES:
 1. Output ONLY valid JSON - no markdown, no code blocks, no explanation
@@ -97,7 +97,7 @@ JSON_ACTION_PROMPT = """Compare these two screenshots. Output ONLY valid JSON.
 
 {
   "action_detected": true or false,
-  "action_type": "click/type/select/scroll/navigate",
+  "action_type": "click/type/select/scroll/navigate/hover/drag",
   "target_element": "what was interacted with",
   "value": "text typed or option selected",
   "screen_changed": true or false

@@ -412,7 +412,8 @@ function renderScreen(screenId) {
 }
 
 function renderElement(el) {
-  const attrs = \`id="\${el.id}" data-element-id="\${el.id}" tabindex="\${el.tabIndex || 0}"\`;
+  const tt = el.tooltip ? \` data-tooltip="\${el.tooltip}"\` : (el.type === 'button' ? \` data-tooltip="Click to \${el.label}"\` : '');
+  const attrs = \`id="\${el.id}" data-element-id="\${el.id}" tabindex="\${el.tabIndex || 0}"\${tt}\`;
   
   switch (el.type) {
     case 'text':
@@ -452,6 +453,14 @@ function renderElement(el) {
         <div class="form-group readonly" data-element-container="\${el.id}">
           <label>\${el.label}</label>
           <span \${attrs} class="value">\${el.value || ''}</span>
+        </div>\`;
+    
+    case 'slider':
+    case 'range':
+      return \`
+        <div class="form-group" data-element-container="\${el.id}">
+          <label for="\${el.id}">\${el.label}: <span id="\${el.id}_val">\${el.value || 50}</span></label>
+          <input type="range" \${attrs} min="\${el.min || 0}" max="\${el.max || 100}" value="\${el.value || 50}" oninput="document.getElementById('\${el.id}_val').textContent=this.value" />
         </div>\`;
     
     default:
@@ -824,6 +833,49 @@ input:focus, select:focus, textarea:focus {
   font-weight: 600;
   color: var(--accent);
 }
+
+/* Tooltip on hover */
+[data-tooltip] { position: relative; }
+[data-tooltip]:hover::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: #1e1e2e;
+  color: #fff;
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+  z-index: 999;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+}
+
+/* Slider / range input */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--border, #444);
+  outline: none;
+  padding: 0;
+  border: none;
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent, #e94560);
+  cursor: grab;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+}
+input[type="range"]::-webkit-slider-thumb:active { cursor: grabbing; }
 
 /* Playback Controls */
 #playback-controls {

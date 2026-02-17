@@ -37,7 +37,7 @@ class LLMElement(BaseModel):
     type: Literal[
         "text", "password", "email", "number", "date", "select", "button",
         "checkbox", "label", "link", "icon", "image", "status", "menu",
-        "datagrid", "data_tile", "data_grid", "status_indicator"
+        "datagrid", "data_tile", "data_grid", "status_indicator", "slider"
     ] = Field(description="UI element type")
     label: str = Field(description="Human-readable label")
     placeholder: Optional[str] = None
@@ -755,6 +755,26 @@ class PromptWorkflowGenerator:
                 {"type": "WAIT", "duration": 500},
                 {"type": "CLICK", "element_id": "confirm_btn"}
             ]
+        },
+        "dashboard": {
+            "screens": [
+                {
+                    "id": "dashboard_screen",
+                    "name": "Dashboard",
+                    "elements": [
+                        {"id": "chart_widget", "type": "button", "label": "Revenue Chart", "tooltip": "View detailed revenue breakdown"},
+                        {"id": "threshold_slider", "type": "slider", "label": "Alert Threshold", "min": 0, "max": 100, "value": 50, "tooltip": "Drag to set alert threshold"},
+                        {"id": "export_btn", "type": "button", "label": "Export", "tooltip": "Export data as CSV"},
+                        {"id": "settings_btn", "type": "button", "label": "Settings", "tooltip": "Open dashboard settings"},
+                    ]
+                }
+            ],
+            "actions": [
+                {"type": "HOVER", "element_id": "chart_widget"},
+                {"type": "DRAG", "element_id": "threshold_slider", "value": "75"},
+                {"type": "HOVER", "element_id": "export_btn"},
+                {"type": "CLICK", "element_id": "export_btn"},
+            ]
         }
     }
     
@@ -966,6 +986,10 @@ class PromptWorkflowGenerator:
         all_screens.extend(error_screens)
         logger.info(f"   Added {len(error_screens)} error screens (total: {len(all_screens)})")
         
+        # STEP 4b: Fix LLM element issues (wrong types, duplicates)
+        for screen in all_screens:
+            self._fix_screen_elements(screen)
+
         # STEP 5: Generate actions in batches
         logger.info("🎬 Step 5: Generating user actions...")
         actions = await self._generate_actions_in_batches(prompt, all_screens)
@@ -975,6 +999,10 @@ class PromptWorkflowGenerator:
         error_screens = [s for s in all_screens if s.get("is_error_screen")]
         actions = self._inject_error_scenarios(actions, error_screens, all_screens)
         logger.info(f"   Final action count after error injection: {len(actions)}")
+
+        # STEP 7: Ensure HOVER and DRAG coverage
+        actions = self._inject_hover_and_drag(actions, all_screens)
+        logger.info(f"   Final action count after hover/drag injection: {len(actions)}")
         
         # Build final workflow
         workflow = {
@@ -1067,6 +1095,9 @@ For each screen, include 8-15 realistic UI elements. Think about what a real ent
 - Action buttons (Save, Cancel, Submit, Back, Next, Delete, Edit)
 - Navigation elements (tabs, breadcrumbs, menus)
 - Data displays (tables, cards, labels)
+- Sliders for adjustable thresholds, percentages, or ranges (type "slider" with min/max/value)
+
+Include at least 1 slider element across your screens (e.g. a threshold, priority level, discount percentage, volume control, or similar adjustable setting). Use type "slider" with min, max, and value fields.
 
 CRITICAL: Every element MUST have a REAL, DESCRIPTIVE label that describes its purpose.
 NEVER use generic names like "field_1", "field_12", "input_3", "text_5", etc.
@@ -1082,6 +1113,7 @@ Return ONLY a JSON array of screens:
       {{"id": "customer_name", "type": "text", "label": "Customer Name"}},
       {{"id": "customer_email", "type": "email", "label": "Email Address"}},
       {{"id": "account_status", "type": "select", "label": "Account Status", "options": ["Active", "Suspended", "Closed"]}},
+      {{"id": "priority_slider", "type": "slider", "label": "Priority Level", "min": 0, "max": 100, "value": 50, "tooltip": "Set priority level"}},
       {{"id": "save_customer_btn", "type": "button", "label": "Save Customer"}}
     ]
   }}
@@ -1336,12 +1368,15 @@ For dropdowns/selects: use CLICK to open the dropdown, then TYPE to filter/enter
 For text fields: use CLICK to focus the field, then TYPE to enter text.
 NEVER combine a click-to-focus and typing into a single action.
 
+Include 2-3 HOVER actions (before important button clicks) and 2 DRAG actions (on slider elements, if any exist). Don't overuse HOVER — only before key buttons like Submit, Save, or Authorize.
+
 Return ONLY a JSON array:
 [
   {{"type": "CLICK", "element_id": "element_id", "screen_id": "screen_id"}},
   {{"type": "TYPE", "element_id": "input_field", "value": "{{email}}", "screen_id": "screen_id"}},
-  {{"type": "CLICK", "element_id": "dropdown", "screen_id": "screen_id"}},
-  {{"type": "TYPE", "element_id": "dropdown", "value": "Option", "screen_id": "screen_id"}},
+  {{"type": "HOVER", "element_id": "submit_btn", "screen_id": "screen_id"}},
+  {{"type": "CLICK", "element_id": "submit_btn", "screen_id": "screen_id"}},
+  {{"type": "DRAG", "element_id": "threshold_slider", "value": "75", "screen_id": "screen_id"}},
   {{"type": "NAVIGATE", "target_screen_id": "next_screen", "screen_id": "current_screen"}},
   {{"type": "WAIT", "duration": 1000, "screen_id": "screen_id"}}
 ]
@@ -1453,7 +1488,25 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
                     })
                     action_idx += 1
                     
+                elif elem_type in ("slider", "range"):
+                    actions.append({
+                        "id": f"action_{action_idx}",
+                        "type": "DRAG",
+                        "element_id": elem_id,
+                        "value": str(random.randint(20, 90)),
+                        "screen_id": screen_id
+                    })
+                    action_idx += 1
+
                 elif elem_type == "button":
+                    if random.random() < 0.2:
+                        actions.append({
+                            "id": f"action_{action_idx}",
+                            "type": "HOVER",
+                            "element_id": elem_id,
+                            "screen_id": screen_id
+                        })
+                        action_idx += 1
                     actions.append({
                         "id": f"action_{action_idx}",
                         "type": "CLICK",
@@ -1464,6 +1517,46 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
         
         return actions
     
+    @staticmethod
+    def _fix_screen_elements(screen: dict) -> None:
+        """Fix common LLM element generation issues in-place.
+
+        1. Elements whose id contains 'slider' but have the wrong type
+           are corrected to type "slider" with sensible min/max/value.
+        2. Duplicate elements (same id) are removed, keeping the first.
+        """
+        elements = screen.get("elements")
+        if not elements:
+            return
+
+        # De-duplicate by id
+        seen_ids: set[str] = set()
+        deduped: list[dict] = []
+        for elem in elements:
+            eid = elem.get("id", "")
+            if eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+            deduped.append(elem)
+        screen["elements"] = deduped
+
+        # Fix slider types
+        for elem in deduped:
+            eid = (elem.get("id") or "").lower()
+            if "slider" in eid and elem.get("type") not in ("slider", "range"):
+                elem["type"] = "slider"
+                elem.setdefault("min", 0)
+                elem.setdefault("max", 100)
+                if elem.get("value") is not None:
+                    try:
+                        elem["value"] = int(float(elem["value"]))
+                    except (ValueError, TypeError):
+                        elem["value"] = 50
+                else:
+                    elem["value"] = 50
+                elem.setdefault("tooltip", f"Adjust {elem.get('label', 'value')}")
+                elem.pop("placeholder", None)
+
     def _inject_error_scenarios(self, actions: list, error_screens: list, all_screens: list) -> list:
         """
         Inject error scenarios into the action flow.
@@ -1541,6 +1634,105 @@ CRITICAL: screen_id MUST be the id of the screen that contains element_id. Only 
                 for j, err_action in enumerate(error_actions):
                     actions.insert(trigger_idx + 1 + j, err_action)
         
+        return actions
+
+    def _inject_hover_and_drag(self, actions: list, screens: list) -> list:
+        """Guarantee HOVER and DRAG coverage in every generated workflow.
+
+        HOVER: Insert a HOVER action before ~20% of CLICK actions on buttons.
+        DRAG:  Find or inject a slider element on a suitable screen, then add
+               a DRAG action targeting it.
+        """
+        if not actions or not screens:
+            return actions
+
+        # --- HOVER injection (skip if LLM already generated enough) ---
+        existing_hovers = sum(1 for a in actions if a.get("type") == "HOVER")
+        if existing_hovers < 2:
+            click_indices = [
+                i for i, a in enumerate(actions)
+                if a.get("type") == "CLICK"
+            ]
+            hovers_to_add = 2 - existing_hovers
+            if click_indices:
+                chosen = random.sample(click_indices, min(hovers_to_add, len(click_indices)))
+                chosen.sort(reverse=True)
+                for idx in chosen:
+                    action = actions[idx]
+                    hover = {
+                        "id": f"hover_{uuid.uuid4().hex[:6]}",
+                        "type": "HOVER",
+                        "element_id": action.get("element_id"),
+                        "screen_id": action.get("screen_id"),
+                    }
+                    actions.insert(idx, hover)
+
+        # --- DRAG injection (skip if LLM already generated enough) ---
+        existing_drags = sum(1 for a in actions if a.get("type") == "DRAG")
+        if existing_drags >= 2:
+            return actions
+
+        # Look for an existing slider element across all screens
+        slider_screen_id = None
+        slider_element_id = None
+        for screen in screens:
+            if screen.get("is_error_screen"):
+                continue
+            for elem in screen.get("elements", []):
+                if elem.get("type") in ("slider", "range"):
+                    slider_screen_id = screen.get("id")
+                    slider_element_id = elem.get("id")
+                    break
+            if slider_element_id:
+                break
+
+        # If no slider element exists, inject one into a settings/config-like
+        # screen, or the last non-error screen as a fallback.
+        if not slider_element_id:
+            target_screen = None
+            settings_keywords = ("setting", "config", "preference", "dashboard", "option", "admin")
+            for screen in screens:
+                if screen.get("is_error_screen"):
+                    continue
+                sid = (screen.get("id") or "").lower()
+                sname = (screen.get("name") or "").lower()
+                if any(kw in sid or kw in sname for kw in settings_keywords):
+                    target_screen = screen
+                    break
+            if not target_screen:
+                non_error = [s for s in screens if not s.get("is_error_screen")]
+                if non_error:
+                    target_screen = non_error[-1]
+
+            if target_screen:
+                slider_element_id = f"threshold_slider_{uuid.uuid4().hex[:4]}"
+                slider_screen_id = target_screen.get("id")
+                target_screen.setdefault("elements", []).append({
+                    "id": slider_element_id,
+                    "type": "slider",
+                    "label": "Threshold",
+                    "min": 0,
+                    "max": 100,
+                    "value": 50,
+                    "tooltip": "Drag to adjust threshold",
+                })
+
+        if slider_element_id and slider_screen_id:
+            # Find a good spot: right before a CLICK on the same screen, or at the end
+            insert_idx = len(actions)
+            for i, a in enumerate(actions):
+                if a.get("screen_id") == slider_screen_id and a.get("type") == "CLICK":
+                    insert_idx = i
+                    break
+            drag_action = {
+                "id": f"drag_{uuid.uuid4().hex[:6]}",
+                "type": "DRAG",
+                "element_id": slider_element_id,
+                "value": str(random.randint(25, 90)),
+                "screen_id": slider_screen_id,
+            }
+            actions.insert(insert_idx, drag_action)
+
         return actions
     
     def _assign_screen_ids(self, workflow: dict) -> dict:
