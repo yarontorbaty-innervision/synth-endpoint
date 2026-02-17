@@ -101,14 +101,19 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Validate
-if [ -z "$OUTPUT" ]; then
-    echo "Error: Output directory (-o) is required"
+if [ -z "$WORKFLOW" ] && [ -z "$PROMPT" ]; then
+    echo "Error: Either --workflow or --prompt is required"
     usage
     exit 1
 fi
 
-if [ -z "$WORKFLOW" ] && [ -z "$PROMPT" ]; then
-    echo "Error: Either --workflow or --prompt is required"
+# Default output to the directory containing the workflow
+if [ -z "$OUTPUT" ] && [ -n "$WORKFLOW" ]; then
+    OUTPUT="$(cd "$(dirname "$WORKFLOW")" && pwd)"
+fi
+
+if [ -z "$OUTPUT" ]; then
+    echo "Error: Output directory (-o) is required"
     usage
     exit 1
 fi
@@ -119,13 +124,17 @@ cd "$ANALYZER_DIR"
 source venv/bin/activate
 
 # Create output directory
-mkdir -p "$(dirname "$OUTPUT")"
+mkdir -p "$OUTPUT"
 
 # Generate
 if [ -n "$WORKFLOW" ]; then
     echo -e "${GREEN}📋 Generating app from workflow: $WORKFLOW${NC}"
-    # Actually just copy the workflow and generate
-    cp "$WORKFLOW" "$OUTPUT/workflow.json"
+    # Copy workflow into output dir (skip if already there)
+    WORKFLOW_ABS="$(cd "$(dirname "$WORKFLOW")" && pwd)/$(basename "$WORKFLOW")"
+    OUTPUT_ABS="$(cd "$OUTPUT" && pwd)"
+    if [ "$WORKFLOW_ABS" != "$OUTPUT_ABS/workflow.json" ]; then
+        cp "$WORKFLOW" "$OUTPUT/workflow.json"
+    fi
     python -c "
 from analyzer.generator import generate_electron_app
 from pathlib import Path
