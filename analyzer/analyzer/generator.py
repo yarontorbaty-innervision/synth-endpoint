@@ -276,6 +276,7 @@ class PythonAppGenerator:
                 # Use consistent appId so accessibility permissions persist across all generated apps
                 "appId": "com.innervision.synth.app",
                 "productName": "Synth App",
+                "publish": None,  # Disable auto-update publishing
                 "mac": {
                     "category": "public.app-category.business",
                     "target": ["dmg", "zip"]
