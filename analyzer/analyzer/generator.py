@@ -276,8 +276,19 @@ class PythonAppGenerator:
                 # Use consistent appId so accessibility permissions persist across all generated apps
                 "appId": "com.innervision.synth.app",
                 "productName": "Synth App",
-                "mac": {"category": "public.app-category.business"},
-                "win": {"target": ["nsis", "portable"]}
+                "mac": {
+                    "category": "public.app-category.business",
+                    "target": ["dmg", "zip"]
+                },
+                "win": {"target": ["nsis", "portable"]},
+                # Include orchestrator as extraResource so it's accessible outside ASAR
+                "extraResources": [
+                    {
+                        "from": "orchestrator",
+                        "to": "orchestrator",
+                        "filter": ["**/*", "!build/**", "!*.spec"]
+                    }
+                ]
             }
         }
         
