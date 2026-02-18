@@ -46,34 +46,6 @@ def _humanize_label(element_id: str) -> str:
 
 
 
-def _expand_elements_with_inputs(elements_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """When a label looks like a prompt (e.g. 'Verification Code:') with no following input, add one."""
-    ids = {_element_id(e) for e in elements_list}
-    result: list[dict[str, Any]] = []
-    input_like_types = ("text", "password", "number", "email", "input")
-    for e in elements_list:
-        result.append(e)
-        etype = (_element_type(e) or "").lower()
-        eid = _element_id(e)
-        if etype != "label" or not eid.endswith("_label"):
-            continue
-        base = eid[:-6]  # strip _label
-        input_id = base + "_input"
-        if input_id in ids:
-            continue
-        label_text = e.get("label") or e.get("text") or _humanize_label(base)
-        result.append({
-            "id": input_id,
-            "element_id": input_id,
-            "type": "text",
-            "element_type": "text",
-            "label": label_text,
-            "placeholder": e.get("placeholder") or f"Enter {_humanize_label(base).lower()}",
-        })
-        ids.add(input_id)
-    return result
-
-
 def find_npm() -> Optional[str]:
     """Find npm executable - prefer bundled Node.js version."""
     # Check for bundled Node.js in Synth Studio resources
@@ -639,9 +611,10 @@ function renderScreen(screenId) {{
 }}
 
 function renderElement(el) {{
-  const attrs = `id="${{el.id}}" data-element-id="${{el.id}}" tabindex="${{el.tabIndex || 0}}"`;
+  const tt = el.tooltip ? ` data-tooltip="${{el.tooltip}}"` : (el.type === 'button' ? ` data-tooltip="Click to ${{el.label}}"` : '');
+  const attrs = `id="${{el.id}}" data-element-id="${{el.id}}" tabindex="${{el.tabIndex || 0}}"${{tt}}`;
   switch (el.type) {{
-    case 'text': case 'password': case 'email': case 'number':
+    case 'text': case 'password': case 'email': case 'number': case 'date':
       return `<div class="form-group"><label>${{el.label}}</label><input type="${{el.type}}" ${{attrs}} placeholder="${{el.placeholder || el.label}}"/></div>`;
     case 'select':
       return `<div class="form-group"><label>${{el.label}}</label><select ${{attrs}}><option value="">Select...</option>${{(el.options||[]).map(o => `<option value="${{o}}">${{o}}</option>`).join('')}}</select></div>`;
@@ -649,6 +622,10 @@ function renderElement(el) {{
       return `<div class="form-group button-group"><button type="button" ${{attrs}} class="btn">${{el.label}}</button></div>`;
     case 'checkbox':
       return `<div class="form-group"><label>${{el.label}}</label><input type="checkbox" ${{attrs}} /></div>`;
+    case 'slider': case 'range':
+      return `<div class="form-group"><label>${{el.label}}: <span id="${{el.id}}_val">${{el.value || 50}}</span></label><input type="range" ${{attrs}} min="${{el.min || 0}}" max="${{el.max || 100}}" value="${{el.value || 50}}" oninput="document.getElementById('${{el.id}}_val').textContent=this.value" /></div>`;
+    case 'label':
+      return `<div class="form-group readonly"><label>${{el.label}}</label><span ${{attrs}} class="display-value">${{el.value || ''}}</span></div>`;
     default:
       return `<div class="form-group"><label>${{el.label}}</label><span ${{attrs}}>${{el.value || ''}}</span></div>`;
   }}
@@ -849,8 +826,7 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
     def _build_screens_config(self) -> dict:
         config = {}
         for screen in self.workflow.get("screens", []):
-            raw = screen.get("elements") or self._default_elements(screen)
-            elements = _expand_elements_with_inputs(raw)
+            elements = screen.get("elements") or self._default_elements(screen)
             sid = _screen_id(screen)
             config[sid] = {
                 "title": _screen_name(screen),
@@ -861,6 +837,10 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
                         "label": e.get("label") or e.get("text") or e.get("placeholder") or _humanize_label(_element_id(e)) or f"Field {i+1}",
                         "placeholder": e.get("placeholder"),
                         "options": e.get("options"),
+                        "value": e.get("value"),
+                        "tooltip": e.get("tooltip"),
+                        "min": e.get("min"),
+                        "max": e.get("max"),
                         "tabIndex": i + 1
                     }
                     for i, e in enumerate(elements)
@@ -903,8 +883,67 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
     def _write_styles_css(self) -> None:
         style = self.workflow.get("style", "").lower()
         css = self._get_style_css(style)
+        css += self._get_shared_element_css()
         css += self._get_control_panel_css()
         (self.output_dir / "src" / "renderer" / "styles.css").write_text(css)
+
+    def _get_shared_element_css(self) -> str:
+        """CSS for tooltips and slider elements (shared across all styles)."""
+        return '''
+/* Tooltip on hover */
+[data-tooltip] { position: relative; }
+[data-tooltip]:hover::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: #1e1e2e;
+  color: #fff;
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+  z-index: 999;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+}
+/* Slider / range input */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--border, #444);
+  outline: none;
+  padding: 0;
+  border: none;
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent, #e94560);
+  cursor: grab;
+  box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+}
+input[type="range"]::-webkit-slider-thumb:active { cursor: grabbing; }
+/* Read-only label display values */
+.readonly { display: flex; align-items: baseline; gap: 8px; }
+.display-value {
+  display: inline-block;
+  padding: 8px 12px;
+  background: var(--input-bg, #0d1b2a);
+  border: 1px solid var(--border, #1b3a5c);
+  border-radius: 6px;
+  font-weight: 600;
+  color: var(--accent, #e94560);
+  flex: 1;
+}
+'''
     
     def _get_control_panel_css(self) -> str:
         """CSS for the playback control panel."""
@@ -1180,6 +1219,16 @@ class OSController:
         k = key_map.get(key.lower(), key)
         self.keyboard.press(k)
         self.keyboard.release(k)
+
+    def mouse_down(self, x: int = None, y: int = None):
+        if x is not None and y is not None:
+            pyautogui.moveTo(x, y)
+        pyautogui.mouseDown()
+
+    def mouse_up(self, x: int = None, y: int = None):
+        if x is not None and y is not None:
+            pyautogui.moveTo(x, y)
+        pyautogui.mouseUp()
 
 
 # =============================================================================
@@ -1860,6 +1909,32 @@ class VerifiedOrchestrator:
                 ts, gt = await self._click_and_capture()
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}]
 
+            elif action_type == 'hover':
+                print(f"   👆 Hover at ({x}, {y})")
+                self.os.move_to(x, y, 0.3)
+                await asyncio.sleep(0.5 / self.speed)
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
+                self.stats["success"] += 1
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "HOVER", "target": target or ""}]
+                return (True, events)
+
+            elif action_type == 'drag':
+                value = action.get('value') or '75'
+                print(f"   ↔️  Drag at ({x}, {y}) to value {value}")
+                self.os.move_to(x, y, 0.3)
+                await asyncio.sleep(0.1)
+                drag_offset = int(float(value)) - 50
+                self.os.mouse_down()
+                self.os.move_to(x + drag_offset, y, 0.3)
+                self.os.mouse_up()
+                await asyncio.sleep(0.2)
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
+                self.stats["success"] += 1
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "DRAG", "target": target or "", "value": value}]
+                return (True, events)
+
             await asyncio.sleep(0.3 / self.speed)
             
             # Verify (skip if screenshot fails)
@@ -2346,6 +2421,26 @@ class SimplePlayer:
                             await self.distractor.perform_distraction()
                             await self.focus_window()
                     
+                    elif action_type == 'hover' and x is not None and y is not None:
+                        print(f"   👆 Hover at ({x},{y})")
+                        self.os.move_to(x, y, 0.3)
+                        await asyncio.sleep(0.5 / self.speed)
+                        action_timestamp = datetime.now().isoformat()
+                        ground_truth_text = await self.get_screen_text()
+
+                    elif action_type == 'drag' and x is not None and y is not None:
+                        value = action.get('value') or '75'
+                        print(f"   ↔️  Drag at ({x},{y}) to value {value}")
+                        self.os.move_to(x, y, 0.3)
+                        await asyncio.sleep(0.1)
+                        drag_offset = int(float(value)) - 50
+                        self.os.mouse_down()
+                        self.os.move_to(x + drag_offset, y, 0.3)
+                        self.os.mouse_up()
+                        await asyncio.sleep(0.2)
+                        action_timestamp = datetime.now().isoformat()
+                        ground_truth_text = await self.get_screen_text()
+
                     elif x is not None and y is not None:
                         if action_type in ('click', 'button_click'):
                             print(f"   🖱️  Click at ({x},{y})")
