@@ -632,17 +632,31 @@ function renderElement(el) {{
 }}
 
 function getAllElementBounds() {{
+  const cp = document.getElementById('control-panel');
+  const cpTop = cp ? cp.getBoundingClientRect().top : window.innerHeight;
+  const vw = window.innerWidth;
   const elements = {{}};
   document.querySelectorAll('[data-element-id]').forEach(el => {{
     const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const fullArea = r.width * r.height;
+    // Clip rect to viewport (0,0)-(vw, cpTop)
+    const cx = Math.max(0, r.left);
+    const cy = Math.max(0, r.top);
+    const cx2 = Math.min(vw, r.right);
+    const cy2 = Math.min(cpTop, r.bottom);
+    const clippedW = cx2 - cx;
+    const clippedH = cy2 - cy;
+    if (clippedW <= 0 || clippedH <= 0) return;
+    const visible = (clippedW * clippedH) / fullArea >= 0.5;
     elements[el.dataset.elementId] = {{
       id: el.dataset.elementId,
-      x: Math.round(r.x), y: Math.round(r.y),
-      width: Math.round(r.width), height: Math.round(r.height),
-      centerX: Math.round(r.x + r.width/2), centerY: Math.round(r.y + r.height/2)
+      x: Math.round(cx), y: Math.round(cy),
+      width: Math.round(clippedW), height: Math.round(clippedH),
+      centerX: Math.round(cx + clippedW/2), centerY: Math.round(cy + clippedH/2),
+      visible
     }};
   }});
-  // Include title bar height for resolution-independent clicking
   const titleBarHeight = window.outerHeight - window.innerHeight;
   return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY, titleBarHeight, innerWidth: window.innerWidth, innerHeight: window.innerHeight }}, elements }};
 }}
@@ -1604,6 +1618,40 @@ class DistractionAgent:
         return log_path
 
 
+def _normalize_element_bbox(elem: dict, window_offset: tuple, title_bar_height: int,
+                            screen_width: int, screen_height: int) -> dict:
+    """Convert viewport-relative element bounds to screen-relative 0-1000 coords.
+
+    Matches the coordinate system used by innervision-ml where VLM bounding boxes
+    and click coordinates are all normalized to 0-1000 relative to the full screen.
+    """
+    screen_x = window_offset[0] + elem['x']
+    screen_y = window_offset[1] + title_bar_height + elem['y']
+    return {
+        "bbox_x": int(screen_x / screen_width * 1000),
+        "bbox_y": int(screen_y / screen_height * 1000),
+        "bbox_width": int(elem['width'] / screen_width * 1000),
+        "bbox_height": int(elem['height'] / screen_height * 1000),
+    }
+
+
+def _capture_screenshot(screenshots_dir: str, name: str) -> tuple[Optional[str], Optional["Image.Image"]]:
+    """Capture a screenshot and save to *screenshots_dir*.
+
+    Returns ``(saved_path, pil_image)``.  Both are ``None`` when Screen
+    Recording permission is missing or the capture otherwise fails.
+    """
+    try:
+        screenshot = pyautogui.screenshot()
+        ts = datetime.now().strftime("%H%M%S")
+        path = os.path.join(screenshots_dir, f"{ts}_{name}.png")
+        screenshot.save(path)
+        return path, screenshot
+    except Exception as e:
+        print(f"   ⚠️  Screenshot failed (grant Screen Recording permission): {e}")
+        return None, None
+
+
 # =============================================================================
 # Verified Orchestrator
 # =============================================================================
@@ -1631,6 +1679,7 @@ class VerifiedOrchestrator:
         self.title_bar_height = 28  # Default, will be updated from app
         self.viewport_width = 1200   # Default, will be updated from app
         self.viewport_height = 800   # Default, will be updated from app
+        self.screen_width, self.screen_height = pyautogui.size()
         
         # Distraction agent
         self.distractor = None
@@ -1664,6 +1713,19 @@ class VerifiedOrchestrator:
                 else:
                     raise Exception(f"All connection attempts failed: {e}")
     
+    def _normalize_bbox(self, elem: dict) -> dict:
+        return _normalize_element_bbox(
+            elem, self.window_offset, self.title_bar_height,
+            self.screen_width, self.screen_height,
+        )
+
+    def _visible_elements_list(self, elements: dict) -> list[dict]:
+        return [
+            {"id": eid, **self._normalize_bbox(elem)}
+            for eid, elem in elements.items()
+            if elem.get('visible', True)
+        ]
+
     async def focus_window(self):
         await self.client.post(f"{self.app_url}/focus-window")
         await asyncio.sleep(0.3)
@@ -1718,6 +1780,7 @@ class VerifiedOrchestrator:
                 "element_cy": cy,
                 "safe_bottom": safe_bottom,
                 "scroll_iteration": scroll_num + 1,
+                "elements": self._visible_elements_list(elements),
             })
             await asyncio.sleep(0.2)
             # Re-query bounds after scrolling
@@ -1756,15 +1819,8 @@ class VerifiedOrchestrator:
     
     def capture(self, name: str) -> Optional[Image.Image]:
         """Capture screenshot. Returns None if screen capture fails (permissions)."""
-        try:
-            screenshot = pyautogui.screenshot()
-            ts = datetime.now().strftime("%H%M%S")
-            path = os.path.join(self.screenshots_dir, f"{ts}_{name}.png")
-            screenshot.save(path)
-            return screenshot
-        except Exception as e:
-            print(f"   ⚠️  Screenshot failed (grant Screen Recording permission): {e}")
-            return None
+        _, image = _capture_screenshot(self.screenshots_dir, name)
+        return image
     
     async def _click_and_capture(self) -> tuple[str, dict]:
         """Click and capture (timestamp, ground_truth) mirroring production timing.
@@ -2002,6 +2058,8 @@ class VerifiedOrchestrator:
                     state = await self.get_elements()
                 
                 ground_truth_text = await self.get_screen_text()
+                elements = state.get('elements', {})
+                screen_screenshot, _ = _capture_screenshot(self.screenshots_dir, screen_id)
                 self.session_log.append({
                     "timestamp": datetime.now().isoformat(),
                     "event": "screen",
@@ -2010,9 +2068,10 @@ class VerifiedOrchestrator:
                     "iteration": iteration + 1,
                     "screen_index": i + 1,
                     "ground_truth_text": ground_truth_text,
+                    "screenshot": os.path.basename(screen_screenshot) if screen_screenshot else None,
+                    "elements": self._visible_elements_list(elements),
                 })
                 
-                elements = state.get('elements', {})
                 screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
                 for action in screen_actions:
@@ -2032,6 +2091,9 @@ class VerifiedOrchestrator:
                         }
                         if "value" in evt:
                             entry["value"] = evt["value"]
+                        if evt.get("target") and evt["target"] in elements:
+                            entry.update(self._normalize_bbox(elements[evt["target"]]))
+                        entry["elements"] = self._visible_elements_list(elements)
                         self.session_log.append(entry)
                     
                     # Maybe do a distraction after action
@@ -2060,6 +2122,9 @@ class VerifiedOrchestrator:
                                 }
                                 if "value" in evt:
                                     entry["value"] = evt["value"]
+                                if evt.get("target") and evt["target"] in elements:
+                                    entry.update(self._normalize_bbox(elements[evt["target"]]))
+                                entry["elements"] = self._visible_elements_list(elements)
                                 self.session_log.append(entry)
                             break
                 
@@ -2085,6 +2150,12 @@ class VerifiedOrchestrator:
                     "started_at": self.session_start,
                     "ended_at": ended_at,
                     "screenshots_dir": self.screenshots_dir,
+                    "display": {
+                        "screen_width": self.screen_width,
+                        "screen_height": self.screen_height,
+                        "viewport_width": self.viewport_width,
+                        "viewport_height": self.viewport_height,
+                    },
                     "stats": self.stats,
                     "events": self.session_log,
                 }, f, indent=2)
@@ -2139,7 +2210,8 @@ class VerifiedOrchestrator:
 class SimplePlayer:
     def __init__(self, workflow: dict, app_url: str, speed: float = 1.0,
                  distractions: bool = False, distraction_freq: float = 0.2,
-                 smart_distractions: bool = False, api_key: str = None):
+                 smart_distractions: bool = False, api_key: str = None,
+                 screenshots_dir: str = None):
         self.workflow = workflow
         self.app_url = app_url.rstrip('/')
         self.speed = speed
@@ -2149,9 +2221,14 @@ class SimplePlayer:
         self.title_bar_height = 28  # Default, will be updated from app
         self.viewport_width = 1200   # Default, will be updated from app
         self.viewport_height = 800   # Default, will be updated from app
+        self.screen_width, self.screen_height = pyautogui.size()
         self.session_log = []
         self.session_start = datetime.now().isoformat()
         import tempfile
+        if screenshots_dir is None:
+            screenshots_dir = os.path.join(tempfile.gettempdir(), 'synth-screenshots')
+        self.screenshots_dir = screenshots_dir
+        os.makedirs(self.screenshots_dir, exist_ok=True)
         self.log_dir = os.path.join(tempfile.gettempdir(), 'synth-session-logs')
         
         # Distraction agent
@@ -2181,6 +2258,19 @@ class SimplePlayer:
                 else:
                     raise Exception(f"All connection attempts failed: {e}")
     
+    def _normalize_bbox(self, elem: dict) -> dict:
+        return _normalize_element_bbox(
+            elem, self.window_offset, self.title_bar_height,
+            self.screen_width, self.screen_height,
+        )
+
+    def _visible_elements_list(self, elements: dict) -> list[dict]:
+        return [
+            {"id": eid, **self._normalize_bbox(elem)}
+            for eid, elem in elements.items()
+            if elem.get('visible', True)
+        ]
+
     async def focus_window(self):
         await self.client.post(f"{self.app_url}/focus-window")
         await asyncio.sleep(0.3)
@@ -2235,6 +2325,7 @@ class SimplePlayer:
                 "element_cy": cy,
                 "safe_bottom": safe_bottom,
                 "scroll_iteration": scroll_num + 1,
+                "elements": self._visible_elements_list(elements),
             })
             await asyncio.sleep(0.2)
             # Re-query bounds after scrolling
@@ -2249,7 +2340,7 @@ class SimplePlayer:
             return resp.json()
         except Exception:
             return {}
-
+    
     async def _click_and_capture(self) -> tuple[str, dict]:
         """Click and capture (timestamp, ground_truth) mirroring production timing.
 
@@ -2293,6 +2384,13 @@ class SimplePlayer:
                     "workflow_name": self.workflow.get("name", "Workflow"),
                     "started_at": self.session_start,
                     "ended_at": ended_at,
+                    "screenshots_dir": self.screenshots_dir,
+                    "display": {
+                        "screen_width": self.screen_width,
+                        "screen_height": self.screen_height,
+                        "viewport_width": self.viewport_width,
+                        "viewport_height": self.viewport_height,
+                    },
                     "events": self.session_log,
                 }, f, indent=2)
             return log_path
@@ -2331,6 +2429,8 @@ class SimplePlayer:
                     state = await self.get_elements()
                 
                 ground_truth_text = await self.get_screen_text()
+                elements = state.get('elements', {})
+                screen_screenshot, _ = _capture_screenshot(self.screenshots_dir, screen_id)
                 self.session_log.append({
                     "timestamp": datetime.now().isoformat(),
                     "event": "screen",
@@ -2339,9 +2439,10 @@ class SimplePlayer:
                     "iteration": iteration + 1,
                     "screen_index": i + 1,
                     "ground_truth_text": ground_truth_text,
+                    "screenshot": os.path.basename(screen_screenshot) if screen_screenshot else None,
+                    "elements": self._visible_elements_list(elements),
                 })
                 
-                elements = state.get('elements', {})
                 screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
                 for action in screen_actions:
@@ -2473,9 +2574,12 @@ class SimplePlayer:
                             }
                             if "value" in evt:
                                 entry["value"] = evt["value"]
+                            if evt.get("target") and evt["target"] in elements:
+                                entry.update(self._normalize_bbox(elements[evt["target"]]))
+                            entry["elements"] = self._visible_elements_list(elements)
                             self.session_log.append(entry)
                     else:
-                        self.session_log.append({
+                        action_entry = {
                             "timestamp": action_timestamp,
                             "event": "action",
                             "screen_id": screen_id,
@@ -2486,7 +2590,11 @@ class SimplePlayer:
                             "iteration": iteration + 1,
                             "screen_index": i + 1,
                             "ground_truth_text": ground_truth_text,
-                        })
+                        }
+                        if target and target in elements:
+                            action_entry.update(self._normalize_bbox(elements[target]))
+                        action_entry["elements"] = self._visible_elements_list(elements)
+                        self.session_log.append(action_entry)
                 
                 if not screen_actions:
                     for elem_id, elem in elements.items():
@@ -2499,7 +2607,7 @@ class SimplePlayer:
                             y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
                             self.os.move_to(x, y, 0.3)
                             click_ts, ground_truth_text = await self._click_and_capture()
-                            self.session_log.append({
+                            fallback_entry = {
                                 "timestamp": click_ts,
                                 "event": "action",
                                 "screen_id": screen_id,
@@ -2510,7 +2618,11 @@ class SimplePlayer:
                                 "iteration": iteration + 1,
                                 "screen_index": i + 1,
                                 "ground_truth_text": ground_truth_text,
-                            })
+                            }
+                            if elem_id in elements:
+                                fallback_entry.update(self._normalize_bbox(elements[elem_id]))
+                            fallback_entry["elements"] = self._visible_elements_list(elements)
+                            self.session_log.append(fallback_entry)
                             break
                 
                 # Maybe distract between screens
@@ -2566,7 +2678,8 @@ async def run(args):
         else:
             player = SimplePlayer(
                 workflow, args.app_url, args.speed,
-                args.distractions, args.distraction_freq, args.smart_distractions, args.api_key
+                args.distractions, args.distraction_freq, args.smart_distractions, args.api_key,
+                args.screenshots
             )
         
         print("\\n🔌 Connecting...")
