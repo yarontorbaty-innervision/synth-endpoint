@@ -281,7 +281,7 @@ class PythonAppGenerator:
             }
         }
         
-        (self.output_dir / "package.json").write_text(json.dumps(pkg, indent=2))
+        (self.output_dir / "package.json").write_text(json.dumps(pkg, indent=2), encoding='utf-8')
         
     def _write_main_js(self) -> None:
         start_screen = self.workflow.get("start_screen_id") or \
@@ -582,7 +582,7 @@ app.on('window-all-closed', () => {{
   if (process.platform !== 'darwin') app.quit(); 
 }});
 '''
-        (self.output_dir / "src" / "main" / "index.js").write_text(code)
+        (self.output_dir / "src" / "main" / "index.js").write_text(code, encoding='utf-8')
         
     def _write_index_html(self) -> None:
         html = f'''<!DOCTYPE html>
@@ -627,7 +627,7 @@ app.on('window-all-closed', () => {{
   <script src="renderer.js"></script>
 </body>
 </html>'''
-        (self.output_dir / "src" / "renderer" / "index.html").write_text(html)
+        (self.output_dir / "src" / "renderer" / "index.html").write_text(html, encoding='utf-8')
         
     def _write_renderer_js(self) -> None:
         screens_config = self._build_screens_config()
@@ -874,7 +874,7 @@ ipcRenderer.on('orchestrator-stopped', (e, code) => {{
 
 document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId));
 '''
-        (self.output_dir / "src" / "renderer" / "renderer.js").write_text(code)
+        (self.output_dir / "src" / "renderer" / "renderer.js").write_text(code, encoding='utf-8')
         
     def _build_screens_config(self) -> dict:
         config = {}
@@ -938,7 +938,7 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
         css = self._get_style_css(style)
         css += self._get_shared_element_css()
         css += self._get_control_panel_css()
-        (self.output_dir / "src" / "renderer" / "styles.css").write_text(css)
+        (self.output_dir / "src" / "renderer" / "styles.css").write_text(css, encoding='utf-8')
 
     def _get_shared_element_css(self) -> str:
         """CSS for tooltips and slider elements (shared across all styles)."""
@@ -1180,7 +1180,7 @@ input:focus, select:focus { border-color: var(--accent); }
         
     def _write_workflow_json(self) -> None:
         (self.output_dir / "src" / "renderer" / "workflow.json").write_text(
-            json.dumps(self.workflow, indent=2)
+            json.dumps(self.workflow, indent=2), encoding='utf-8'
         )
     
     def _write_orchestrator(self) -> None:
@@ -2760,10 +2760,10 @@ def main():
 if __name__ == '__main__':
     main()
 '''
-        (orch_dir / "orchestrator_bundle.py").write_text(orchestrator_code)
+        (orch_dir / "orchestrator_bundle.py").write_text(orchestrator_code, encoding='utf-8')
         
         # Write requirements
-        (orch_dir / "requirements.txt").write_text("pyautogui>=0.9.54\npynput>=1.7.6\nhttpx>=0.25.0\n")
+        (orch_dir / "requirements.txt").write_text("pyautogui>=0.9.54\npynput>=1.7.6\nhttpx>=0.25.0\n", encoding='utf-8')
         
         # Write README
         readme = """# Orchestrator
@@ -2788,4 +2788,4 @@ python orchestrator_bundle.py --workflow ../src/renderer/workflow.json --speed 0
 Grant Terminal accessibility permissions:
 System Settings → Privacy & Security → Accessibility → Terminal ✓
 """
-        (orch_dir / "README.md").write_text(readme)
+        (orch_dir / "README.md").write_text(readme, encoding='utf-8')
