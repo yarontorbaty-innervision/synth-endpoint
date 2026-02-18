@@ -5,10 +5,13 @@ const fs = require('fs');
 const https = require('https');
 const http = require('http');
 
+const isWin = process.platform === 'win32';
+const pathSep = isWin ? ';' : ':';
+
 let mainWindow;
 
 function createWindow() {
-    mainWindow = new BrowserWindow({
+    const windowOptions = {
         width: 1400,
         height: 900,
         minWidth: 1000,
@@ -18,10 +21,15 @@ function createWindow() {
             contextIsolation: true,
             preload: path.join(__dirname, 'preload.js')
         },
-        titleBarStyle: 'hiddenInset',
         backgroundColor: '#0a0a0f'
-    });
+    };
 
+    // hiddenInset titlebar is macOS-only
+    if (process.platform === 'darwin') {
+        windowOptions.titleBarStyle = 'hiddenInset';
+    }
+
+    mainWindow = new BrowserWindow(windowOptions);
     mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
 }
 
@@ -64,7 +72,9 @@ function getProjectRoot() {
 function getBundledPythonPath() {
     // In packaged app: use bundled Python
     if (app.isPackaged) {
-        const bundledPython = path.join(process.resourcesPath, 'python', 'bin', 'python3');
+        const bundledPython = isWin
+            ? path.join(process.resourcesPath, 'python', 'python.exe')
+            : path.join(process.resourcesPath, 'python', 'bin', 'python3');
         if (fs.existsSync(bundledPython)) {
             return bundledPython;
         }
@@ -75,7 +85,9 @@ function getBundledPythonPath() {
 function getBundledNodePath() {
     // In packaged app: use bundled Node.js
     if (app.isPackaged) {
-        const bundledNode = path.join(process.resourcesPath, 'node', 'bin', 'node');
+        const bundledNode = isWin
+            ? path.join(process.resourcesPath, 'node', 'node.exe')
+            : path.join(process.resourcesPath, 'node', 'bin', 'node');
         if (fs.existsSync(bundledNode)) {
             return bundledNode;
         }
@@ -86,12 +98,27 @@ function getBundledNodePath() {
 function getBundledNpmPath() {
     // In packaged app: use bundled npm
     if (app.isPackaged) {
-        const bundledNpm = path.join(process.resourcesPath, 'node', 'bin', 'npm');
+        const bundledNpm = isWin
+            ? path.join(process.resourcesPath, 'node', 'npm.cmd')
+            : path.join(process.resourcesPath, 'node', 'bin', 'npm');
         if (fs.existsSync(bundledNpm)) {
             return bundledNpm;
         }
     }
     return null;
+}
+
+function getBundledNodeBinDir() {
+    // Returns the directory containing node/npm binaries
+    if (app.isPackaged) {
+        return isWin
+            ? path.join(process.resourcesPath, 'node')
+            : path.join(process.resourcesPath, 'node', 'bin');
+    }
+    const devDir = isWin
+        ? path.join(__dirname, '..', '..', '..', 'node-bundle', 'node')
+        : path.join(__dirname, '..', '..', '..', 'node-bundle', 'node', 'bin');
+    return devDir;
 }
 
 function getAppTemplatePath() {
@@ -129,14 +156,16 @@ function getPythonPath() {
         return bundled;
     }
     
-    // Fall back to venv Python
-    const venvPython = path.join(getAnalyzerPath(), 'venv', 'bin', 'python');
+    // Fall back to venv Python (platform-aware paths)
+    const venvPython = isWin
+        ? path.join(getAnalyzerPath(), 'venv', 'Scripts', 'python.exe')
+        : path.join(getAnalyzerPath(), 'venv', 'bin', 'python');
     if (fs.existsSync(venvPython)) {
         return venvPython;
     }
     
     // Last resort: system Python
-    return 'python3';
+    return isWin ? 'python' : 'python3';
 }
 
 function sendProgress(type, data) {
@@ -261,16 +290,18 @@ ipcMain.handle('generate-session', async (event, options) => {
             return;
         }
         
-        // Get bundled Node.js path for app generation
-        const bundledNodeDir = app.isPackaged 
-            ? path.join(process.resourcesPath, 'node')
-            : path.join(__dirname, '..', '..', '..', 'node-bundle', 'node');
-        const bundledNodeBin = path.join(bundledNodeDir, 'bin');
+        // Get bundled Node.js path for app generation (platform-aware)
+        const bundledNodeBin = getBundledNodeBinDir();
         
         // Add bundled Node.js to PATH so npm can find node
         const enhancedPath = fs.existsSync(bundledNodeBin)
-            ? `${bundledNodeBin}:${process.env.PATH}`
+            ? `${bundledNodeBin}${pathSep}${process.env.PATH}`
             : process.env.PATH;
+        
+        const npmName = isWin ? 'npm.cmd' : 'npm';
+        const bundledNodeDir = app.isPackaged
+            ? path.join(process.resourcesPath, 'node')
+            : path.join(__dirname, '..', '..', '..', 'node-bundle', 'node');
         
         const childProcess = spawn(pythonPath, args, {
             cwd: analyzerPath,
@@ -280,7 +311,7 @@ ipcMain.handle('generate-session', async (event, options) => {
                 PYTHONUNBUFFERED: '1',
                 PYTHONPATH: analyzerPath,  // Add analyzer to Python path
                 SYNTH_NODE_PATH: bundledNodeDir,  // Pass bundled Node.js path
-                SYNTH_NPM_PATH: path.join(bundledNodeBin, 'npm')  // Direct npm path
+                SYNTH_NPM_PATH: path.join(bundledNodeBin, npmName)  // Direct npm path
             }
         });
         
@@ -415,20 +446,15 @@ async function copyNodeModulesFromTemplate(appPath, sendProgress) {
     
     sendProgress('stdout', '   📦 Copying pre-installed dependencies...\n');
     
-    // Use cp -r for fast copying
-    return new Promise((resolve) => {
-        const cp = spawn('cp', ['-r', sourceModules, targetModules]);
-        cp.on('close', (code) => {
-            if (code === 0) {
-                sendProgress('stdout', '   ✓ Dependencies copied\n');
-                resolve(true);
-            } else {
-                sendProgress('stdout', '   ⚠️  Copy failed, will try npm install\n');
-                resolve(false);
-            }
-        });
-        cp.on('error', () => resolve(false));
-    });
+    // Use fs.cpSync for cross-platform recursive copy
+    try {
+        fs.cpSync(sourceModules, targetModules, { recursive: true });
+        sendProgress('stdout', '   ✓ Dependencies copied\n');
+        return true;
+    } catch (err) {
+        sendProgress('stdout', `   ⚠️  Copy failed: ${err.message}, will try npm install\n`);
+        return false;
+    }
 }
 
 // Get npm command - either bundled or system
@@ -448,15 +474,12 @@ ipcMain.handle('package-app', async (event, { appPath, platform }) => {
         const npmCmd = getNpmCommand();
         const usingBundledNode = !!getBundledNodePath();
         
-        // Get bundled Node.js path and add to PATH
-        const bundledNodeDir = app.isPackaged 
-            ? path.join(process.resourcesPath, 'node')
-            : path.join(__dirname, '..', '..', '..', 'node-bundle', 'node');
-        const bundledNodeBin = path.join(bundledNodeDir, 'bin');
+        // Get bundled Node.js path and add to PATH (platform-aware)
+        const pkgBundledNodeBin = getBundledNodeBinDir();
         const enhancedEnv = {
             ...process.env,
-            PATH: fs.existsSync(bundledNodeBin) 
-                ? `${bundledNodeBin}:${process.env.PATH}` 
+            PATH: fs.existsSync(pkgBundledNodeBin) 
+                ? `${pkgBundledNodeBin}${pathSep}${process.env.PATH}` 
                 : process.env.PATH
         };
         
@@ -525,7 +548,8 @@ ipcMain.handle('package-app', async (event, { appPath, platform }) => {
                 await new Promise((resolveInstall, rejectInstall) => {
                     const install = spawn(npmCmd, ['install'], { 
                         cwd: appPath,
-                        env: enhancedEnv
+                        env: enhancedEnv,
+                        shell: isWin  // Required on Windows for .cmd files
                     });
                     
                     install.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
@@ -555,7 +579,8 @@ ipcMain.handle('package-app', async (event, { appPath, platform }) => {
         const buildScript = platform === 'mac' ? 'build:mac' : 'build:win';
         const build = spawn(npmCmd, ['run', buildScript], { 
             cwd: appPath,
-            env: enhancedEnv
+            env: enhancedEnv,
+            shell: isWin  // Required on Windows for .cmd files
         });
         
         build.stdout.on('data', (data) => sendProgress('stdout', data.toString()));
@@ -591,6 +616,12 @@ ipcMain.handle('deploy-to-aws', async (event, options) => {
         const { appPath, awsConfig } = options;
         
         sendProgress('stdout', '\n☁️  Starting AWS deployment...\n');
+        
+        // AWS deployment uses bash scripts - not supported on Windows yet
+        if (isWin) {
+            reject(new Error('AWS deployment from Windows is not yet supported. Use AWS CLI directly or deploy from macOS/Linux.'));
+            return;
+        }
         
         // Check AWS CLI
         const awsCheck = spawn('aws', ['--version']);
@@ -803,43 +834,68 @@ ipcMain.handle('run-packaged-app', async (event, { distPath, loop, verify, distr
     return new Promise((resolve, reject) => {
         sendProgress('stdout', `\n🚀 Launching packaged app from: ${distPath}\n`);
         
-        // Find the .app bundle in the dist folder
         const distContents = fs.readdirSync(distPath);
-        const macFolder = distContents.find(f => f.includes('mac'));
         
-        if (!macFolder) {
-            reject(new Error('No macOS build found in dist folder'));
-            return;
+        if (isWin) {
+            // Windows: find .exe in dist folder
+            const exeFiles = distContents.filter(f => f.endsWith('.exe') && !f.includes('Uninstall'));
+            
+            if (exeFiles.length === 0) {
+                reject(new Error('No .exe found in dist folder'));
+                return;
+            }
+            
+            const exePath = path.join(distPath, exeFiles[0]);
+            sendProgress('stdout', `   📱 Executable: ${exeFiles[0]}\n`);
+            
+            // Launch the app
+            const openProcess = spawn(exePath, [], { detached: true, stdio: 'ignore' });
+            openProcess.unref();
+            
+            sendProgress('stdout', `   ✅ App launched! Use the Play button in the app to start.\n`);
+            sendProgress('stdout', `   💡 Enable "Loop" checkbox for continuous playback.\n`);
+            
+            setTimeout(() => {
+                resolve({ success: true, appPath: exePath });
+            }, 2000);
+            
+            openProcess.on('error', (err) => {
+                reject(new Error(`Failed to launch app: ${err.message}`));
+            });
+        } else {
+            // macOS: find .app bundle in dist folder
+            const macFolder = distContents.find(f => f.includes('mac'));
+            
+            if (!macFolder) {
+                reject(new Error('No macOS build found in dist folder'));
+                return;
+            }
+            
+            const macPath = path.join(distPath, macFolder);
+            const apps = fs.readdirSync(macPath).filter(f => f.endsWith('.app'));
+            
+            if (apps.length === 0) {
+                reject(new Error('No .app bundle found'));
+                return;
+            }
+            
+            const appBundle = path.join(macPath, apps[0]);
+            sendProgress('stdout', `   📱 App bundle: ${apps[0]}\n`);
+            
+            // Launch the app
+            const openProcess = spawn('open', ['-a', appBundle, '--wait']);
+            
+            sendProgress('stdout', `   ✅ App launched! Use the Play button in the app to start.\n`);
+            sendProgress('stdout', `   💡 Enable "Loop" checkbox for continuous playback.\n`);
+            
+            setTimeout(() => {
+                resolve({ success: true, appPath: appBundle });
+            }, 2000);
+            
+            openProcess.on('error', (err) => {
+                reject(new Error(`Failed to launch app: ${err.message}`));
+            });
         }
-        
-        const macPath = path.join(distPath, macFolder);
-        const apps = fs.readdirSync(macPath).filter(f => f.endsWith('.app'));
-        
-        if (apps.length === 0) {
-            reject(new Error('No .app bundle found'));
-            return;
-        }
-        
-        const appBundle = path.join(macPath, apps[0]);
-        sendProgress('stdout', `   📱 App bundle: ${apps[0]}\n`);
-        
-        // Launch the app
-        const openProcess = spawn('open', ['-a', appBundle, '--wait']);
-        
-        // Wait for app to start, then we're done
-        // The app itself handles the orchestrator via its play button
-        sendProgress('stdout', `   ✅ App launched! Use the Play button in the app to start.\n`);
-        sendProgress('stdout', `   💡 Enable "Loop" checkbox for continuous playback.\n`);
-        
-        // For 24/7 mode, we return immediately after launching
-        // The user can manually click Play with Loop enabled
-        setTimeout(() => {
-            resolve({ success: true, appPath: appBundle });
-        }, 2000);
-        
-        openProcess.on('error', (err) => {
-            reject(new Error(`Failed to launch app: ${err.message}`));
-        });
     });
 });
 

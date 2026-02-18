@@ -214,7 +214,9 @@ function selectVideo(path) {
     
     elements.videoDrop.classList.add('hidden');
     elements.selectedVideo.classList.remove('hidden');
-    elements.selectedVideo.querySelector('.file-name').textContent = path.split('/').pop();
+    // Handle both Unix (/) and Windows (\) path separators
+    const fileName = path.split(/[/\\]/).pop();
+    elements.selectedVideo.querySelector('.file-name').textContent = fileName;
 }
 
 elements.selectedVideo.querySelector('.file-remove').addEventListener('click', () => {
@@ -366,6 +368,9 @@ elements.openFolder.addEventListener('click', async () => {
     if (!state.lastResult?.outputDir) return;
     await window.synth.openFolder(state.lastResult.outputDir);
 });
+
+// Detect current platform for auto-selection
+const currentPlatform = window.synth.isWindows ? 'win' : 'mac';
 
 elements.packageMac.addEventListener('click', async () => {
     if (!state.lastResult?.appPath) {
@@ -670,12 +675,13 @@ async function runContinuousMode() {
             state.lastResult = result;
             appendToConsole(`✅ Generated: ${result.outputPath}`, 'stdout');
             
-            // Package the app
+            // Package the app for current platform
             if (result.appPath) {
-                appendToConsole('📦 Packaging macOS app...', 'stdout');
+                const platformLabel = currentPlatform === 'win' ? 'Windows' : 'macOS';
+                appendToConsole(`📦 Packaging ${platformLabel} app...`, 'stdout');
                 const packageResult = await window.synth.packageApp({
                     appPath: result.appPath,
-                    platform: 'mac'
+                    platform: currentPlatform
                 });
                 
                 if (!state.continuousMode) break;  // User stopped

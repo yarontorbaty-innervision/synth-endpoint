@@ -11,7 +11,7 @@ Synth Endpoint transforms video recordings of users working on ERP and business 
 This project creates realistic mock environments that:
 - **Replicate real user workflows** captured from screen recordings
 - **Generate workflows from prompts** using Gemini/GPT-4 LLMs
-- **Generate native desktop apps** for macOS (Windows coming soon)
+- **Generate native desktop apps** for macOS and Windows
 - **Simulate authentic user behavior** including typing, mouse movements, and interactions
 - **Provide testing endpoints** for Innervision's screen capture and workflow analysis solutions
 
@@ -52,11 +52,11 @@ This project creates realistic mock environments that:
                                   ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                      OUTPUT APPLICATIONS                             │
-│              Native macOS (.app/.dmg) applications                   │
+│         Native macOS (.app/.dmg) and Windows (.exe) apps            │
 │    - Realistic mock UIs (forms, dropdowns, toggles, tables)         │
 │    - Automated workflow playback with human-like behavior           │
 │    - VLM-verified actions with self-healing                         │
-│    - No backend operations (visual simulation only)                  │
+│    - Cross-platform: macOS + Windows automation support             │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -131,9 +131,9 @@ Automatically generate random workflows and run them indefinitely for long-runni
 ### Prerequisites
 - Python 3.11+
 - Node.js 20+
-- macOS (for app generation)
+- macOS or Windows
 
-### Installation
+### Installation (macOS / Linux)
 
 ```bash
 # Clone the repository
@@ -142,13 +142,32 @@ cd synth-endpoint
 
 # Install Python dependencies and package
 cd analyzer
-python -m venv venv
+python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 pip install -e .  # Important: Install package in editable mode
 
 # Install webapp dependencies
 cd ../webapp
+npm install
+```
+
+### Installation (Windows)
+
+```powershell
+# Clone the repository
+git clone https://github.com/innervision/synth-endpoint.git
+cd synth-endpoint
+
+# Install Python dependencies and package
+cd analyzer
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+pip install -e .
+
+# Install webapp dependencies
+cd ..\webapp
 npm install
 ```
 
@@ -163,15 +182,25 @@ npm start
 
 ```bash
 cd webapp
-npm run build        # Full build with code signing
-npm run build:fast   # Fast build without code signing (for development)
+npm run build            # Full build for current platform
+npm run build:mac        # Build for macOS
+npm run build:win        # Build for Windows
+npm run build:fast       # Fast build without code signing (macOS dev)
 ```
+
+### Windows Automation Notes
+
+Generated apps on Windows:
+- **No special permissions needed** — `pyautogui` works out of the box (unlike macOS Accessibility)
+- **Pause/Resume** uses a file-based flag mechanism (macOS uses SIGSTOP/SIGCONT)
+- **Distractions** use Windows-native apps (Notepad, Calculator, Explorer)
+- Build outputs `.exe` installer (NSIS) and portable `.exe`
 
 ### CLI Usage
 
 ```bash
 cd analyzer
-source venv/bin/activate
+source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Generate workflow from prompt
 python -m analyzer.cli from-prompt \

@@ -48,6 +48,10 @@ def _humanize_label(element_id: str) -> str:
 
 def find_npm() -> Optional[str]:
     """Find npm executable - prefer bundled Node.js version."""
+    import platform
+    is_win = platform.system() == 'Windows'
+    npm_name = 'npm.cmd' if is_win else 'npm'
+    
     # Check for bundled Node.js in Synth Studio resources
     bundled_paths = []
     
@@ -55,23 +59,28 @@ def find_npm() -> Optional[str]:
     if os.environ.get('SYNTH_NPM_PATH'):
         bundled_paths.append(Path(os.environ['SYNTH_NPM_PATH']))
     
-    # Packaged app location (only if SYNTH_NODE_PATH is set)
-    if os.environ.get('SYNTH_NODE_PATH'):
-        bundled_paths.append(Path(os.environ['SYNTH_NODE_PATH']) / 'bin' / 'npm')
-    
-    # Development and system locations
-    bundled_paths.extend([
-        Path(__file__).parent.parent.parent.parent / 'webapp' / 'node-bundle' / 'node' / 'bin' / 'npm',
-        Path('/usr/local/bin/npm'),
-        Path('/opt/homebrew/bin/npm'),
-    ])
+    if is_win:
+        # Packaged app location (Windows: node/npm.cmd)
+        if os.environ.get('SYNTH_NODE_PATH'):
+            bundled_paths.append(Path(os.environ['SYNTH_NODE_PATH']) / npm_name)
+    else:
+        # Packaged app location (only if SYNTH_NODE_PATH is set)
+        if os.environ.get('SYNTH_NODE_PATH'):
+            bundled_paths.append(Path(os.environ['SYNTH_NODE_PATH']) / 'bin' / 'npm')
+        
+        # Development and system locations
+        bundled_paths.extend([
+            Path(__file__).parent.parent.parent.parent / 'webapp' / 'node-bundle' / 'node' / 'bin' / 'npm',
+            Path('/usr/local/bin/npm'),
+            Path('/opt/homebrew/bin/npm'),
+        ])
     
     for npm_path in bundled_paths:
         if npm_path.is_file():
             return str(npm_path)
     
     # Fall back to PATH
-    return 'npm'
+    return npm_name
 
 
 def generate_electron_app(
@@ -105,13 +114,16 @@ def generate_electron_app(
     
     # Install dependencies
     if install_deps:
+        import platform
         npm_cmd = find_npm()
+        is_win = platform.system() == 'Windows'
         print(f"📦 Installing dependencies...")
         result = subprocess.run(
             [npm_cmd, "install"],
             cwd=output_dir,
             capture_output=True,
-            text=True
+            text=True,
+            shell=is_win  # Required on Windows for .cmd files
         )
         if result.returncode != 0:
             print(f"⚠️  npm install failed: {result.stderr[:200] if result.stderr else 'Unknown error'}")
@@ -129,27 +141,34 @@ def generate_electron_app(
 def find_pyinstaller() -> Optional[str]:
     """Find pyinstaller executable - prefer bundled Python's version."""
     import platform
+    is_win = platform.system() == 'Windows'
+    exe_name = 'pyinstaller.exe' if is_win else 'pyinstaller'
     
     # Check for bundled Python in Synth Studio resources
     bundled_paths = []
     
-    # Packaged app location (only if SYNTH_PYTHON_PATH is set)
-    if os.environ.get('SYNTH_PYTHON_PATH'):
-        bundled_paths.append(Path(os.environ['SYNTH_PYTHON_PATH']) / 'bin' / 'pyinstaller')
-    
-    # Development and system locations
-    bundled_paths.extend([
-        Path(__file__).parent.parent.parent.parent / 'webapp' / 'python-bundle' / 'python' / 'bin' / 'pyinstaller',
-        Path('/usr/local/bin/pyinstaller'),
-        Path('/opt/homebrew/bin/pyinstaller'),
-    ])
+    if is_win:
+        # Windows: Scripts directory
+        if os.environ.get('SYNTH_PYTHON_PATH'):
+            bundled_paths.append(Path(os.environ['SYNTH_PYTHON_PATH']) / 'Scripts' / exe_name)
+    else:
+        # macOS/Linux: bin directory
+        if os.environ.get('SYNTH_PYTHON_PATH'):
+            bundled_paths.append(Path(os.environ['SYNTH_PYTHON_PATH']) / 'bin' / 'pyinstaller')
+        
+        # Development and system locations
+        bundled_paths.extend([
+            Path(__file__).parent.parent.parent.parent / 'webapp' / 'python-bundle' / 'python' / 'bin' / 'pyinstaller',
+            Path('/usr/local/bin/pyinstaller'),
+            Path('/opt/homebrew/bin/pyinstaller'),
+        ])
     
     for pyinstaller_path in bundled_paths:
         if pyinstaller_path.is_file():
             return str(pyinstaller_path)
     
     # Fall back to PATH
-    return 'pyinstaller'
+    return exe_name
 
 
 def bundle_orchestrator_executable(orchestrator_dir: Path) -> Optional[Path]:
@@ -273,13 +292,17 @@ const {{ spawn }} = require('child_process');
 const path = require('path');
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 
+const isWin = process.platform === 'win32';
 let mainWindow;
 let controlServer;
 let orchestratorProcess = null;
 let currentScreen = '{start_screen}';
 const pendingResponses = new Map();
 let responseId = 0;
+// Cross-platform pause: on Windows, use a flag file since SIGSTOP/SIGCONT don't exist
+let pauseFlagPath = null;
 
 // Safe IPC send - checks if window still exists
 function safeSend(channel, ...args) {{
@@ -403,16 +426,21 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     orchestratorDir = devOrchDir;
   }}
   
-  bundledExe = process.platform === 'win32' 
+  bundledExe = isWin
     ? path.join(orchestratorDir, 'orchestrator.exe')
     : path.join(orchestratorDir, 'orchestrator');
   
   console.log('Orchestrator executable:', bundledExe, 'exists:', fs.existsSync(bundledExe));
   
+  // Setup cross-platform pause flag file path
+  pauseFlagPath = path.join(os.tmpdir(), 'synth-pause-' + process.pid);
+  // Clean up any stale pause flag
+  try {{ fs.unlinkSync(pauseFlagPath); }} catch (e) {{}}
+  
   let cmd, args;
   if (fs.existsSync(bundledExe)) {{
-    // Make executable on macOS
-    if (process.platform === 'darwin') {{
+    // Make executable on macOS/Linux
+    if (!isWin) {{
       try {{ fs.chmodSync(bundledExe, '755'); }} catch (e) {{}}
     }}
     cmd = bundledExe;
@@ -427,10 +455,13 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     }}
     if (cleanup) args.push('--cleanup');
     if (loop) args.push('--loop');
+    // Pass pause flag path for cross-platform pause support
+    args.push('--pause-flag', pauseFlagPath);
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
-    cmd = 'python3';
+    const pythonCmd = isWin ? 'python' : 'python3';
+    cmd = pythonCmd;
     args = [pythonScript, '--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
     if (verify) {{
       args.push('--verify');
@@ -442,14 +473,18 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     }}
     if (cleanup) args.push('--cleanup');
     if (loop) args.push('--loop');
+    args.push('--pause-flag', pauseFlagPath);
   }}
   
   console.log('Starting orchestrator:', cmd, args.join(' '));
   
+  // Platform-aware PATH extension
+  const extraPath = isWin ? '' : ':/usr/local/bin:/opt/homebrew/bin';
+  
   try {{
     orchestratorProcess = spawn(cmd, args, {{ 
       stdio: 'pipe',
-      env: {{ ...process.env, PATH: process.env.PATH + ':/usr/local/bin:/opt/homebrew/bin' }}
+      env: {{ ...process.env, PATH: process.env.PATH + extraPath }}
     }});
     
     orchestratorProcess.stdout.on('data', (data) => {{
@@ -489,9 +524,14 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
 
 ipcMain.handle('pause-orchestrator', async () => {{
   if (orchestratorProcess) {{
-    // Send SIGSTOP to pause the process (Unix only)
     try {{
-      process.kill(orchestratorProcess.pid, 'SIGSTOP');
+      if (isWin) {{
+        // Windows: create pause flag file (orchestrator polls for this)
+        if (pauseFlagPath) fs.writeFileSync(pauseFlagPath, 'paused');
+      }} else {{
+        // Unix: send SIGSTOP to pause the process
+        process.kill(orchestratorProcess.pid, 'SIGSTOP');
+      }}
       return {{ success: true }};
     }} catch (e) {{
       return {{ success: false, error: e.message }};
@@ -502,9 +542,14 @@ ipcMain.handle('pause-orchestrator', async () => {{
 
 ipcMain.handle('resume-orchestrator', async () => {{
   if (orchestratorProcess) {{
-    // Send SIGCONT to resume the process (Unix only)
     try {{
-      process.kill(orchestratorProcess.pid, 'SIGCONT');
+      if (isWin) {{
+        // Windows: remove pause flag file
+        if (pauseFlagPath) try {{ fs.unlinkSync(pauseFlagPath); }} catch (e) {{}}
+      }} else {{
+        // Unix: send SIGCONT to resume the process
+        process.kill(orchestratorProcess.pid, 'SIGCONT');
+      }}
       return {{ success: true }};
     }} catch (e) {{
       return {{ success: false, error: e.message }};
@@ -515,8 +560,14 @@ ipcMain.handle('resume-orchestrator', async () => {{
 
 ipcMain.handle('stop-orchestrator', async () => {{
   if (orchestratorProcess) {{
+    // Resume first if paused (otherwise kill may not work on Unix)
+    if (!isWin) {{
+      try {{ process.kill(orchestratorProcess.pid, 'SIGCONT'); }} catch (e) {{}}
+    }}
     orchestratorProcess.kill();
     orchestratorProcess = null;
+    // Clean up pause flag
+    if (pauseFlagPath) try {{ fs.unlinkSync(pauseFlagPath); }} catch (e) {{}}
     return {{ success: true }};
   }}
   return {{ success: false, error: 'Not running' }};
@@ -526,6 +577,8 @@ app.whenReady().then(createWindow);
 app.on('window-all-closed', () => {{ 
   if (orchestratorProcess) orchestratorProcess.kill();
   if (controlServer) controlServer.close(); 
+  // Clean up pause flag on exit
+  if (pauseFlagPath) try {{ fs.unlinkSync(pauseFlagPath); }} catch (e) {{}}
   if (process.platform !== 'darwin') app.quit(); 
 }});
 '''
@@ -1140,6 +1193,7 @@ input:focus, select:focus { border-color: var(--accent); }
 """
 Synth Endpoint Orchestrator - Self-healing workflow playback
 Features: VLM verification, intelligent recovery, audit reports
+Cross-platform: macOS and Windows
 
 Requirements: pip install pyautogui pynput httpx pillow
 """
@@ -1152,8 +1206,13 @@ import json
 import os
 import sys
 import time
+import platform
 from datetime import datetime
 from typing import Optional
+
+IS_WIN = platform.system() == 'Windows'
+IS_MAC = platform.system() == 'Darwin'
+MOD_KEY = 'ctrl' if IS_WIN else 'command'  # Platform modifier key
 
 import httpx
 
@@ -1175,6 +1234,24 @@ def _screen_id(screen):
 def _screen_name(screen):
     """Canonical screen name: support both name and screen_name."""
     return screen.get("name") or screen.get("screen_name") or _screen_id(screen)
+
+
+# =============================================================================
+# Cross-Platform Pause Support
+# =============================================================================
+_pause_flag_path = None
+
+def set_pause_flag_path(path: str):
+    """Set the path for the pause flag file (used on Windows)."""
+    global _pause_flag_path
+    _pause_flag_path = path
+
+async def check_pause():
+    """Check if paused via flag file and wait until resumed."""
+    if not _pause_flag_path:
+        return
+    while os.path.exists(_pause_flag_path):
+        await asyncio.sleep(0.5)
 
 
 # =============================================================================
@@ -1455,123 +1532,163 @@ class DistractionAgent:
     async def _open_browser(self, d: dict):
         url = d.get("url", "https://google.com")
         duration = d.get("duration", 10)
+        import subprocess
         
-        # Open browser with URL (Cmd+Space, type browser, enter, Cmd+L, type URL)
-        if sys.platform == "darwin":
-            # macOS: Open Safari/default browser
-            import subprocess
+        if IS_WIN:
+            os.startfile(url)
+        elif IS_MAC:
             subprocess.Popen(["open", url])
-            await asyncio.sleep(2)
-            
-            # Simulate reading
-            for _ in range(int(duration / 3)):
-                pyautogui.scroll(-2)  # Scroll down
-                await asyncio.sleep(1)
-            
-            # Close tab (Cmd+W)
-            pyautogui.hotkey("command", "w")
-            await asyncio.sleep(0.5)
         else:
-            # Windows: open URL
-            import subprocess
-            subprocess.Popen(["start", url], shell=True)
-            await asyncio.sleep(duration)
-            pyautogui.hotkey("alt", "F4")
+            subprocess.Popen(["xdg-open", url])
+        
+        await asyncio.sleep(2)
+        
+        # Simulate reading
+        for _ in range(int(duration / 3)):
+            pyautogui.scroll(-2)
+            await asyncio.sleep(1)
+        
+        # Close tab
+        pyautogui.hotkey(MOD_KEY, "w")
+        await asyncio.sleep(0.5)
     
     async def _open_pdf(self, d: dict):
         duration = d.get("duration", 10)
+        import subprocess
+        import glob
         
-        if sys.platform == "darwin":
-            # Open a random PDF from Downloads or Documents
-            import subprocess
-            import glob
-            pdfs = glob.glob(os.path.expanduser("~/Downloads/*.pdf")) + \\
-                   glob.glob(os.path.expanduser("~/Documents/*.pdf"))
-            if pdfs:
-                import random
-                pdf = random.choice(pdfs)
+        pdfs = glob.glob(os.path.expanduser("~/Downloads/*.pdf")) + \\
+               glob.glob(os.path.expanduser("~/Documents/*.pdf"))
+        if pdfs:
+            import random
+            pdf = random.choice(pdfs)
+            
+            if IS_WIN:
+                os.startfile(pdf)
+            elif IS_MAC:
                 subprocess.Popen(["open", pdf])
-                await asyncio.sleep(2)
-                
-                # Scroll through
-                for _ in range(int(duration / 2)):
-                    pyautogui.scroll(-3)
-                    await asyncio.sleep(0.5)
-                
-                # Close (Cmd+W)
-                pyautogui.hotkey("command", "w")
             else:
-                print("   (No PDFs found, skipping)")
+                subprocess.Popen(["xdg-open", pdf])
+            
+            await asyncio.sleep(2)
+            
+            # Scroll through
+            for _ in range(int(duration / 2)):
+                pyautogui.scroll(-3)
+                await asyncio.sleep(0.5)
+            
+            # Close
+            pyautogui.hotkey(MOD_KEY, "w")
+        else:
+            print("   (No PDFs found, skipping)")
     
     async def _check_email(self, d: dict):
         duration = d.get("duration", 10)
+        import subprocess
         
-        if sys.platform == "darwin":
-            import subprocess
-            # Open Mail app
+        if IS_WIN:
+            # Open default mail client
+            try:
+                os.startfile("mailto:")
+            except Exception:
+                subprocess.Popen(["start", "mailto:"], shell=True)
+        elif IS_MAC:
             subprocess.Popen(["open", "-a", "Mail"])
-            await asyncio.sleep(3)
-            
-            # Look around
-            await asyncio.sleep(duration - 3)
-            
-            # Close/minimize (Cmd+H to hide)
-            pyautogui.hotkey("command", "h")
+        else:
+            subprocess.Popen(["xdg-open", "mailto:"])
+        
+        await asyncio.sleep(3)
+        await asyncio.sleep(duration - 3)
+        
+        # Hide/minimize
+        if IS_WIN:
+            pyautogui.hotkey("alt", "F4")
+        else:
+            pyautogui.hotkey(MOD_KEY, "h")
     
     async def _use_calculator(self, d: dict):
         duration = d.get("duration", 5)
+        import subprocess
+        import random
         
-        if sys.platform == "darwin":
-            import subprocess
+        if IS_WIN:
+            subprocess.Popen(["calc.exe"])
+        elif IS_MAC:
             subprocess.Popen(["open", "-a", "Calculator"])
-            await asyncio.sleep(1)
-            
-            # Type some numbers
-            import random
-            nums = [str(random.randint(1, 999)) for _ in range(3)]
-            ops = ["+", "-", "*"]
-            for i, num in enumerate(nums):
-                pyautogui.typewrite(num)
-                if i < len(nums) - 1:
-                    pyautogui.press(random.choice(ops))
-            pyautogui.press("enter")
-            
-            await asyncio.sleep(duration)
-            pyautogui.hotkey("command", "w")
+        else:
+            subprocess.Popen(["gnome-calculator"], stderr=subprocess.DEVNULL)
+        
+        await asyncio.sleep(1)
+        
+        # Type some numbers
+        nums = [str(random.randint(1, 999)) for _ in range(3)]
+        ops = ["+", "-", "*"]
+        for i, num in enumerate(nums):
+            pyautogui.typewrite(num)
+            if i < len(nums) - 1:
+                pyautogui.press(random.choice(ops))
+        pyautogui.press("enter")
+        
+        await asyncio.sleep(duration)
+        if IS_WIN:
+            pyautogui.hotkey("alt", "F4")
+        else:
+            pyautogui.hotkey(MOD_KEY, "w")
     
     async def _open_notes(self, d: dict):
         duration = d.get("duration", 8)
+        import subprocess
         
-        if sys.platform == "darwin":
-            import subprocess
+        if IS_WIN:
+            subprocess.Popen(["notepad.exe"])
+        elif IS_MAC:
             subprocess.Popen(["open", "-a", "Notes"])
-            await asyncio.sleep(2)
-            
-            # Type a quick note
-            pyautogui.hotkey("command", "n")  # New note
+        else:
+            subprocess.Popen(["gedit"], stderr=subprocess.DEVNULL)
+        
+        await asyncio.sleep(2)
+        
+        # Type a quick note
+        if IS_MAC:
+            pyautogui.hotkey("command", "n")
             await asyncio.sleep(0.5)
-            note = f"TODO: {d.get('action', 'follow up')}"
-            pyautogui.typewrite(note, interval=0.05)
-            
-            await asyncio.sleep(duration - 3)
-            pyautogui.hotkey("command", "h")  # Hide
+        note = f"TODO: {d.get('action', 'follow up')}"
+        pyautogui.typewrite(note, interval=0.05)
+        
+        await asyncio.sleep(duration - 3)
+        if IS_WIN:
+            pyautogui.hotkey("alt", "F4")
+            await asyncio.sleep(0.3)
+            pyautogui.press("tab")  # Move to "Don't Save"
+            pyautogui.press("enter")
+        else:
+            pyautogui.hotkey(MOD_KEY, "h")  # Hide
     
     async def _browse_finder(self, d: dict):
-        path = d.get("path", "~/Documents")
+        browse_path = d.get("path", "~/Documents")
         duration = d.get("duration", 10)
+        import subprocess
         
-        if sys.platform == "darwin":
-            import subprocess
-            subprocess.Popen(["open", os.path.expanduser(path)])
-            await asyncio.sleep(2)
-            
-            # Browse around
-            for _ in range(int(duration / 2)):
-                pyautogui.press("down")
-                await asyncio.sleep(0.3)
-            
-            await asyncio.sleep(1)
-            pyautogui.hotkey("command", "w")
+        expanded = os.path.expanduser(browse_path)
+        if IS_WIN:
+            subprocess.Popen(["explorer", expanded])
+        elif IS_MAC:
+            subprocess.Popen(["open", expanded])
+        else:
+            subprocess.Popen(["xdg-open", expanded])
+        
+        await asyncio.sleep(2)
+        
+        # Browse around
+        for _ in range(int(duration / 2)):
+            pyautogui.press("down")
+            await asyncio.sleep(0.3)
+        
+        await asyncio.sleep(1)
+        if IS_WIN:
+            pyautogui.hotkey("alt", "F4")
+        else:
+            pyautogui.hotkey(MOD_KEY, "w")
     
     def print_summary(self):
         if self.distractions_performed:
@@ -2016,6 +2133,9 @@ class VerifiedOrchestrator:
                 screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
                 for action in screen_actions:
+                    # Check for pause (cross-platform)
+                    await check_pause()
+                    
                     success, action_events = await self.execute_verified(action, elements)
                     for evt in action_events:
                         entry = {
@@ -2345,6 +2465,9 @@ class SimplePlayer:
                 screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
                 for action in screen_actions:
+                    # Check for pause (cross-platform)
+                    await check_pause()
+                    
                     action_type = (action.get('type') or '').lower()
                     target = action.get('target_element_id') or action.get('element_id')
                     x, y = None, None
@@ -2622,7 +2745,13 @@ def main():
     parser.add_argument('--distractions', '-d', action='store_true', help='Enable random distractions')
     parser.add_argument('--distraction-freq', '-f', type=float, default=0.2, help='Distraction frequency 0.0-1.0')
     parser.add_argument('--smart-distractions', action='store_true', help='Use LLM for context-aware distractions')
+    # Cross-platform pause support
+    parser.add_argument('--pause-flag', default=None, help='Path to pause flag file (for Windows pause/resume)')
     args = parser.parse_args()
+    
+    # Setup cross-platform pause if flag path provided
+    if args.pause_flag:
+        set_pause_flag_path(args.pause_flag)
     
     success = asyncio.run(run(args))
     sys.exit(0 if success else 1)

@@ -27,6 +27,7 @@ echo "   Target: $PYTHON_DIR"
 echo ""
 
 # Detect platform
+IS_WIN=false
 if [[ "$OSTYPE" == "darwin"* ]]; then
     if [[ $(uname -m) == "arm64" ]]; then
         PLATFORM="aarch64-apple-darwin"
@@ -38,6 +39,10 @@ if [[ "$OSTYPE" == "darwin"* ]]; then
 elif [[ "$OSTYPE" == "linux"* ]]; then
     PLATFORM="x86_64-unknown-linux-gnu"
     TRIPLE="x86_64-unknown-linux-gnu"
+elif [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "cygwin" ]] || [[ "$OSTYPE" == "win32" ]]; then
+    PLATFORM="x86_64-pc-windows-msvc-shared"
+    TRIPLE="x86_64-pc-windows-msvc-shared"
+    IS_WIN=true
 else
     echo -e "${RED}❌ Unsupported platform: $OSTYPE${NC}"
     exit 1
@@ -69,8 +74,12 @@ echo -e "${YELLOW}📦 Extracting...${NC}"
 tar -xzf "$TARBALL" -C "$PYTHON_DIR"
 rm "$TARBALL"
 
-# The extracted structure is python/bin/python3, etc.
-PYTHON_BIN="$PYTHON_DIR/python/bin/python3"
+# The extracted structure is python/bin/python3 (Unix) or python/python.exe (Windows)
+if [ "$IS_WIN" = true ]; then
+    PYTHON_BIN="$PYTHON_DIR/python/python.exe"
+else
+    PYTHON_BIN="$PYTHON_DIR/python/bin/python3"
+fi
 
 if [ ! -f "$PYTHON_BIN" ]; then
     echo -e "${RED}❌ Python binary not found at $PYTHON_BIN${NC}"
@@ -100,9 +109,12 @@ CONTROL_PACKAGES="pyautogui pynput"
 # Build tools for creating standalone executables
 BUILD_PACKAGES="pyinstaller"
 
-# macOS specific
+# Platform-specific packages
 if [[ "$OSTYPE" == "darwin"* ]]; then
     PLATFORM_PACKAGES="pyobjc-framework-Quartz"
+elif [ "$IS_WIN" = true ]; then
+    # Windows: pywin32 for automation support
+    PLATFORM_PACKAGES="pywin32"
 else
     PLATFORM_PACKAGES=""
 fi
@@ -141,15 +153,25 @@ print('All packages OK')
 "
 
 # Create a wrapper script
-WRAPPER="$PYTHON_DIR/python/run-orchestrator.sh"
-cat > "$WRAPPER" << 'EOF'
+if [ "$IS_WIN" = true ]; then
+    WRAPPER="$PYTHON_DIR/python/run-orchestrator.bat"
+    cat > "$WRAPPER" << 'EOF'
+@echo off
+REM Orchestrator launcher - uses bundled Python
+set SCRIPT_DIR=%~dp0
+"%SCRIPT_DIR%python.exe" %*
+EOF
+else
+    WRAPPER="$PYTHON_DIR/python/run-orchestrator.sh"
+    cat > "$WRAPPER" << 'EOF'
 #!/bin/bash
 # Orchestrator launcher - uses bundled Python
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="$SCRIPT_DIR/bin/python3"
 exec "$PYTHON" "$@"
 EOF
-chmod +x "$WRAPPER"
+    chmod +x "$WRAPPER"
+fi
 
 # Calculate size
 SIZE=$(du -sh "$PYTHON_DIR" | cut -f1)
@@ -159,5 +181,10 @@ echo -e "${GREEN}✅ Python bundle complete!${NC}"
 echo "   Location: $PYTHON_DIR"
 echo "   Size: $SIZE"
 echo ""
-echo "   To use in Electron:"
-echo "   const pythonPath = path.join(process.resourcesPath, 'python', 'bin', 'python3');"
+if [ "$IS_WIN" = true ]; then
+    echo "   To use in Electron (Windows):"
+    echo "   const pythonPath = path.join(process.resourcesPath, 'python', 'python.exe');"
+else
+    echo "   To use in Electron (macOS/Linux):"
+    echo "   const pythonPath = path.join(process.resourcesPath, 'python', 'bin', 'python3');"
+fi

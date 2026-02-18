@@ -27,6 +27,7 @@ echo "   Target: $NODE_DIR"
 echo ""
 
 # Detect platform
+IS_WIN=false
 if [[ "$OSTYPE" == "darwin"* ]]; then
     if [[ $(uname -m) == "arm64" ]]; then
         PLATFORM="darwin-arm64"
@@ -35,6 +36,9 @@ if [[ "$OSTYPE" == "darwin"* ]]; then
     fi
 elif [[ "$OSTYPE" == "linux"* ]]; then
     PLATFORM="linux-x64"
+elif [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "cygwin" ]] || [[ "$OSTYPE" == "win32" ]]; then
+    PLATFORM="win-x64"
+    IS_WIN=true
 else
     echo -e "${RED}❌ Unsupported platform: $OSTYPE${NC}"
     exit 1
@@ -50,26 +54,41 @@ fi
 
 mkdir -p "$NODE_DIR"
 
-# Download Node.js
-DOWNLOAD_URL="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${PLATFORM}.tar.gz"
+# Download Node.js (Windows uses .zip, others use .tar.gz)
+if [ "$IS_WIN" = true ]; then
+    DOWNLOAD_URL="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${PLATFORM}.zip"
+    ARCHIVE="$NODE_DIR/node.zip"
+else
+    DOWNLOAD_URL="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${PLATFORM}.tar.gz"
+    ARCHIVE="$NODE_DIR/node.tar.gz"
+fi
 
 echo ""
 echo -e "${YELLOW}📥 Downloading Node.js...${NC}"
 echo "   URL: $DOWNLOAD_URL"
 
-TARBALL="$NODE_DIR/node.tar.gz"
-curl -L -o "$TARBALL" "$DOWNLOAD_URL"
+curl -L -o "$ARCHIVE" "$DOWNLOAD_URL"
 
 echo ""
 echo -e "${YELLOW}📦 Extracting...${NC}"
-tar -xzf "$TARBALL" -C "$NODE_DIR"
-rm "$TARBALL"
+if [ "$IS_WIN" = true ]; then
+    unzip -q "$ARCHIVE" -d "$NODE_DIR"
+else
+    tar -xzf "$ARCHIVE" -C "$NODE_DIR"
+fi
+rm "$ARCHIVE"
 
 # Rename to simpler path
 mv "$NODE_DIR/node-v${NODE_VERSION}-${PLATFORM}" "$NODE_DIR/node"
 
-NODE_BIN="$NODE_DIR/node/bin/node"
-NPM_BIN="$NODE_DIR/node/bin/npm"
+# Set binary paths based on platform
+if [ "$IS_WIN" = true ]; then
+    NODE_BIN="$NODE_DIR/node/node.exe"
+    NPM_BIN="$NODE_DIR/node/npm.cmd"
+else
+    NODE_BIN="$NODE_DIR/node/bin/node"
+    NPM_BIN="$NODE_DIR/node/bin/npm"
+fi
 
 if [ ! -f "$NODE_BIN" ]; then
     echo -e "${RED}❌ Node binary not found at $NODE_BIN${NC}"
@@ -144,6 +163,12 @@ echo "   Node.js: $NODE_SIZE"
 echo "   Template: $TEMPLATE_SIZE"
 echo "   Total: $TOTAL_SIZE"
 echo ""
-echo "   To use in Electron:"
-echo "   const nodePath = path.join(process.resourcesPath, 'node', 'bin', 'node');"
-echo "   const npmPath = path.join(process.resourcesPath, 'node', 'bin', 'npm');"
+if [ "$IS_WIN" = true ]; then
+    echo "   To use in Electron (Windows):"
+    echo "   const nodePath = path.join(process.resourcesPath, 'node', 'node.exe');"
+    echo "   const npmPath = path.join(process.resourcesPath, 'node', 'npm.cmd');"
+else
+    echo "   To use in Electron (macOS/Linux):"
+    echo "   const nodePath = path.join(process.resourcesPath, 'node', 'bin', 'node');"
+    echo "   const npmPath = path.join(process.resourcesPath, 'node', 'bin', 'npm');"
+fi
