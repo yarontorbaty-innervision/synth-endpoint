@@ -1222,6 +1222,14 @@ import platform
 from datetime import datetime
 from typing import Optional
 
+# Fix Windows console encoding for emoji/unicode output
+if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
 MOD_KEY = 'ctrl' if IS_WIN else 'command'  # Platform modifier key
