@@ -1296,14 +1296,24 @@ class OSController:
     def __init__(self, speed: float = 1.0):
         self.speed = speed
         self.keyboard = KeyboardController()
-        pyautogui.FAILSAFE = True
+        pyautogui.FAILSAFE = False  # Disable fail-safe for headless/RDP environments
         pyautogui.PAUSE = 0.05
+        # Cache screen size for coordinate clamping
+        self._screen_w, self._screen_h = pyautogui.size()
+    
+    def _clamp(self, x: int, y: int) -> tuple:
+        """Clamp coordinates to valid screen bounds (handles RDP negative coords)."""
+        x = max(0, min(x, self._screen_w - 1))
+        y = max(0, min(y, self._screen_h - 1))
+        return x, y
     
     def move_to(self, x: int, y: int, duration: float = 0.5):
+        x, y = self._clamp(x, y)
         pyautogui.moveTo(x, y, duration=duration / self.speed)
     
     def click(self, x: int = None, y: int = None):
         if x and y:
+            x, y = self._clamp(x, y)
             pyautogui.click(x, y)
         else:
             pyautogui.click()
