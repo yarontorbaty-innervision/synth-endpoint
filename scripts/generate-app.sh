@@ -107,9 +107,14 @@ if [ -z "$WORKFLOW" ] && [ -z "$PROMPT" ]; then
     exit 1
 fi
 
+# Resolve paths to absolute before any cd changes cwd
+if [ -n "$WORKFLOW" ]; then
+    WORKFLOW="$(cd "$(dirname "$WORKFLOW")" && pwd)/$(basename "$WORKFLOW")"
+fi
+
 # Default output to the directory containing the workflow
 if [ -z "$OUTPUT" ] && [ -n "$WORKFLOW" ]; then
-    OUTPUT="$(cd "$(dirname "$WORKFLOW")" && pwd)"
+    OUTPUT="$(dirname "$WORKFLOW")"
 fi
 
 if [ -z "$OUTPUT" ]; then
@@ -118,21 +123,18 @@ if [ -z "$OUTPUT" ]; then
     exit 1
 fi
 
+OUTPUT="$(mkdir -p "$OUTPUT" && cd "$OUTPUT" && pwd)"
+
 # Setup Python environment
 echo -e "${YELLOW}🐍 Activating Python environment...${NC}"
 cd "$ANALYZER_DIR"
 source venv/bin/activate
 
-# Create output directory
-mkdir -p "$OUTPUT"
-
 # Generate
 if [ -n "$WORKFLOW" ]; then
     echo -e "${GREEN}📋 Generating app from workflow: $WORKFLOW${NC}"
     # Copy workflow into output dir (skip if already there)
-    WORKFLOW_ABS="$(cd "$(dirname "$WORKFLOW")" && pwd)/$(basename "$WORKFLOW")"
-    OUTPUT_ABS="$(cd "$OUTPUT" && pwd)"
-    if [ "$WORKFLOW_ABS" != "$OUTPUT_ABS/workflow.json" ]; then
+    if [ "$WORKFLOW" != "$OUTPUT/workflow.json" ]; then
         cp "$WORKFLOW" "$OUTPUT/workflow.json"
     fi
     python -c "

@@ -25,6 +25,7 @@ class VerifiedOrchestrator:
         self.title_bar_height = 28  # Default, will be updated from app
         self.viewport_width = 1200   # Default, will be updated from app
         self.viewport_height = 800   # Default, will be updated from app
+        self.control_panel_top = self.viewport_height  # Default: bottom of viewport
         self.screen_width, self.screen_height = pyautogui.size()
         
         # Distraction agent
@@ -85,6 +86,13 @@ class VerifiedOrchestrator:
             self.title_bar_height = data['window'].get('titleBarHeight', 28)
             self.viewport_width = data['window'].get('innerWidth', self.viewport_width)
             self.viewport_height = data['window'].get('innerHeight', self.viewport_height)
+            self.control_panel_top = data['window'].get('controlPanelTop', self.viewport_height)
+            self.os.set_bounds(
+                self.window_offset, self.title_bar_height,
+                self.viewport_width, self.viewport_height,
+                self.control_panel_top,
+                allow_outside=bool(self.distractor),
+            )
         return data
     
     async def navigate_to(self, screen_id: str):
@@ -98,8 +106,7 @@ class VerifiedOrchestrator:
         Log panel starts hidden so we only reserve space for the control bar.
         Returns the refreshed elements dict after any scrolling.
         """
-        PANEL_RESERVED = 60  # control panel (~52px) + small margin
-        safe_bottom = self.viewport_height - PANEL_RESERVED
+        safe_bottom = self.control_panel_top
         max_scrolls = 10
         for scroll_num in range(max_scrolls):
             elem = elements.get(element_id)
@@ -243,6 +250,36 @@ class VerifiedOrchestrator:
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": ""}]
                 return (False, events)
             
+            # Pre-flight bounds check — corrective action before any mouse movement
+            if x is not None and y is not None:
+                zone = self.os.check_bounds(x, y)
+                if zone == 'control_panel':
+                    # Element is obscured by the control panel — try scrolling it into view
+                    if target:
+                        elements = await self.ensure_element_visible(target, elements)
+                        if target in elements:
+                            elem = elements[target]
+                            x = self.window_offset[0] + elem['centerX']
+                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                    if self.os.check_bounds(x, y) == 'control_panel':
+                        print(f"   ⚠️  [{target}] still in control panel zone after scroll")
+                elif zone == 'outside_window':
+                    # Stale window position — refocus and re-query before acting
+                    print(f"   ⚠️  [{target or action_type}] coords ({x},{y}) outside window — refocusing")
+                    await self.focus_window()
+                    state = await self.get_elements()
+                    elements = state.get('elements', {})
+                    if target and target in elements:
+                        elem = elements[target]
+                        x = self.window_offset[0] + elem['centerX']
+                        y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                elif zone == 'off_screen':
+                    print(f"   ⚠️  Skipping: coords ({x},{y}) are off-screen")
+                    ts = datetime.now().isoformat()
+                    gt = await self.get_screen_text()
+                    self.stats["failed"] += 1
+                    return (False, [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}])
+
             # Handle type actions — emit click event + type event when focus click present
             if action_type in ('type', 'input', 'text_input'):
                 text = action.get('value') or action.get('text', 'test')

@@ -20,6 +20,15 @@ async def run(args):
     print(f"\n📋 {workflow.get('name', 'Workflow')}")
     print(f"   Screens: {len(workflow.get('screens', []))}")
 
+    # Resolve output directory: --output takes priority, then --screenshots, then temp
+    if args.output:
+        import os as _os
+        screenshots_dir = args.output
+        _os.makedirs(screenshots_dir, exist_ok=True)
+        print(f"   📁 Output: {screenshots_dir}")
+    else:
+        screenshots_dir = args.screenshots  # may be None; constructors handle that
+
     loop_count = 0
     while True:
         loop_count += 1
@@ -32,14 +41,14 @@ async def run(args):
         if args.verify:
             player = VerifiedOrchestrator(
                 workflow, args.app_url, args.speed,
-                args.provider, args.api_key, args.retries, args.screenshots,
+                args.provider, args.api_key, args.retries, screenshots_dir,
                 args.distractions, args.distraction_freq, args.smart_distractions
             )
         else:
             player = SimplePlayer(
                 workflow, args.app_url, args.speed,
                 args.distractions, args.distraction_freq, args.smart_distractions, args.api_key,
-                args.screenshots
+                screenshots_dir
             )
 
         print("\n🔌 Connecting...")
@@ -88,6 +97,7 @@ def main():
     parser.add_argument('--provider', '-p', choices=['local', 'gemini'], default='local')
     parser.add_argument('--api-key', '-k', help='Gemini API key')
     parser.add_argument('--retries', '-r', type=int, default=3, help='Max retries per action')
+    parser.add_argument('--output', '-o', default=None, help='Session output directory for screenshots and logs')
     parser.add_argument('--screenshots', default=None, help='Screenshots directory (default: system temp)')
     parser.add_argument('--cleanup', '-c', action='store_true', help='Clean up screenshots after session (keeps failures)')
     parser.add_argument('--loop', '-l', action='store_true', help='Loop continuously (restart when finished)')
