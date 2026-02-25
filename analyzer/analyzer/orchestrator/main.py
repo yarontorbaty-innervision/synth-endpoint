@@ -1,0 +1,111 @@
+# =============================================================================
+# Main
+# =============================================================================
+async def run(args):
+    print(f"🎮 Synth Endpoint Orchestrator")
+    print(f"   Workflow: {args.workflow}")
+    print(f"   Speed: {args.speed}x")
+    print(f"   Mode: {'VERIFIED' if args.verify else 'SIMPLE'}")
+    if args.verify:
+        print(f"   Provider: {args.provider}")
+    if args.distractions:
+        mode = "SMART" if args.smart_distractions else "RANDOM"
+        print(f"   💭 Distractions: {mode} ({int(args.distraction_freq * 100)}% chance)")
+    if args.loop:
+        print(f"   🔄 Loop: ENABLED (continuous)")
+
+    with open(args.workflow) as f:
+        workflow = json.load(f)
+
+    print(f"\n📋 {workflow.get('name', 'Workflow')}")
+    print(f"   Screens: {len(workflow.get('screens', []))}")
+
+    loop_count = 0
+    while True:
+        loop_count += 1
+
+        if args.loop and loop_count > 1:
+            print(f"\n{'='*50}")
+            print(f"🔄 LOOP #{loop_count}")
+            print(f"{'='*50}")
+
+        if args.verify:
+            player = VerifiedOrchestrator(
+                workflow, args.app_url, args.speed,
+                args.provider, args.api_key, args.retries, args.screenshots,
+                args.distractions, args.distraction_freq, args.smart_distractions
+            )
+        else:
+            player = SimplePlayer(
+                workflow, args.app_url, args.speed,
+                args.distractions, args.distraction_freq, args.smart_distractions, args.api_key,
+                args.screenshots
+            )
+
+        print("\n🔌 Connecting...")
+        try:
+            await player.connect()
+        except Exception as e:
+            print(f"❌ Cannot connect: {e}")
+            if args.loop:
+                print("   Retrying in 5 seconds...")
+                await asyncio.sleep(5)
+                continue
+            return False
+
+        await player.focus_window()
+
+        if loop_count == 1:
+            print("\n⏱️  Starting in 3...")
+            for i in range(3, 0, -1):
+                print(f"   {i}...")
+                time.sleep(1)
+
+        print("\n▶️  Playing...")
+        await player.play()
+
+        if args.verify:
+            player.print_summary()
+            if args.cleanup:
+                player.cleanup_screenshots(keep_failures=True)
+
+        if not args.loop:
+            break
+
+        print("\n✅ Loop complete! Restarting...")
+        await asyncio.sleep(2)  # Brief pause between loops
+
+    print("\n✅ Complete!")
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Synth Orchestrator with VLM Verification & Distractions')
+    parser.add_argument('--workflow', '-w', required=True, help='Workflow JSON file')
+    parser.add_argument('--app-url', '-u', default='http://localhost:9876')
+    parser.add_argument('--speed', '-s', type=float, default=1.0)
+    parser.add_argument('--verify', '-v', action='store_true', help='Enable VLM verification')
+    parser.add_argument('--provider', '-p', choices=['local', 'gemini'], default='local')
+    parser.add_argument('--api-key', '-k', help='Gemini API key')
+    parser.add_argument('--retries', '-r', type=int, default=3, help='Max retries per action')
+    parser.add_argument('--screenshots', default=None, help='Screenshots directory (default: system temp)')
+    parser.add_argument('--cleanup', '-c', action='store_true', help='Clean up screenshots after session (keeps failures)')
+    parser.add_argument('--loop', '-l', action='store_true', help='Loop continuously (restart when finished)')
+    # Distraction options
+    parser.add_argument('--distractions', '-d', action='store_true', help='Enable random distractions')
+    parser.add_argument('--distraction-freq', '-f', type=float, default=0.2, help='Distraction frequency 0.0-1.0')
+    parser.add_argument('--smart-distractions', action='store_true', help='Use LLM for context-aware distractions')
+    # Cross-platform pause support
+    parser.add_argument('--pause-flag', default=None, help='Path to pause flag file (for Windows pause/resume)')
+    args = parser.parse_args()
+
+    # Setup cross-platform pause if flag path provided
+    if args.pause_flag:
+        set_pause_flag_path(args.pause_flag)
+
+    success = asyncio.run(run(args))
+    sys.exit(0 if success else 1)
+
+
+if __name__ == '__main__':
+    main()

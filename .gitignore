@@ -93,3 +93,7 @@ tmp/
 *.mov
 *.mkv
 !examples/*.mp4
+
+.cursor/plans
+.cursor/hooks
+AGENTS.md

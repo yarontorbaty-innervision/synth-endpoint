@@ -1,0 +1,435 @@
+# =============================================================================
+# Simple Player (no verification)
+# =============================================================================
+class SimplePlayer:
+    def __init__(self, workflow: dict, app_url: str, speed: float = 1.0,
+                 distractions: bool = False, distraction_freq: float = 0.2,
+                 smart_distractions: bool = False, api_key: str = None,
+                 screenshots_dir: str = None):
+        self.workflow = workflow
+        self.app_url = app_url.rstrip('/')
+        self.speed = speed
+        self.os = OSController(speed)
+        self.client = httpx.AsyncClient(timeout=10.0)
+        self.window_offset = (0, 0)
+        self.title_bar_height = 28  # Default, will be updated from app
+        self.viewport_width = 1200   # Default, will be updated from app
+        self.viewport_height = 800   # Default, will be updated from app
+        self.screen_width, self.screen_height = pyautogui.size()
+        self.session_log = []
+        self.session_start = datetime.now().isoformat()
+        import tempfile
+        if screenshots_dir is None:
+            screenshots_dir = os.path.join(tempfile.gettempdir(), 'synth-screenshots')
+        self.screenshots_dir = screenshots_dir
+        os.makedirs(self.screenshots_dir, exist_ok=True)
+        self.log_dir = os.path.join(tempfile.gettempdir(), 'synth-session-logs')
+        
+        # Distraction agent
+        self.distractor = None
+        if distractions:
+            vlm = VLMVerifier("gemini", api_key) if smart_distractions and api_key else None
+            self.distractor = DistractionAgent(
+                self.os, frequency=distraction_freq,
+                smart=smart_distractions, vlm=vlm
+            )
+    
+    async def connect(self, max_retries: int = 10, delay: float = 1.0):
+        """Connect to the Electron app with retries."""
+        for attempt in range(max_retries):
+            try:
+                resp = await self.client.get(f"{self.app_url}/status")
+                data = resp.json()
+                if data.get('window'):
+                    self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+                    self.title_bar_height = data['window'].get('titleBarHeight', 28)
+                print(f"   ✓ Connected on attempt {attempt + 1}")
+                return
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    print(f"   Retry {attempt + 1}/{max_retries}: {e}")
+                    await asyncio.sleep(delay)
+                else:
+                    raise Exception(f"All connection attempts failed: {e}")
+    
+    def _normalize_bbox(self, elem: dict) -> dict:
+        return _normalize_element_bbox(
+            elem, self.window_offset, self.title_bar_height,
+            self.screen_width, self.screen_height,
+        )
+
+    def _visible_elements_list(self, elements: dict) -> list[dict]:
+        return [
+            {"id": eid, **self._normalize_bbox(elem)}
+            for eid, elem in elements.items()
+            if elem.get('visible', True)
+        ]
+
+    async def focus_window(self):
+        await self.client.post(f"{self.app_url}/focus-window")
+        await asyncio.sleep(0.3)
+    
+    async def get_elements(self) -> dict:
+        resp = await self.client.get(f"{self.app_url}/elements")
+        data = resp.json()
+        # Update window offset, title bar height, and viewport size
+        if data.get('window'):
+            self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+            self.title_bar_height = data['window'].get('titleBarHeight', 28)
+            self.viewport_width = data['window'].get('innerWidth', self.viewport_width)
+            self.viewport_height = data['window'].get('innerHeight', self.viewport_height)
+        return data
+    
+    async def navigate_to(self, screen_id: str):
+        await self.client.post(f"{self.app_url}/navigate/{screen_id}")
+        await asyncio.sleep(0.3)
+    
+    async def ensure_element_visible(self, element_id: str, elements: dict) -> dict:
+        """Scroll with the mouse wheel until the target element is within the visible viewport.
+        
+        The safe zone excludes the fixed control panel at the bottom (~60px).
+        Log panel starts hidden so we only reserve space for the control bar.
+        Returns the refreshed elements dict after any scrolling.
+        """
+        PANEL_RESERVED = 60  # control panel (~52px) + small margin
+        safe_bottom = self.viewport_height - PANEL_RESERVED
+        max_scrolls = 10
+        for scroll_num in range(max_scrolls):
+            elem = elements.get(element_id)
+            if not elem:
+                return elements
+            cy = elem['centerY']
+            # Element is within the safe clickable area — no scroll needed
+            if 0 <= cy <= safe_bottom:
+                return elements
+            # Move mouse to center of app, then scroll
+            center_x = self.window_offset[0] + self.viewport_width // 2
+            center_y = self.window_offset[1] + self.viewport_height // 2 + self.title_bar_height
+            self.os.move_to(center_x, center_y, 0.15)
+            direction = 'down' if cy > safe_bottom else 'up'
+            scroll_amount = -3 if direction == 'down' else 3
+            pyautogui.scroll(scroll_amount)
+            print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom})")
+            self.session_log.append({
+                "timestamp": datetime.now().isoformat(),
+                "event": "action",
+                "action_type": "SCROLL",
+                "direction": direction,
+                "target": element_id,
+                "element_cy": cy,
+                "safe_bottom": safe_bottom,
+                "scroll_iteration": scroll_num + 1,
+                "elements": self._visible_elements_list(elements),
+            })
+            await asyncio.sleep(0.2)
+            # Re-query bounds after scrolling
+            state = await self.get_elements()
+            elements = state.get('elements', {})
+        return elements
+    
+    async def get_screen_text(self) -> dict:
+        """Fetch current screen text from app (for OCR ground truth). Returns {} on failure."""
+        try:
+            resp = await self.client.get(f"{self.app_url}/screen-text")
+            return resp.json()
+        except Exception:
+            return {}
+    
+    async def _click_and_capture(self) -> tuple[str, dict]:
+        """Click and capture (timestamp, ground_truth) mirroring production timing.
+
+        Production screen-capture-desktop records clickUnixMs ~100ms after the
+        physical click (post-AppleScript context lookup), then captures the JPEG
+        frame later showing post-click screen state.
+        """
+        self.os.click()
+        await asyncio.sleep(0.1)  # ~AppleScript round-trip
+        ts = datetime.now().isoformat()
+        gt = await self.get_screen_text()
+        return ts, gt
+
+    async def _type_and_capture(self, text: str) -> tuple[str, dict]:
+        """Type text and capture (timestamp, ground_truth) after typing completes.
+
+        Captures post-type screen state so GT matches what the frame recorder
+        sees (keyboard frames are captured during/after keystrokes).
+        """
+        self.os.type_text(str(text))
+        self.os.press_key('tab')
+        await asyncio.sleep(0.15)
+        ts = datetime.now().isoformat()
+        gt = await self.get_screen_text()
+        await asyncio.sleep(0.5 / self.speed)
+        return ts, gt
+
+    def _save_session_log(self) -> Optional[str]:
+        """Write session log to JSON. Returns path or None."""
+        if not self.session_log:
+            return None
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+            ended_at = datetime.now().isoformat()
+            log_path = os.path.join(
+                self.log_dir,
+                f"session_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            )
+            with open(log_path, "w") as f:
+                json.dump({
+                    "workflow_name": self.workflow.get("name", "Workflow"),
+                    "started_at": self.session_start,
+                    "ended_at": ended_at,
+                    "screenshots_dir": self.screenshots_dir,
+                    "display": {
+                        "screen_width": self.screen_width,
+                        "screen_height": self.screen_height,
+                        "viewport_width": self.viewport_width,
+                        "viewport_height": self.viewport_height,
+                    },
+                    "events": self.session_log,
+                }, f, indent=2)
+            return log_path
+        except Exception as e:
+            print(f"   ⚠️  Could not save session log: {e}")
+            return None
+    
+    async def play(self):
+        screens = self.workflow.get('screens', [])
+        actions = self.workflow.get('actions', [])
+        iterations = self.workflow.get('iterations', 1)
+        
+        # Setup distractions if enabled
+        if self.distractor:
+            await self.distractor.setup(
+                self.workflow.get('name', 'Workflow'),
+                self.workflow.get('description', '')
+            )
+        
+        total_screens = len(screens) * iterations
+        screen_num = 0
+        
+        for iteration in range(iterations):
+            if iterations > 1:
+                print(f"\n🔄 Iteration {iteration + 1}/{iterations}")
+            
+            for i, screen in enumerate(screens):
+                screen_num += 1
+                screen_id = _screen_id(screen)
+                screen_name = _screen_name(screen)
+                print(f"\n📺 Screen {screen_num}/{total_screens}: {screen_name}")
+                
+                state = await self.get_elements()
+                if state.get('screen') != screen_id:
+                    await self.navigate_to(screen_id)
+                    state = await self.get_elements()
+                
+                ground_truth_text = await self.get_screen_text()
+                elements = state.get('elements', {})
+                screen_screenshot, _ = _capture_screenshot(self.screenshots_dir, screen_id)
+                self.session_log.append({
+                    "timestamp": datetime.now().isoformat(),
+                    "event": "screen",
+                    "screen_id": screen_id,
+                    "screen_name": screen_name,
+                    "iteration": iteration + 1,
+                    "screen_index": i + 1,
+                    "ground_truth_text": ground_truth_text,
+                    "screenshot": os.path.basename(screen_screenshot) if screen_screenshot else None,
+                    "elements": self._visible_elements_list(elements),
+                })
+                
+                screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
+                
+                for action in screen_actions:
+                    # Check for pause (cross-platform)
+                    await check_pause()
+                    
+                    action_type = (action.get('type') or '').lower()
+                    target = action.get('target_element_id') or action.get('element_id')
+                    x, y = None, None
+                    action_success = True
+                    
+                    # Ensure target is scrolled into the visible viewport, then resolve coords
+                    if target and target in elements:
+                        elements = await self.ensure_element_visible(target, elements)
+                        if target in elements:
+                            elem = elements[target]
+                            x = self.window_offset[0] + elem['centerX']
+                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                    # Fall back to x,y coordinates from action itself
+                    elif action.get('x') is not None and action.get('y') is not None:
+                        x = self.window_offset[0] + action['x']
+                        y = self.window_offset[1] + action['y'] + self.title_bar_height
+                    
+                    ground_truth_text: dict = {}
+                    action_timestamp: str = ""
+                    action_events: list[dict] | None = None  # set by type branch only
+                    # Handle wait (auto-success)
+                    if action_type == 'wait':
+                        duration_ms = action.get('duration') or 1000
+                        await asyncio.sleep(duration_ms / 1000.0)
+                        print(f"   ⏳ Waiting {duration_ms}ms")
+                        action_timestamp = datetime.now().isoformat()
+                        ground_truth_text = await self.get_screen_text()
+                    # Handle navigate
+                    elif action_type == 'navigate':
+                        target_sid = action.get('target_screen_id')
+                        if target_sid:
+                            print(f"   🔀 Navigating to {target_sid}")
+                            await self.navigate_to(target_sid)
+                            await asyncio.sleep(0.3 / self.speed)
+                            state = await self.get_elements()
+                            elements = state.get('elements', {})
+                            action_timestamp = datetime.now().isoformat()
+                            ground_truth_text = await self.get_screen_text()
+                        else:
+                            print(f"   ⚠️  Navigate with no target_screen_id")
+                            action_success = False
+                    # Handle type actions — emit click event + type event when focus click present
+                    elif action_type in ('type', 'input', 'text_input'):
+                        text = action.get('value') or action.get('text', 'test')
+                        action_events = []
+                        if x is not None and y is not None:
+                            self.os.move_to(x, y, 0.3)
+                            click_ts, click_gt = await self._click_and_capture()
+                            print(f"   ⌨️  Typing at ({x},{y}): {text}")
+                            action_events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": target or "input"})
+                        else:
+                            # No coords: focus app, scroll input into view & click it
+                            await self.focus_window()
+                            await asyncio.sleep(0.15)
+                            input_like = ('username', 'password', 'input', 'email', 'search', 'field', 'code', 'text')
+                            for eid, elem in elements.items():
+                                if any(k in eid.lower() for k in input_like):
+                                    elements = await self.ensure_element_visible(eid, elements)
+                                    if eid in elements:
+                                        elem = elements[eid]
+                                    x = self.window_offset[0] + elem['centerX']
+                                    y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                                    self.os.move_to(x, y, 0.3)
+                                    click_ts, click_gt = await self._click_and_capture()
+                                    print(f"   ⌨️  Typing into {eid!r}: {text}")
+                                    action_events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": eid})
+                                    break
+                            else:
+                                print(f"   ⌨️  Typing: {text}")
+                        type_ts, type_gt = await self._type_and_capture(text)
+                        action_events.append({"timestamp": type_ts, "ground_truth_text": type_gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text})
+                        
+                        if self.distractor and self.distractor.should_distract():
+                            await self.distractor.perform_distraction()
+                            await self.focus_window()
+                    
+                    elif action_type == 'hover' and x is not None and y is not None:
+                        print(f"   👆 Hover at ({x},{y})")
+                        self.os.move_to(x, y, 0.3)
+                        await asyncio.sleep(0.5 / self.speed)
+                        action_timestamp = datetime.now().isoformat()
+                        ground_truth_text = await self.get_screen_text()
+
+                    elif action_type == 'drag' and x is not None and y is not None:
+                        value = action.get('value') or '75'
+                        print(f"   ↔️  Drag at ({x},{y}) to value {value}")
+                        self.os.move_to(x, y, 0.3)
+                        await asyncio.sleep(0.1)
+                        drag_offset = int(float(value)) - 50
+                        self.os.mouse_down()
+                        self.os.move_to(x + drag_offset, y, 0.3)
+                        self.os.mouse_up()
+                        await asyncio.sleep(0.2)
+                        action_timestamp = datetime.now().isoformat()
+                        ground_truth_text = await self.get_screen_text()
+
+                    elif x is not None and y is not None:
+                        if action_type in ('click', 'button_click'):
+                            print(f"   🖱️  Click at ({x},{y})")
+                            self.os.move_to(x, y, 0.3)
+                            action_timestamp, ground_truth_text = await self._click_and_capture()
+                        
+                        await asyncio.sleep(0.3 / self.speed)
+                        
+                        # Maybe distract after action
+                        if self.distractor and self.distractor.should_distract():
+                            await self.distractor.perform_distraction()
+                            await self.focus_window()
+                    else:
+                        print(f"   ⚠️  Skipping action (no coordinates): {action_type}")
+                        action_success = False
+                    # Append to session log — type branch uses action_events list, others single entry
+                    if action_events is not None:
+                        for evt in action_events:
+                            entry = {
+                                "timestamp": evt["timestamp"],
+                                "event": "action",
+                                "screen_id": screen_id,
+                                "screen_name": screen_name,
+                                "action_type": evt["action_type"],
+                                "target": evt["target"],
+                                "success": action_success,
+                                "iteration": iteration + 1,
+                                "screen_index": i + 1,
+                                "ground_truth_text": evt["ground_truth_text"],
+                            }
+                            if "value" in evt:
+                                entry["value"] = evt["value"]
+                            if evt.get("target") and evt["target"] in elements:
+                                entry.update(self._normalize_bbox(elements[evt["target"]]))
+                            entry["elements"] = self._visible_elements_list(elements)
+                            self.session_log.append(entry)
+                    else:
+                        action_entry = {
+                            "timestamp": action_timestamp,
+                            "event": "action",
+                            "screen_id": screen_id,
+                            "screen_name": screen_name,
+                            "action_type": action.get('type', ''),
+                            "target": target,
+                            "success": action_success,
+                            "iteration": iteration + 1,
+                            "screen_index": i + 1,
+                            "ground_truth_text": ground_truth_text,
+                        }
+                        if target and target in elements:
+                            action_entry.update(self._normalize_bbox(elements[target]))
+                        action_entry["elements"] = self._visible_elements_list(elements)
+                        self.session_log.append(action_entry)
+                
+                if not screen_actions:
+                    for elem_id, elem in elements.items():
+                        if 'btn' in elem_id or 'button' in elem_id:
+                            # Scroll element into view with mouse wheel
+                            elements = await self.ensure_element_visible(elem_id, elements)
+                            if elem_id in elements:
+                                elem = elements[elem_id]
+                            x = self.window_offset[0] + elem['centerX']
+                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                            self.os.move_to(x, y, 0.3)
+                            click_ts, ground_truth_text = await self._click_and_capture()
+                            fallback_entry = {
+                                "timestamp": click_ts,
+                                "event": "action",
+                                "screen_id": screen_id,
+                                "screen_name": screen_name,
+                                "action_type": "CLICK",
+                                "target": elem_id,
+                                "success": True,
+                                "iteration": iteration + 1,
+                                "screen_index": i + 1,
+                                "ground_truth_text": ground_truth_text,
+                            }
+                            if elem_id in elements:
+                                fallback_entry.update(self._normalize_bbox(elements[elem_id]))
+                            fallback_entry["elements"] = self._visible_elements_list(elements)
+                            self.session_log.append(fallback_entry)
+                            break
+                
+                # Maybe distract between screens
+                if self.distractor and screen_num < total_screens and self.distractor.should_distract():
+                    await self.distractor.perform_distraction()
+                    await self.focus_window()
+        
+        log_path = self._save_session_log()
+        if log_path:
+            print(f"\n📄 Session log: {log_path}")
+        if self.distractor:
+            self.distractor.print_summary()
+            self.distractor.save_log(self.log_dir)

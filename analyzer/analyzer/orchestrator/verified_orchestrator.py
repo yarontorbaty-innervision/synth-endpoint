@@ -1,0 +1,554 @@
+# =============================================================================
+# Verified Orchestrator
+# =============================================================================
+class VerifiedOrchestrator:
+    def __init__(self, workflow: dict, app_url: str, speed: float = 1.0,
+                 provider: str = "local", api_key: str = None, max_retries: int = 3,
+                 screenshots_dir: str = None,
+                 distractions: bool = False, distraction_freq: float = 0.2,
+                 smart_distractions: bool = False):
+        self.workflow = workflow
+        self.app_url = app_url.rstrip('/')
+        self.speed = speed
+        self.max_retries = max_retries
+        
+        # Use temp directory if not specified (avoids read-only filesystem in packaged apps)
+        if screenshots_dir is None:
+            import tempfile
+            screenshots_dir = os.path.join(tempfile.gettempdir(), 'synth-screenshots')
+        self.screenshots_dir = screenshots_dir
+        
+        self.os = OSController(speed)
+        self.verifier = VLMVerifier(provider, api_key)
+        self.client = httpx.AsyncClient(timeout=10.0)
+        self.window_offset = (0, 0)
+        self.title_bar_height = 28  # Default, will be updated from app
+        self.viewport_width = 1200   # Default, will be updated from app
+        self.viewport_height = 800   # Default, will be updated from app
+        self.screen_width, self.screen_height = pyautogui.size()
+        
+        # Distraction agent
+        self.distractor = None
+        if distractions:
+            self.distractor = DistractionAgent(
+                self.os, frequency=distraction_freq,
+                smart=smart_distractions, vlm=self.verifier if smart_distractions else None
+            )
+        
+        os.makedirs(screenshots_dir, exist_ok=True)
+        self.stats = {"total": 0, "success": 0, "failed": 0, "retried": 0, "distractions": 0}
+        self.session_log = []
+        self.session_start = datetime.now().isoformat()
+    
+    async def connect(self, max_retries: int = 10, delay: float = 1.0):
+        """Connect to the Electron app with retries."""
+        for attempt in range(max_retries):
+            try:
+                resp = await self.client.get(f"{self.app_url}/status")
+                data = resp.json()
+                if not data.get('ready'):
+                    raise Exception("App not ready")
+                if data.get('window'):
+                    self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+                print(f"   ✓ Connected on attempt {attempt + 1}")
+                return
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    print(f"   Retry {attempt + 1}/{max_retries}: {e}")
+                    await asyncio.sleep(delay)
+                else:
+                    raise Exception(f"All connection attempts failed: {e}")
+    
+    def _normalize_bbox(self, elem: dict) -> dict:
+        return _normalize_element_bbox(
+            elem, self.window_offset, self.title_bar_height,
+            self.screen_width, self.screen_height,
+        )
+
+    def _visible_elements_list(self, elements: dict) -> list[dict]:
+        return [
+            {"id": eid, **self._normalize_bbox(elem)}
+            for eid, elem in elements.items()
+            if elem.get('visible', True)
+        ]
+
+    async def focus_window(self):
+        await self.client.post(f"{self.app_url}/focus-window")
+        await asyncio.sleep(0.3)
+    
+    async def get_elements(self) -> dict:
+        resp = await self.client.get(f"{self.app_url}/elements")
+        data = resp.json()
+        # Update window offset, title bar height, and viewport size
+        if data.get('window'):
+            self.window_offset = (data['window'].get('x', 0), data['window'].get('y', 0))
+            self.title_bar_height = data['window'].get('titleBarHeight', 28)
+            self.viewport_width = data['window'].get('innerWidth', self.viewport_width)
+            self.viewport_height = data['window'].get('innerHeight', self.viewport_height)
+        return data
+    
+    async def navigate_to(self, screen_id: str):
+        await self.client.post(f"{self.app_url}/navigate/{screen_id}")
+        await asyncio.sleep(0.3)
+    
+    async def ensure_element_visible(self, element_id: str, elements: dict) -> dict:
+        """Scroll with the mouse wheel until the target element is within the visible viewport.
+        
+        The safe zone excludes the fixed control panel at the bottom (~60px).
+        Log panel starts hidden so we only reserve space for the control bar.
+        Returns the refreshed elements dict after any scrolling.
+        """
+        PANEL_RESERVED = 60  # control panel (~52px) + small margin
+        safe_bottom = self.viewport_height - PANEL_RESERVED
+        max_scrolls = 10
+        for scroll_num in range(max_scrolls):
+            elem = elements.get(element_id)
+            if not elem:
+                return elements
+            cy = elem['centerY']
+            # Element is within the safe clickable area — no scroll needed
+            if 0 <= cy <= safe_bottom:
+                return elements
+            # Move mouse to center of app, then scroll
+            center_x = self.window_offset[0] + self.viewport_width // 2
+            center_y = self.window_offset[1] + self.viewport_height // 2 + self.title_bar_height
+            self.os.move_to(center_x, center_y, 0.15)
+            direction = 'down' if cy > safe_bottom else 'up'
+            scroll_amount = -3 if direction == 'down' else 3
+            pyautogui.scroll(scroll_amount)
+            print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom})")
+            self.session_log.append({
+                "timestamp": datetime.now().isoformat(),
+                "event": "action",
+                "action_type": "SCROLL",
+                "direction": direction,
+                "target": element_id,
+                "element_cy": cy,
+                "safe_bottom": safe_bottom,
+                "scroll_iteration": scroll_num + 1,
+                "elements": self._visible_elements_list(elements),
+            })
+            await asyncio.sleep(0.2)
+            # Re-query bounds after scrolling
+            state = await self.get_elements()
+            elements = state.get('elements', {})
+        return elements
+    
+    async def get_screen_text(self) -> dict:
+        """Fetch current screen text from app (for OCR ground truth). Returns {} on failure."""
+        try:
+            resp = await self.client.get(f"{self.app_url}/screen-text")
+            return resp.json()
+        except Exception:
+            return {}
+    
+    async def execute_recovery(self, recovery: str) -> bool:
+        print(f"   🔧 Recovery: {recovery}")
+        try:
+            if recovery == Recovery.FOCUS_WINDOW:
+                await self.focus_window()
+            elif recovery in (Recovery.DISMISS_DIALOG, Recovery.PRESS_ESCAPE):
+                self.os.press_key("escape")
+            elif recovery == Recovery.PRESS_ENTER:
+                self.os.press_key("enter")
+            elif recovery == Recovery.SCROLL_DOWN:
+                pyautogui.scroll(-3)
+            elif recovery == Recovery.SCROLL_UP:
+                pyautogui.scroll(3)
+            elif recovery == Recovery.WAIT:
+                await asyncio.sleep(2.0)
+            await asyncio.sleep(0.3)
+            return True
+        except Exception as e:
+            print(f"   ❌ Recovery failed: {e}")
+            return False
+    
+    def capture(self, name: str) -> Optional[Image.Image]:
+        """Capture screenshot. Returns None if screen capture fails (permissions)."""
+        _, image = _capture_screenshot(self.screenshots_dir, name)
+        return image
+    
+    async def _click_and_capture(self) -> tuple[str, dict]:
+        """Click and capture (timestamp, ground_truth) mirroring production timing.
+
+        Production screen-capture-desktop records clickUnixMs ~100ms after the
+        physical click (post-AppleScript context lookup), then captures the JPEG
+        frame later showing post-click screen state.
+        """
+        self.os.click()
+        await asyncio.sleep(0.1)  # ~AppleScript round-trip
+        ts = datetime.now().isoformat()
+        gt = await self.get_screen_text()
+        return ts, gt
+
+    async def _type_and_capture(self, text: str) -> tuple[str, dict]:
+        """Type text and capture (timestamp, ground_truth) after typing completes.
+
+        Captures post-type screen state so GT matches what the frame recorder
+        sees (keyboard frames are captured during/after keystrokes).
+        """
+        self.os.type_text(str(text))
+        self.os.press_key('tab')
+        await asyncio.sleep(0.15)
+        ts = datetime.now().isoformat()
+        gt = await self.get_screen_text()
+        await asyncio.sleep(0.5 / self.speed)
+        return ts, gt
+
+    async def execute_verified(self, action: dict, elements: dict) -> tuple[bool, list[dict]]:
+        action_type = (action.get('type') or '').lower()
+        target = action.get('target_element_id') or action.get('element_id')
+        self.stats["total"] += 1
+        events: list[dict] = []
+
+        for attempt in range(self.max_retries + 1):
+            # Ensure target is scrolled into the visible viewport, then resolve coords
+            x, y = None, None
+            if target and target in elements:
+                elements = await self.ensure_element_visible(target, elements)
+                if target in elements:
+                    elem = elements[target]
+                    x = self.window_offset[0] + elem['centerX']
+                    y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+            elif action.get('x') is not None and action.get('y') is not None:
+                x = self.window_offset[0] + action['x']
+                y = self.window_offset[1] + action['y'] + self.title_bar_height
+            
+            # Handle wait (auto-success, no coordinates needed)
+            if action_type == 'wait':
+                duration_ms = action.get('duration') or 1000
+                await asyncio.sleep(duration_ms / 1000.0)
+                print(f"   ⏳ Waiting {duration_ms}ms")
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
+                self.stats["success"] += 1
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "wait", "target": target or ""}]
+                return (True, events)
+            # Handle navigate (no coordinates needed)
+            if action_type == 'navigate':
+                target_sid = action.get('target_screen_id')
+                if target_sid:
+                    print(f"   🔀 Navigating to {target_sid}")
+                    await self.navigate_to(target_sid)
+                    await asyncio.sleep(0.3 / self.speed)
+                    ts = datetime.now().isoformat()
+                    gt = await self.get_screen_text()
+                    self.stats["success"] += 1
+                    events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": target_sid}]
+                    return (True, events)
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
+                print(f"   ⚠️  Navigate with no target_screen_id")
+                self.stats["failed"] += 1
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": ""}]
+                return (False, events)
+            
+            # Handle type actions — emit click event + type event when focus click present
+            if action_type in ('type', 'input', 'text_input'):
+                text = action.get('value') or action.get('text', 'test')
+                events = []
+                if x is not None and y is not None:
+                    self.os.move_to(x, y, 0.3)
+                    await asyncio.sleep(0.1)
+                    click_ts, click_gt = await self._click_and_capture()
+                    print(f"   ⌨️  Typing at ({x},{y}): {text}")
+                    events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": target or "input"})
+                else:
+                    # No coords: focus app, scroll input into view & click it
+                    await self.focus_window()
+                    await asyncio.sleep(0.15)
+                    input_like = ('username', 'password', 'input', 'email', 'search', 'field', 'code', 'text')
+                    for eid, elem in elements.items():
+                        if any(k in eid.lower() for k in input_like):
+                            elements = await self.ensure_element_visible(eid, elements)
+                            if eid in elements:
+                                elem = elements[eid]
+                            x = self.window_offset[0] + elem['centerX']
+                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                            self.os.move_to(x, y, 0.3)
+                            await asyncio.sleep(0.1)
+                            click_ts, click_gt = await self._click_and_capture()
+                            print(f"   ⌨️  Typing into {eid!r}: {text}")
+                            events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": eid})
+                            break
+                    else:
+                        print(f"   ⌨️  Typing: {text}")
+                type_ts, type_gt = await self._type_and_capture(text)
+                events.append({"timestamp": type_ts, "ground_truth_text": type_gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text})
+                # Verify typing (skip if screenshot fails)
+                screenshot = self.capture(target or 'type')
+                if screenshot is None:
+                    print(f"   ✅ Assumed success (no screenshot)")
+                    self.stats["success"] += 1
+                    return (True, events)
+                success, confidence, _ = await self.verifier.verify(
+                    screenshot, f"Typed '{text[:20]}...'", "Text should be entered"
+                )
+                if success:
+                    print(f"   ✅ Verified ({confidence:.0%})")
+                    self.stats["success"] += 1
+                    return (True, events)
+                self.stats["failed"] += 1
+                return (False, events)
+            
+            # For non-type actions, coordinates are required
+            if x is None or y is None:
+                print(f"   ⚠️  No coordinates for action (element='{target}', x/y missing)")
+                if attempt < self.max_retries:
+                    await self.execute_recovery(Recovery.SCROLL_DOWN)
+                    continue
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
+                self.stats["failed"] += 1
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}]
+                return (False, events)
+
+            # Execute action (click / button_click)
+            if action_type in ('click', 'button_click'):
+                print(f"   🖱️  Click at ({x}, {y})")
+                self.os.move_to(x, y, 0.3)
+                await asyncio.sleep(0.1)
+                ts, gt = await self._click_and_capture()
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}]
+
+            elif action_type == 'hover':
+                print(f"   👆 Hover at ({x}, {y})")
+                self.os.move_to(x, y, 0.3)
+                await asyncio.sleep(0.5 / self.speed)
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
+                self.stats["success"] += 1
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "HOVER", "target": target or ""}]
+                return (True, events)
+
+            elif action_type == 'drag':
+                value = action.get('value') or '75'
+                print(f"   ↔️  Drag at ({x}, {y}) to value {value}")
+                self.os.move_to(x, y, 0.3)
+                await asyncio.sleep(0.1)
+                drag_offset = int(float(value)) - 50
+                self.os.mouse_down()
+                self.os.move_to(x + drag_offset, y, 0.3)
+                self.os.mouse_up()
+                await asyncio.sleep(0.2)
+                ts = datetime.now().isoformat()
+                gt = await self.get_screen_text()
+                self.stats["success"] += 1
+                events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "DRAG", "target": target or "", "value": value}]
+                return (True, events)
+
+            await asyncio.sleep(0.3 / self.speed)
+            
+            # Verify (skip if screenshot fails)
+            screenshot = self.capture(target or 'action')
+            if screenshot is None:
+                print(f"   ✅ Assumed success (no screenshot)")
+                self.stats["success"] += 1
+                return (True, events)
+
+            success, confidence, recovery = await self.verifier.verify(
+                screenshot,
+                f"Performed {action_type} on {target}",
+                f"Action on {target} should succeed"
+            )
+            
+            if success:
+                print(f"   ✅ Verified ({confidence:.0%})")
+                self.stats["success"] += 1
+                return (True, events)
+            else:
+                print(f"   ⚠️  Verification failed")
+                if recovery and recovery != Recovery.SKIP:
+                    await self.execute_recovery(recovery)
+                    self.stats["retried"] += 1
+                elif recovery == Recovery.SKIP:
+                    print(f"   ⏭️  Skipping")
+                    self.stats["failed"] += 1
+                    return (False, events)
+
+                if attempt < self.max_retries:
+                    print(f"   🔄 Retry {attempt + 1}/{self.max_retries}")
+        
+        self.stats["failed"] += 1
+        return (False, events)
+    
+    async def play(self):
+        screens = self.workflow.get('screens', [])
+        actions = self.workflow.get('actions', [])
+        iterations = self.workflow.get('iterations', 1)
+        
+        # Setup distractions if enabled
+        if self.distractor:
+            await self.distractor.setup(
+                self.workflow.get('name', 'Workflow'),
+                self.workflow.get('description', '')
+            )
+        
+        total_screens = len(screens) * iterations
+        screen_num = 0
+        
+        for iteration in range(iterations):
+            if iterations > 1:
+                print(f"\n🔄 Iteration {iteration + 1}/{iterations}")
+            
+            for i, screen in enumerate(screens):
+                screen_num += 1
+                screen_id = _screen_id(screen)
+                screen_name = _screen_name(screen)
+                print(f"\n📺 Screen {screen_num}/{total_screens}: {screen_name}")
+                
+                state = await self.get_elements()
+                if state.get('screen') != screen_id:
+                    await self.navigate_to(screen_id)
+                    await asyncio.sleep(0.2)
+                    state = await self.get_elements()
+                
+                ground_truth_text = await self.get_screen_text()
+                elements = state.get('elements', {})
+                screen_screenshot, _ = _capture_screenshot(self.screenshots_dir, screen_id)
+                self.session_log.append({
+                    "timestamp": datetime.now().isoformat(),
+                    "event": "screen",
+                    "screen_id": screen_id,
+                    "screen_name": screen_name,
+                    "iteration": iteration + 1,
+                    "screen_index": i + 1,
+                    "ground_truth_text": ground_truth_text,
+                    "screenshot": os.path.basename(screen_screenshot) if screen_screenshot else None,
+                    "elements": self._visible_elements_list(elements),
+                })
+                
+                screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
+                
+                for action in screen_actions:
+                    # Check for pause (cross-platform)
+                    await check_pause()
+                    
+                    success, action_events = await self.execute_verified(action, elements)
+                    for evt in action_events:
+                        entry = {
+                            "timestamp": evt["timestamp"],
+                            "event": "action",
+                            "screen_id": screen_id,
+                            "screen_name": screen_name,
+                            "action_type": evt["action_type"],
+                            "target": evt["target"],
+                            "success": success,
+                            "iteration": iteration + 1,
+                            "screen_index": i + 1,
+                            "ground_truth_text": evt["ground_truth_text"],
+                        }
+                        if "value" in evt:
+                            entry["value"] = evt["value"]
+                        if evt.get("target") and evt["target"] in elements:
+                            entry.update(self._normalize_bbox(elements[evt["target"]]))
+                        entry["elements"] = self._visible_elements_list(elements)
+                        self.session_log.append(entry)
+                    
+                    # Maybe do a distraction after action
+                    if self.distractor and self.distractor.should_distract():
+                        await self.distractor.perform_distraction()
+                        self.stats["distractions"] += 1
+                        # Re-focus main app
+                        await self.focus_window()
+                
+                if not screen_actions:
+                    for elem_id, elem in elements.items():
+                        if 'btn' in elem_id or 'button' in elem_id:
+                            success, action_events = await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
+                            for evt in action_events:
+                                entry = {
+                                    "timestamp": evt["timestamp"],
+                                    "event": "action",
+                                    "screen_id": screen_id,
+                                    "screen_name": screen_name,
+                                    "action_type": evt["action_type"],
+                                    "target": evt["target"],
+                                    "success": success,
+                                    "iteration": iteration + 1,
+                                    "screen_index": i + 1,
+                                    "ground_truth_text": evt["ground_truth_text"],
+                                }
+                                if "value" in evt:
+                                    entry["value"] = evt["value"]
+                                if evt.get("target") and evt["target"] in elements:
+                                    entry.update(self._normalize_bbox(elements[evt["target"]]))
+                                entry["elements"] = self._visible_elements_list(elements)
+                                self.session_log.append(entry)
+                            break
+                
+                # Maybe distract between screens
+                if self.distractor and screen_num < total_screens and self.distractor.should_distract():
+                    await self.distractor.perform_distraction()
+                    self.stats["distractions"] += 1
+                    await self.focus_window()
+    
+    def save_session_log(self) -> Optional[str]:
+        """Write session log (screens and actions by timestamp) to JSON. Returns path or None."""
+        if not self.session_log:
+            return None
+        try:
+            ended_at = datetime.now().isoformat()
+            log_path = os.path.join(
+                self.screenshots_dir,
+                f"session_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            )
+            with open(log_path, "w") as f:
+                json.dump({
+                    "workflow_name": self.workflow.get("name", "Workflow"),
+                    "started_at": self.session_start,
+                    "ended_at": ended_at,
+                    "screenshots_dir": self.screenshots_dir,
+                    "display": {
+                        "screen_width": self.screen_width,
+                        "screen_height": self.screen_height,
+                        "viewport_width": self.viewport_width,
+                        "viewport_height": self.viewport_height,
+                    },
+                    "stats": self.stats,
+                    "events": self.session_log,
+                }, f, indent=2)
+            return log_path
+        except Exception as e:
+            print(f"   ⚠️  Could not save session log: {e}")
+            return None
+    
+    def print_summary(self):
+        print("\n" + "=" * 50)
+        print("📊 SESSION SUMMARY")
+        print("=" * 50)
+        print(f"   Total actions: {self.stats['total']}")
+        print(f"   ✅ Successful: {self.stats['success']}")
+        print(f"   ❌ Failed: {self.stats['failed']}")
+        print(f"   🔄 Retried: {self.stats['retried']}")
+        if self.stats.get('distractions', 0) > 0:
+            print(f"   💭 Distractions: {self.stats['distractions']}")
+        if self.stats['total'] > 0:
+            rate = self.stats['success'] / self.stats['total'] * 100
+            print(f"   📈 Success rate: {rate:.1f}%")
+        print(f"   📁 Screenshots: {self.screenshots_dir}")
+        log_path = self.save_session_log()
+        if log_path:
+            print(f"   📄 Session log: {log_path}")
+        print("=" * 50)
+        
+        if self.distractor:
+            self.distractor.print_summary()
+            self.distractor.save_log(self.screenshots_dir)
+    
+    def cleanup_screenshots(self, keep_failures: bool = True):
+        """Remove screenshots after session. Optionally keep failure screenshots."""
+        import glob
+        files = glob.glob(os.path.join(self.screenshots_dir, "*.png"))
+        removed = 0
+        for f in files:
+            if keep_failures and "_fail" in f:
+                continue
+            try:
+                os.remove(f)
+                removed += 1
+            except:
+                pass
+        if removed:
+            print(f"   🧹 Cleaned up {removed} screenshots")
+
