@@ -66,13 +66,10 @@ cd "$INSTALL_DIR"
 echo -e "${YELLOW}Downloading latest build from CI...${NC}"
 
 DOWNLOAD_ARGS=(-R "$REPO" -n "$ARTIFACT_NAME" -D .)
-if [[ -n "$RUN_ID" ]]; then
-    DOWNLOAD_ARGS+=(--run-id "$RUN_ID")
-fi
 
 rm -rf "$APP_NAME" ./*.zip
 
-if ! gh run download "${DOWNLOAD_ARGS[@]}"; then
+if ! gh run download $RUN_ID "${DOWNLOAD_ARGS[@]}"; then
     echo -e "${RED}Download failed. Check that the artifact exists and you have repo access.${NC}"
     exit 1
 fi
