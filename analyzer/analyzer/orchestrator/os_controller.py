@@ -9,12 +9,70 @@ class OSController:
         pyautogui.PAUSE = 0.05
         # Cache screen size for coordinate clamping
         self._screen_w, self._screen_h = pyautogui.size()
+        # Window bounds — None until set_bounds() is called (unbounded)
+        self._bounds = None
     
+    def set_bounds(self, window_offset: tuple, title_bar_height: int,
+                   viewport_width: int, viewport_height: int,
+                   control_panel_top: int, allow_outside: bool = False):
+        self._bounds = {
+            'win_x': window_offset[0],
+            'win_y': window_offset[1],
+            'title_bar': title_bar_height,
+            'vp_w': viewport_width,
+            'vp_h': viewport_height,
+            'cp_top': control_panel_top,
+            'allow_outside': allow_outside,
+        }
+
     def _clamp(self, x: int, y: int) -> tuple:
-        """Clamp coordinates to valid screen bounds (handles RDP negative coords)."""
+        """Clamp coordinates to screen bounds, and optionally to window/control-panel bounds.
+
+        Respects allow_outside so DistractionAgent clicks (which call os.move_to/click directly)
+        are not blocked from leaving the window. Logs a warning if coords are actually modified.
+        """
+        ox, oy = x, y
         x = max(0, min(x, self._screen_w - 1))
         y = max(0, min(y, self._screen_h - 1))
+        if self._bounds is not None:
+            b = self._bounds
+            content_top = b['win_y'] + b['title_bar']
+            cp_screen_top = content_top + b['cp_top']
+            cp_screen_bottom = content_top + b['vp_h']
+            win_left = b['win_x']
+            win_right = b['win_x'] + b['vp_w']
+            in_win_x = win_left <= x <= win_right
+            if in_win_x and cp_screen_top <= y <= cp_screen_bottom:
+                y = cp_screen_top - 1
+            if not b['allow_outside']:
+                x = max(win_left, min(x, win_right - 1))
+                y = max(content_top, min(y, cp_screen_top - 1))
+        if (x, y) != (ox, oy):
+            print(f"   ⚠️  [OSController] clamped ({ox},{oy}) → ({x},{y})")
         return x, y
+
+    def check_bounds(self, x: int, y: int) -> str:
+        """Pre-flight bounds check for the main action pipeline. Always strict.
+
+        Returns: 'ok' | 'control_panel' | 'outside_window' | 'off_screen'
+        Never scrolls or corrects — callers decide the corrective action.
+        Ignores allow_outside: the main pipeline should never intentionally
+        land outside the window regardless of distraction mode.
+        """
+        if self._bounds is None:
+            return 'ok'
+        if x < 0 or y < 0 or x >= self._screen_w or y >= self._screen_h:
+            return 'off_screen'
+        b = self._bounds
+        content_top = b['win_y'] + b['title_bar']
+        cp_screen_top = content_top + b['cp_top']
+        win_left = b['win_x']
+        win_right = b['win_x'] + b['vp_w']
+        if win_left <= x <= win_right and y >= cp_screen_top:
+            return 'control_panel'
+        if x < win_left or x > win_right or y < content_top or y >= cp_screen_top:
+            return 'outside_window'
+        return 'ok'
     
     def move_to(self, x: int, y: int, duration: float = 0.5):
         x, y = self._clamp(x, y)
@@ -38,6 +96,7 @@ class OSController:
 
     def mouse_down(self, x: int = None, y: int = None):
         if x is not None and y is not None:
+            x, y = self._clamp(x, y)
             pyautogui.moveTo(x, y)
         pyautogui.mouseDown()
 

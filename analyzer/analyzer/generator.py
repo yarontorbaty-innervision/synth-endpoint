@@ -315,6 +315,12 @@ const pendingResponses = new Map();
 let responseId = 0;
 // Cross-platform pause: on Windows, use a flag file since SIGSTOP/SIGCONT don't exist
 let pauseFlagPath = null;
+const autoRun = app.commandLine.hasSwitch('auto-run') || process.argv.includes('--auto-run');
+// getSwitchValue only works with --flag=value; parse argv for space-separated --flag value
+function getArgValue(flag) {{
+  const idx = process.argv.indexOf(flag);
+  return idx !== -1 && idx + 1 < process.argv.length ? process.argv[idx + 1] : '';
+}}
 
 // Safe IPC send - checks if window still exists
 function safeSend(channel, ...args) {{
@@ -331,6 +337,11 @@ function createWindow() {{
   }});
   mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   startControlServer();
+  if (autoRun) {{
+    mainWindow.webContents.on('did-finish-load', () => {{
+      mainWindow.webContents.send('auto-start-playback');
+    }});
+  }}
 }}
 
 function startControlServer() {{
@@ -469,6 +480,8 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     if (loop) args.push('--loop');
     // Pass pause flag path for cross-platform pause support
     args.push('--pause-flag', pauseFlagPath);
+    const outputArg = getArgValue('--output');
+    if (outputArg) args.push('--output', outputArg);
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
@@ -486,6 +499,8 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     if (cleanup) args.push('--cleanup');
     if (loop) args.push('--loop');
     args.push('--pause-flag', pauseFlagPath);
+    const outputArgPy = getArgValue('--output');
+    if (outputArgPy) args.push('--output', outputArgPy);
   }}
   
   console.log('Starting orchestrator:', cmd, args.join(' '));
@@ -524,6 +539,9 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       safeSend('orchestrator-stopped', code);
       // Clean up temp file
       try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
+      if (autoRun && code === 0) {{
+        app.quit();
+      }}
     }});
     
     return {{ success: true }};
@@ -723,7 +741,7 @@ function getAllElementBounds() {{
     }};
   }});
   const titleBarHeight = window.outerHeight - window.innerHeight;
-  return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY, titleBarHeight, innerWidth: window.innerWidth, innerHeight: window.innerHeight }}, elements }};
+  return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY, titleBarHeight, innerWidth: window.innerWidth, innerHeight: window.innerHeight, controlPanelTop: cpTop }}, elements }};
 }}
 
 function getScreenText() {{
@@ -875,6 +893,23 @@ function appendLog(text) {{
     logContent.scrollTop = logContent.scrollHeight;
   }}
 }}
+
+ipcRenderer.on('auto-start-playback', async () => {{
+  const verifyCb = document.getElementById('verify-cb');
+  if (verifyCb) verifyCb.checked = true;
+  if (playBtn) playBtn.disabled = true;
+  if (pauseBtn) {{ pauseBtn.disabled = false; pauseBtn.textContent = '⏸ Pause'; }}
+  if (stopBtn) stopBtn.disabled = false;
+  isPaused = false;
+  if (statusEl) {{ statusEl.textContent = 'Running + Verify...'; statusEl.className = 'running'; }}
+  const result = await ipcRenderer.invoke('start-orchestrator', {{ speed: 1.0, verify: true }});
+  if (!result.success) {{
+    if (statusEl) {{ statusEl.textContent = 'Error: ' + result.error; statusEl.className = 'error'; }}
+    if (playBtn) playBtn.disabled = false;
+    if (pauseBtn) pauseBtn.disabled = true;
+    if (stopBtn) stopBtn.disabled = true;
+  }}
+}});
 
 ipcRenderer.on('orchestrator-output', (e, text) => {{
   console.log('[Orchestrator]', text);
