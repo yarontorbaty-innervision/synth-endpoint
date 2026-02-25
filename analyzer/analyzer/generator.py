@@ -316,11 +316,16 @@ let responseId = 0;
 // Cross-platform pause: on Windows, use a flag file since SIGSTOP/SIGCONT don't exist
 let pauseFlagPath = null;
 const autoRun = app.commandLine.hasSwitch('auto-run') || process.argv.includes('--auto-run');
-// getSwitchValue only works with --flag=value; parse argv for space-separated --flag value
+// Parse CLI args: supports both --flag value and --flag=value forms
 function getArgValue(flag) {{
-  const idx = process.argv.indexOf(flag);
-  return idx !== -1 && idx + 1 < process.argv.length ? process.argv[idx + 1] : '';
+  for (let i = 0; i < process.argv.length; i++) {{
+    if (process.argv[i] === flag && i + 1 < process.argv.length) return process.argv[i + 1];
+    if (process.argv[i].startsWith(flag + '=')) return process.argv[i].slice(flag.length + 1);
+  }}
+  return '';
 }}
+console.log('[Args]', process.argv.join(' '));
+console.log('[auto-run]', autoRun, '[output]', getArgValue('--output'));
 
 // Safe IPC send - checks if window still exists
 function safeSend(channel, ...args) {{
@@ -390,6 +395,13 @@ function startControlServer() {{
       res.end(JSON.stringify({{ success: true }}));
       return;
     }}
+    if (req.method === 'GET' && url.pathname === '/scroll-position') {{
+      const id = ++responseId;
+      const timeout = setTimeout(() => {{ pendingResponses.delete(id); res.end(JSON.stringify({{ error: 'timeout' }})); }}, 2000);
+      pendingResponses.set(id, {{ resolve: (d) => res.end(JSON.stringify(d)), timeout }});
+      mainWindow.webContents.send('get-scroll-position', id);
+      return;
+    }}
     res.statusCode = 404;
     res.end(JSON.stringify({{ error: 'Not found' }}));
   }});
@@ -401,6 +413,10 @@ ipcMain.on('elements-response', (event, id, elements) => {{
   if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(elements); }}
 }});
 ipcMain.on('screen-text-response', (event, id, data) => {{
+  const p = pendingResponses.get(id);
+  if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
+}});
+ipcMain.on('scroll-position-response', (event, id, data) => {{
   const p = pendingResponses.get(id);
   if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
 }});
@@ -678,8 +694,8 @@ function renderScreen(screenId) {{
   
   document.getElementById('app').innerHTML = `
     <div class="screen">
-      <header><h1>${{screen.title}}</h1><span class="screen-id">${{screenId}}</span></header>
-      <main><form class="form" onsubmit="return false;">${{screen.elements.map(renderElement).join('')}}</form></main>
+      <header tabindex="-1"><h1>${{screen.title}}</h1><span class="screen-id">${{screenId}}</span></header>
+      <main tabindex="-1"><form class="form" onsubmit="return false;">${{screen.elements.map(renderElement).join('')}}</form></main>
     </div>`;
   
   document.querySelectorAll('button').forEach(btn => btn.addEventListener('click', () => {{
@@ -793,6 +809,35 @@ function getScreenText() {{
 
 ipcRenderer.on('get-elements', (e, id) => ipcRenderer.send('elements-response', id, getAllElementBounds()));
 ipcRenderer.on('get-screen-text', (e, id) => ipcRenderer.send('screen-text-response', id, getScreenText()));
+ipcRenderer.on('get-scroll-position', (e, id) => {{
+  const app = document.getElementById('app');
+  const screen = app ? app.querySelector('.screen') : null;
+  const activeEl = document.activeElement;
+  ipcRenderer.send('scroll-position-response', id, {{
+    scrollY: window.scrollY,
+    scrollX: window.scrollX,
+    scrollHeight: document.body.scrollHeight,
+    clientHeight: document.documentElement.clientHeight,
+    innerHeight: window.innerHeight,
+    bodyOverflow: window.getComputedStyle(document.body).overflow,
+    htmlOverflow: window.getComputedStyle(document.documentElement).overflow,
+    screenScrollHeight: screen ? screen.scrollHeight : null,
+    screenClientHeight: screen ? screen.clientHeight : null,
+    screenOverflow: screen ? window.getComputedStyle(screen).overflowY : null,
+    activeElement: activeEl ? `${{activeEl.tagName}}#${{activeEl.id || activeEl.dataset?.elementId || ''}}` : null,
+    scrollable: document.body.scrollHeight > document.documentElement.clientHeight,
+  }});
+}});
+
+let _lastWheelTs = 0;
+document.addEventListener('wheel', (evt) => {{
+  const now = Date.now();
+  if (now - _lastWheelTs > 300) {{
+    console.log(`[wheel] deltaY=${{evt.deltaY}} scrollY=${{window.scrollY}} scrollable=${{document.body.scrollHeight > document.documentElement.clientHeight}} active=${{document.activeElement?.tagName}}#${{document.activeElement?.id || ''}}`);
+    _lastWheelTs = now;
+  }}
+}}, {{ passive: true }});
+
 ipcRenderer.on('navigate', (e, screenId) => renderScreen(screenId));
 ipcRenderer.on('highlight-element', (e, elemId) => {{
   const el = document.querySelector(`[data-element-id="${{elemId}}"]`);

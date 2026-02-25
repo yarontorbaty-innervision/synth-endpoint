@@ -24,6 +24,7 @@ class SimplePlayer:
             screenshots_dir = os.path.join(tempfile.gettempdir(), 'synth-screenshots')
         self.screenshots_dir = screenshots_dir
         os.makedirs(self.screenshots_dir, exist_ok=True)
+        self._scroll_down_sign = -1  # pyautogui convention; auto-calibrated on first scroll
         
         # Distraction agent
         self.distractor = None
@@ -91,6 +92,32 @@ class SimplePlayer:
         await self.client.post(f"{self.app_url}/navigate/{screen_id}")
         await asyncio.sleep(0.3)
     
+    async def _get_scroll_info(self) -> dict:
+        """Query the Electron renderer for scroll position diagnostics."""
+        try:
+            resp = await self.client.get(f"{self.app_url}/scroll-position", timeout=2.0)
+            return resp.json()
+        except Exception:
+            return {}
+
+    async def _defocus(self):
+        """Click the left margin of the viewport to defocus any active form element.
+
+        The left margin (5px from edge) is always on <main>'s padding, never on a
+        form input, and works regardless of scroll position (unlike the header
+        which may be scrolled off-screen).
+        """
+        margin_x = self.window_offset[0] + 5
+        margin_y = self.window_offset[1] + self.title_bar_height + self.control_panel_top // 2
+        self.os.click(margin_x, margin_y)
+        await asyncio.sleep(0.1)
+
+    def _scroll_amount(self, direction: str, magnitude: int = 3) -> int:
+        """Return the pyautogui.scroll() argument for the given direction."""
+        if direction == 'down':
+            return self._scroll_down_sign * magnitude
+        return -self._scroll_down_sign * magnitude
+
     async def ensure_element_visible(self, element_id: str, elements: dict) -> dict:
         """Scroll with the mouse wheel until the target element is within the visible viewport.
         
@@ -105,17 +132,28 @@ class SimplePlayer:
             if not elem:
                 return elements
             cy = elem['centerY']
-            # Element is within the safe clickable area — no scroll needed
             if 0 <= cy <= safe_bottom:
                 return elements
-            # Move mouse to center of app, then scroll
-            center_x = self.window_offset[0] + self.viewport_width // 2
-            center_y = self.window_offset[1] + self.viewport_height // 2 + self.title_bar_height
-            self.os.move_to(center_x, center_y, 0.15)
+            await self._defocus()
             direction = 'down' if cy > safe_bottom else 'up'
-            scroll_amount = -3 if direction == 'down' else 3
-            pyautogui.scroll(scroll_amount)
-            print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom})")
+            scroll_before = await self._get_scroll_info()
+            sy_before = scroll_before.get('scrollY', 0)
+            pyautogui.scroll(self._scroll_amount(direction))
+            await asyncio.sleep(0.2)
+            scroll_after = await self._get_scroll_info()
+            sy_after = scroll_after.get('scrollY', 0)
+            went_wrong = (direction == 'down' and sy_after < sy_before) or \
+                         (direction == 'up' and sy_after > sy_before)
+            if went_wrong and sy_before != sy_after:
+                self._scroll_down_sign *= -1
+                print(f"   🔄 Scroll direction inverted (natural scrolling detected)")
+                pyautogui.scroll(self._scroll_amount(direction))
+                await asyncio.sleep(0.2)
+                scroll_after = await self._get_scroll_info()
+                sy_after = scroll_after.get('scrollY', 0)
+            active = scroll_after.get('activeElement', '?')
+            print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom}) "
+                  f"scrollY: {sy_before}→{sy_after} active={active}")
             self.session_log.append({
                 "timestamp": datetime.now().isoformat(),
                 "event": "action",
@@ -127,8 +165,6 @@ class SimplePlayer:
                 "scroll_iteration": scroll_num + 1,
                 "elements": self._visible_elements_list(elements),
             })
-            await asyncio.sleep(0.2)
-            # Re-query bounds after scrolling
             state = await self.get_elements()
             elements = state.get('elements', {})
         return elements
@@ -260,8 +296,40 @@ class SimplePlayer:
                             elem = elements[target]
                             x = self.window_offset[0] + elem['centerX']
                             y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                    elif target and target not in elements:
+                        # Element clipped out of viewport entirely — defocus, scroll down, re-query
+                        scroll_info = await self._get_scroll_info()
+                        print(f"   🔍 [{target}] not in elements (have {len(elements)}) "
+                              f"scrollY={scroll_info.get('scrollY', '?')} scrollable={scroll_info.get('scrollable', '?')} "
+                              f"scrollH={scroll_info.get('scrollHeight', '?')} clientH={scroll_info.get('clientHeight', '?')}")
+                        for scroll_try in range(5):
+                            await self._defocus()
+                            sy_before = (await self._get_scroll_info()).get('scrollY', 0)
+                            pyautogui.scroll(self._scroll_amount('down'))
+                            await asyncio.sleep(0.2)
+                            scroll_after = await self._get_scroll_info()
+                            sy_after = scroll_after.get('scrollY', 0)
+                            if sy_after < sy_before and sy_before != sy_after:
+                                self._scroll_down_sign *= -1
+                                print(f"   🔄 Scroll direction inverted (natural scrolling detected)")
+                                pyautogui.scroll(self._scroll_amount('down'))
+                                await asyncio.sleep(0.2)
+                                sy_after = (await self._get_scroll_info()).get('scrollY', 0)
+                            active = scroll_after.get('activeElement', '?')
+                            print(f"   🔍 scroll-to-find [{target}] try {scroll_try+1}/5: "
+                                  f"scrollY {sy_before}→{sy_after} active={active}")
+                            state = await self.get_elements()
+                            elements = state.get('elements', {})
+                            if target in elements:
+                                elements = await self.ensure_element_visible(target, elements)
+                                if target in elements:
+                                    elem = elements[target]
+                                    x = self.window_offset[0] + elem['centerX']
+                                    y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                                    print(f"   📜 Found {target} after {scroll_try + 1} scroll(s)")
+                                break
                     # Fall back to x,y coordinates from action itself
-                    elif action.get('x') is not None and action.get('y') is not None:
+                    if x is None and y is None and action.get('x') is not None and action.get('y') is not None:
                         x = self.window_offset[0] + action['x']
                         y = self.window_offset[1] + action['y'] + self.title_bar_height
                     
@@ -325,24 +393,12 @@ class SimplePlayer:
                             print(f"   ⌨️  Typing at ({x},{y}): {text}")
                             action_events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": target or "input"})
                         else:
-                            # No coords: focus app, scroll input into view & click it
-                            await self.focus_window()
-                            await asyncio.sleep(0.15)
-                            input_like = ('username', 'password', 'input', 'email', 'search', 'field', 'code', 'text')
-                            for eid, elem in elements.items():
-                                if any(k in eid.lower() for k in input_like):
-                                    elements = await self.ensure_element_visible(eid, elements)
-                                    if eid in elements:
-                                        elem = elements[eid]
-                                    x = self.window_offset[0] + elem['centerX']
-                                    y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
-                                    self.os.move_to(x, y, 0.3)
-                                    click_ts, click_gt = await self._click_and_capture()
-                                    print(f"   ⌨️  Typing into {eid!r}: {text}")
-                                    action_events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": eid})
-                                    break
-                            else:
-                                print(f"   ⌨️  Typing: {text}")
+                            print(f"   ⚠️  Cannot type '{text}': target '{target}' not found")
+                            action_success = False
+                            action_timestamp = datetime.now().isoformat()
+                            ground_truth_text = await self.get_screen_text()
+                            action_events = None
+                            continue
                         type_ts, type_gt = await self._type_and_capture(text)
                         action_events.append({"timestamp": type_ts, "ground_truth_text": type_gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text})
                         
