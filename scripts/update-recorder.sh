@@ -61,33 +61,50 @@ if ! gh auth status &>/dev/null 2>&1; then
 fi
 
 mkdir -p "$INSTALL_DIR"
-cd "$INSTALL_DIR"
+
+STAGING_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGING_DIR"' EXIT
 
 echo -e "${YELLOW}Downloading latest build from CI...${NC}"
 
-DOWNLOAD_ARGS=(-R "$REPO" -n "$ARTIFACT_NAME" -D .)
-
-rm -rf "$APP_NAME" ./*.zip
+DOWNLOAD_ARGS=(-R "$REPO" -n "$ARTIFACT_NAME" -D "$STAGING_DIR")
 
 if ! gh run download $RUN_ID "${DOWNLOAD_ARGS[@]}"; then
     echo -e "${RED}Download failed. Check that the artifact exists and you have repo access.${NC}"
     exit 1
 fi
 
-ZIP_FILE=$(ls -1 *.zip 2>/dev/null | head -1)
+ZIP_FILE=$(ls -1 "$STAGING_DIR"/*.zip 2>/dev/null | head -1)
 if [[ -z "$ZIP_FILE" ]]; then
     echo -e "${RED}No .zip file found in download.${NC}"
     exit 1
 fi
 
 echo -e "${YELLOW}Extracting...${NC}"
-unzip -o -q "$ZIP_FILE"
+unzip -o -q "$ZIP_FILE" -d "$STAGING_DIR"
 rm -f "$ZIP_FILE"
 
-xattr -cr "$APP_NAME" 2>/dev/null || true
+if [[ ! -d "$STAGING_DIR/$APP_NAME" ]]; then
+    echo -e "${RED}$APP_NAME not found in archive.${NC}"
+    exit 1
+fi
+
+# Strip only the quarantine flag (Gatekeeper), NOT all xattrs.
+# Preserves com.apple.macl which links the app to TCC consent records.
+xattr -dr com.apple.quarantine "$STAGING_DIR/$APP_NAME" 2>/dev/null || true
+
+if [[ -d "$INSTALL_DIR/$APP_NAME" ]]; then
+    # In-place update: rsync over existing bundle to preserve TCC permissions.
+    # This is how Sparkle/Chrome update — never rm -rf the old bundle.
+    echo -e "${YELLOW}Updating existing installation in place...${NC}"
+    rsync -rl --delete --inplace "$STAGING_DIR/$APP_NAME/" "$INSTALL_DIR/$APP_NAME/"
+else
+    echo -e "${YELLOW}First install...${NC}"
+    cp -a "$STAGING_DIR/$APP_NAME" "$INSTALL_DIR/$APP_NAME"
+    echo ""
+    echo "Open the app once via Finder to grant"
+    echo "Screen Recording, Input Monitoring, and Accessibility permissions."
+fi
 
 echo ""
 echo -e "${GREEN}Updated: $INSTALL_DIR/$APP_NAME${NC}"
-echo ""
-echo "If this is the first install, open the app once via Finder to grant"
-echo "Screen Recording, Input Monitoring, and Accessibility permissions."
