@@ -122,6 +122,59 @@ fi
 mkdir -p "$OUTPUT_BASE"
 
 # -----------------------------------------------------------------------------
+# Slack notifications
+# -----------------------------------------------------------------------------
+
+notify_slack() {
+    local msg="$1"
+    local webhook
+    webhook="${SLACK_WEBHOOK_URL:-$(cat "$HOME/.innervision-slack-webhook" 2>/dev/null || true)}"
+    [[ -z "$webhook" ]] && return 0
+    curl -sf -X POST -H 'Content-type: application/json' \
+        --data "{\"text\":\"[innervision-recorder] $msg\"}" "$webhook" >/dev/null 2>&1 || true
+}
+
+# -----------------------------------------------------------------------------
+# Validate that a recording session captured the expected keyframe types.
+# Returns non-zero if any critical type is missing (permissions likely revoked).
+# -----------------------------------------------------------------------------
+
+validate_session() {
+    local session_dir="$1"
+    local workflow_name="$2"
+    local screen_glob="${SCREEN_ID:-screen_*}"
+    local warnings=()
+
+    local frame_dir
+    frame_dir="$(find "$session_dir" -type d -name pending -print -quit 2>/dev/null)"
+    if [[ -z "$frame_dir" ]]; then
+        warnings+=("No pending/ directory — recording may have failed entirely")
+    else
+        local periodic click keyboard
+        periodic=$(find "$frame_dir" -name "keyframe_periodic_${screen_glob}_*" -print -quit 2>/dev/null)
+        click=$(find "$frame_dir" -name "keyframe_${screen_glob}_*" \
+            ! -name "keyframe_periodic_*" ! -name "keyframe_kb_*" \
+            ! -name "keyframe_scroll_*" ! -name "keyframe_scenecut_*" \
+            ! -name "keyframe_drag_*" ! -name "keyframe_gesture_*" \
+            -print -quit 2>/dev/null)
+        keyboard=$(find "$frame_dir" -name "keyframe_kb_${screen_glob}_*" -print -quit 2>/dev/null)
+
+        [[ -z "$periodic" ]] && warnings+=("No periodic keyframes — Screen Recording permission may be revoked")
+        [[ -z "$click" ]]    && warnings+=("No click keyframes — Accessibility permission may be revoked")
+        [[ -z "$keyboard" ]] && warnings+=("No keyboard keyframes — Input Monitoring permission may be revoked")
+    fi
+
+    if [[ ${#warnings[@]} -gt 0 ]]; then
+        for w in "${warnings[@]}"; do
+            echo -e "${YELLOW}  WARNING: $w${NC}"
+        done
+        notify_slack "$workflow_name: ${warnings[*]}"
+        return 1
+    fi
+    return 0
+}
+
+# -----------------------------------------------------------------------------
 # Upload selected files from a recording session to S3
 # -----------------------------------------------------------------------------
 
@@ -219,6 +272,11 @@ for i in "${!apps[@]}"; do
     fi
 
     if [[ "$app_ok" == true ]]; then
+        if ! validate_session "$session_dir" "$workflow_name"; then
+            echo -e "${RED}[$idx/$total]${NC} Capture validation failed — aborting batch"
+            failed=$((failed + 1))
+            break
+        fi
         upload_session "$workflow_name" "$workflow_json" "$session_dir"
         rm -rf "$session_dir"
         succeeded=$((succeeded + 1))
@@ -238,4 +296,6 @@ echo -e "${GREEN}Batch complete: $succeeded/$total succeeded${NC}"
 if [[ "$failed" -gt 0 ]]; then
     echo -e "${RED}  $failed failed${NC}"
 fi
-echo "Recordings in: $OUTPUT_BASE/$BATCH_ID/"
+if [[ "$succeeded" -gt 0 || "$failed" -gt 0 ]]; then
+    echo "Recordings in: $OUTPUT_BASE/$BATCH_ID/"
+fi
