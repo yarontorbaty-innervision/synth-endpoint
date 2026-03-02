@@ -145,19 +145,19 @@ validate_session() {
     local screen_glob="${SCREEN_ID:-screen_*}"
     local warnings=()
 
-    local frame_dir
-    frame_dir="$(find "$session_dir" -type d -name pending -print -quit 2>/dev/null)"
-    if [[ -z "$frame_dir" ]]; then
+    local has_pending
+    has_pending="$(find "$session_dir" -type d -name pending -print -quit 2>/dev/null)"
+    if [[ -z "$has_pending" ]]; then
         warnings+=("No pending/ directory — recording may have failed entirely")
     else
         local periodic click keyboard
-        periodic=$(find "$frame_dir" -name "keyframe_periodic_${screen_glob}_*" -print -quit 2>/dev/null)
-        click=$(find "$frame_dir" -name "keyframe_${screen_glob}_*" \
+        periodic=$(find "$session_dir" -path "*/pending/keyframe_periodic_${screen_glob}_*" -print -quit 2>/dev/null)
+        click=$(find "$session_dir" -path "*/pending/keyframe_${screen_glob}_*" \
             ! -name "keyframe_periodic_*" ! -name "keyframe_kb_*" \
             ! -name "keyframe_scroll_*" ! -name "keyframe_scenecut_*" \
             ! -name "keyframe_drag_*" ! -name "keyframe_gesture_*" \
             -print -quit 2>/dev/null)
-        keyboard=$(find "$frame_dir" -name "keyframe_kb_${screen_glob}_*" -print -quit 2>/dev/null)
+        keyboard=$(find "$session_dir" -path "*/pending/keyframe_kb_${screen_glob}_*" -print -quit 2>/dev/null)
 
         [[ -z "$periodic" ]] && warnings+=("No periodic keyframes — Screen Recording permission may be revoked")
         [[ -z "$click" ]]    && warnings+=("No click keyframes — Accessibility permission may be revoked")
@@ -195,9 +195,9 @@ upload_session() {
         cp "$session_dir/session_log.json" "$staging_dir/session_log.json"
     fi
     if [[ -n "$SCREEN_ID" ]]; then
-        find "$session_dir" -path "*/pending/keyframe*_${SCREEN_ID}_*.jpg" -exec cp {} "$staging_dir/frames/" \;
+        find "$session_dir" -path "*/pending/keyframe*_${SCREEN_ID}_*" \( -name "*.jpg" -o -name "*.json" \) -exec cp {} "$staging_dir/frames/" \;
     else
-        find "$session_dir" -path "*/pending/keyframe*.jpg" -exec cp {} "$staging_dir/frames/" \;
+        find "$session_dir" -path "*/pending/keyframe*" \( -name "*.jpg" -o -name "*.json" \) -exec cp {} "$staging_dir/frames/" \;
     fi
 
     aws s3 sync "$staging_dir" "$s3_prefix/"
