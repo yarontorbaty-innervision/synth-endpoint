@@ -26,6 +26,7 @@ PAUSE_BETWEEN=20
 APPS_DIR="" # Directory of workflow app folders
 S3_BUCKET=""
 BATCH_ID="$(date +%Y%m%d-%H%M%S)"
+SCREEN_ID=""
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -59,6 +60,10 @@ while [[ $# -gt 0 ]]; do
             BATCH_ID="$2"
             shift 2
             ;;
+        --screen)
+            SCREEN_ID="$2"
+            shift 2
+            ;;
         --help|-h)
             echo "Usage: $0 [options]"
             echo ""
@@ -69,6 +74,7 @@ while [[ $# -gt 0 ]]; do
             echo "      --startup-wait SEC Seconds to wait for recorder to start (default: 20)"
             echo "      --pause SEC        Seconds to wait between recordings (default: 20)"
             echo "      --batch-id TAG     S3 prefix / batch identifier (default: YYYYMMDD-HHMMSS)"
+            echo "      --screen NAME      Only upload frames from this screen (e.g. screen_2)"
             echo "  -h, --help             Show this help message"
             echo ""
             echo "Environment variables:"
@@ -135,7 +141,11 @@ upload_session() {
     if [[ -f "$session_dir/session_log.json" ]]; then
         cp "$session_dir/session_log.json" "$staging_dir/session_log.json"
     fi
-    find "$session_dir" -path "*/pending/keyframe*.jpg" -exec cp {} "$staging_dir/frames/" \;
+    if [[ -n "$SCREEN_ID" ]]; then
+        find "$session_dir" -path "*/pending/keyframe*_${SCREEN_ID}_*.jpg" -exec cp {} "$staging_dir/frames/" \;
+    else
+        find "$session_dir" -path "*/pending/keyframe*.jpg" -exec cp {} "$staging_dir/frames/" \;
+    fi
 
     aws s3 sync "$staging_dir" "$s3_prefix/"
     rm -rf "$staging_dir"
