@@ -16,6 +16,19 @@
 
 set -euo pipefail
 
+# Source user profile for remaining env vars (AWS_PROFILE, etc.).
+# Done BEFORE PATH and GH_TOKEN so cron-safe overrides always win.
+for f in "$HOME/.zprofile" "$HOME/.bash_profile" "$HOME/.profile"; do
+    if [[ -f "$f" ]]; then source "$f" 2>/dev/null || true; break; fi
+done
+
+# Cron runs with a minimal environment and no Keychain access.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+
+# gh stores its token in macOS Keychain, which cron can't reach.
+# Use file-based token created with: gh auth token > ~/.gh_token
+[[ -f "$HOME/.gh_token" ]] && export GH_TOKEN="$(cat "$HOME/.gh_token")"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 REPO="InnervisionHQ/innervision-apps"
@@ -115,7 +128,7 @@ preflight() {
         fail "AWS credentials invalid or expired. Run: aws sso login"
     fi
 
-    if ! gh auth status &>/dev/null 2>&1; then
+    if ! gh auth token &>/dev/null; then
         fail "GitHub CLI not authenticated. Run: gh auth login"
     fi
 }
@@ -125,7 +138,7 @@ preflight() {
 # -----------------------------------------------------------------------------
 
 get_latest_run() {
-    gh run list -R "$REPO" -w "$WORKFLOW_NAME" --status success -L 1 \
+    gh run list -R "$REPO" -w "$WORKFLOW_NAME" -b main --status success -L 1 \
         --json databaseId,headSha -q '.[0]' 2>/dev/null
 }
 
