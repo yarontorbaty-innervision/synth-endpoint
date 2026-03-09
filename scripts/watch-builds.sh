@@ -93,13 +93,17 @@ fi
 # Slack notifications
 # -----------------------------------------------------------------------------
 
+run_url() { echo "https://github.com/$REPO/actions/runs/$1"; }
+
 notify_slack() {
     local msg="$1"
     local webhook
     webhook="${SLACK_WEBHOOK_URL:-$(cat "$HOME/.innervision-slack-webhook" 2>/dev/null || true)}"
     [[ -z "$webhook" ]] && return 0
+    local payload
+    payload="$(python3 -c "import json,sys; print(json.dumps({'text':'[watch-builds] '+sys.argv[1]}))" "$msg")"
     curl -sf -X POST -H 'Content-type: application/json' \
-        --data "{\"text\":\"[watch-builds] $msg\"}" "$webhook" >/dev/null 2>&1 || true
+        --data "$payload" "$webhook" >/dev/null 2>&1 || true
 }
 
 log() {
@@ -251,7 +255,7 @@ for i in "${!candidate_ids[@]}"; do
 
     # First viable candidate — notify Slack that we're starting.
     if [[ "$notified" == false ]]; then
-        notify_slack "New build $rid ($rsha) has a valid artifact. Updating recorder and recording $workflow_count workflow(s)."
+        notify_slack "New build <$(run_url "$rid")|$rid> ($rsha) has a valid artifact. Updating recorder and recording $workflow_count workflow(s)."
         notified=true
     fi
 
@@ -265,7 +269,7 @@ for i in "${!candidate_ids[@]}"; do
     clean_output="$(echo "$update_output" | sed 's/\x1b\[[0-9;]*m//g')"
     log "Run $rid ($rsha) failed:
 $clean_output"
-    fail_summary+=$'\n'"*$rid ($rsha):*"$'\n'"\`\`\`$clean_output\`\`\`"
+    fail_summary+=$'\n'"*<$(run_url "$rid")|$rid> ($rsha):*"$'\n'"\`\`\`$clean_output\`\`\`"
 done
 
 if [[ -z "$chosen_id" ]]; then
@@ -280,7 +284,7 @@ if [[ -z "$chosen_id" ]]; then
 fi
 
 log "Recorder updated from run $chosen_id ($chosen_sha)"
-notify_slack "Build $chosen_id ($chosen_sha) downloaded. Recording $workflow_count workflow(s)."
+notify_slack "Build <$(run_url "$chosen_id")|$chosen_id> ($chosen_sha) downloaded. Recording $workflow_count workflow(s)."
 
 # Build record.sh arguments
 record_args=(-a "$APPS_DIR" -b "$S3_BUCKET" --batch-id "${chosen_id}-$(date +%Y%m%d-%H%M%S)")
@@ -291,7 +295,7 @@ fi
 # Run batch recording
 log "Running record.sh ${record_args[*]} ..."
 if ! "$SCRIPT_DIR/record.sh" "${record_args[@]}"; then
-    notify_slack "record.sh failed for build $chosen_id"
+    notify_slack "record.sh failed for build <$(run_url "$chosen_id")|$chosen_id>"
     log "record.sh failed — marking build as processed to avoid retry loop"
 fi
 
