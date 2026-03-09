@@ -75,17 +75,15 @@ if ! gh run download $RUN_ID "${DOWNLOAD_ARGS[@]}"; then
 fi
 
 ZIP_FILE=$(ls -1 "$STAGING_DIR"/*.zip 2>/dev/null | head -1)
-if [[ -z "$ZIP_FILE" ]]; then
-    echo -e "${RED}No .zip file found in download.${NC}"
-    exit 1
+if [[ -n "$ZIP_FILE" ]]; then
+    echo -e "${YELLOW}Extracting...${NC}"
+    unzip -o -q "$ZIP_FILE" -d "$STAGING_DIR"
+    rm -f "$ZIP_FILE"
 fi
 
-echo -e "${YELLOW}Extracting...${NC}"
-unzip -o -q "$ZIP_FILE" -d "$STAGING_DIR"
-rm -f "$ZIP_FILE"
-
 if [[ ! -d "$STAGING_DIR/$APP_NAME" ]]; then
-    echo -e "${RED}$APP_NAME not found in archive.${NC}"
+    echo -e "${RED}$APP_NAME not found in download (no .zip and no .app directory).${NC}"
+    ls -la "$STAGING_DIR" >&2
     exit 1
 fi
 
