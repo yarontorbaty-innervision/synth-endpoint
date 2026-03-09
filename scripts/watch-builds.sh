@@ -33,7 +33,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 REPO="InnervisionHQ/innervision-apps"
 WORKFLOW_NAME="Native Build"
+ARTIFACT_NAME="innervision-desktop-darwin-universal-portable"
+MIN_ARTIFACT_BYTES=10000000  # 10 MB — a valid Electron .app zip is 100 MB+
 MARKER_FILE="$HOME/.innervision-last-run-id"
+MAX_CANDIDATES=5
 LOCK_FILE="$HOME/.innervision-watch-builds.lock"
 PAUSE_FILE="$HOME/.innervision-watch-builds.paused"
 MIN_DISK_GB=10
@@ -137,9 +140,25 @@ preflight() {
 # Poll for the latest successful build
 # -----------------------------------------------------------------------------
 
-get_latest_run() {
-    gh run list -R "$REPO" -w "$WORKFLOW_NAME" -b main --status success -L 1 \
-        --json databaseId,headSha -q '.[0]' 2>/dev/null
+get_latest_runs() {
+    gh run list -R "$REPO" -w "$WORKFLOW_NAME" -b main --status success -L "$MAX_CANDIDATES" \
+        --json databaseId,headSha 2>/dev/null
+}
+
+# Returns 0 if the run has a non-expired artifact with the expected name and
+# a size above MIN_ARTIFACT_BYTES.
+has_valid_artifact() {
+    local run_id="$1"
+    local info
+    info="$(gh api "/repos/$REPO/actions/runs/$run_id/artifacts?name=$ARTIFACT_NAME" \
+        --jq '.artifacts[0] | "\(.expired)\t\(.size_in_bytes)"' 2>/dev/null)" || return 1
+    [[ -z "$info" ]] && return 1
+
+    local expired size
+    IFS=$'\t' read -r expired size <<< "$info"
+    [[ "$expired" == "true" ]] && return 1
+    [[ "$size" -lt "$MIN_ARTIFACT_BYTES" ]] 2>/dev/null && return 1
+    return 0
 }
 
 get_last_processed_id() {
@@ -176,24 +195,37 @@ log "Starting preflight checks..."
 preflight
 log "Preflight OK"
 
-log "Polling for latest successful '$WORKFLOW_NAME' run..."
-latest_run="$(get_latest_run)"
+log "Polling for latest successful '$WORKFLOW_NAME' runs..."
+all_runs="$(get_latest_runs)"
 
-if [[ -z "$latest_run" ]]; then
+if [[ -z "$all_runs" || "$all_runs" == "[]" ]]; then
     log "No successful runs found for '$WORKFLOW_NAME'"
     exit 0
 fi
 
-latest_id="$(echo "$latest_run" | python3 -c "import sys,json; print(json.load(sys.stdin)['databaseId'])")"
-head_sha="$(echo "$latest_run" | python3 -c "import sys,json; print(json.load(sys.stdin).get('headSha','unknown')[:8])")"
 last_id="$(get_last_processed_id)"
 
-if [[ "$latest_id" == "$last_id" ]]; then
-    log "No new build (latest: $latest_id)"
+# Build an ordered list of candidate run IDs we haven't processed yet.
+candidate_ids=()
+candidate_shas=()
+while IFS=$'\t' read -r cid csha; do
+    [[ "$cid" == "$last_id" ]] && break
+    candidate_ids+=("$cid")
+    candidate_shas+=("$csha")
+done < <(echo "$all_runs" | python3 -c "
+import sys, json
+for r in json.load(sys.stdin):
+    print(f\"{r['databaseId']}\t{r.get('headSha','unknown')[:8]}\")
+")
+
+if [[ ${#candidate_ids[@]} -eq 0 ]]; then
+    log "No new build (latest: ${last_id})"
     exit 0
 fi
 
-log "New build detected: $latest_id ($head_sha) (previous: ${last_id:-none})"
+latest_id="${candidate_ids[0]}"
+latest_sha="${candidate_shas[0]}"
+log "New build(s) detected: ${#candidate_ids[@]} candidate(s), newest $latest_id ($latest_sha) (previous: ${last_id:-none})"
 
 if [[ "$DRY_RUN" == true ]]; then
     log "Dry run — skipping update and record"
@@ -202,17 +234,56 @@ fi
 
 # Count workflows that will be recorded
 workflow_count=$(find "$APPS_DIR" -mindepth 2 -maxdepth 2 -type d -name app 2>/dev/null | wc -l | tr -d ' ')
-notify_slack "New build detected — run $latest_id ($head_sha). Updating recorder and recording $workflow_count workflow(s)."
 
-# Update the recorder app
-log "Running update-recorder.sh --run-id $latest_id ..."
-if ! "$SCRIPT_DIR/update-recorder.sh" --run-id "$latest_id"; then
-    fail "update-recorder.sh failed for run $latest_id"
+# Try each candidate (newest first) until one produces a valid download.
+chosen_id=""
+chosen_sha=""
+fail_summary=""
+notified=false
+for i in "${!candidate_ids[@]}"; do
+    rid="${candidate_ids[$i]}"
+    rsha="${candidate_shas[$i]}"
+
+    if ! has_valid_artifact "$rid"; then
+        log "Run $rid ($rsha) skipped — artifact missing, expired, or undersized"
+        continue
+    fi
+
+    # First viable candidate — notify Slack that we're starting.
+    if [[ "$notified" == false ]]; then
+        notify_slack "New build $rid ($rsha) has a valid artifact. Updating recorder and recording $workflow_count workflow(s)."
+        notified=true
+    fi
+
+    log "Trying update-recorder.sh --run-id $rid ($rsha) ..."
+    if update_output="$("$SCRIPT_DIR/update-recorder.sh" --run-id "$rid" 2>&1)"; then
+        chosen_id="$rid"
+        chosen_sha="$rsha"
+        break
+    fi
+    # Strip ANSI colour codes for Slack / log readability.
+    clean_output="$(echo "$update_output" | sed 's/\x1b\[[0-9;]*m//g')"
+    log "Run $rid ($rsha) failed:
+$clean_output"
+    fail_summary+=$'\n'"*$rid ($rsha):*"$'\n'"\`\`\`$clean_output\`\`\`"
+done
+
+if [[ -z "$chosen_id" ]]; then
+    # All candidates skipped or failed. Write marker for the newest so we
+    # don't retry these same builds every cron tick.
+    write_marker "$latest_id"
+    if [[ -z "$fail_summary" ]]; then
+        log "All ${#candidate_ids[@]} candidate(s) skipped — no valid artifacts"
+        exit 0
+    fi
+    fail "All candidate runs with valid artifacts failed:${fail_summary}"
 fi
-log "Recorder updated"
+
+log "Recorder updated from run $chosen_id ($chosen_sha)"
+notify_slack "Build $chosen_id ($chosen_sha) downloaded. Recording $workflow_count workflow(s)."
 
 # Build record.sh arguments
-record_args=(-a "$APPS_DIR" -b "$S3_BUCKET" --batch-id "${latest_id}-$(date +%Y%m%d-%H%M%S)")
+record_args=(-a "$APPS_DIR" -b "$S3_BUCKET" --batch-id "${chosen_id}-$(date +%Y%m%d-%H%M%S)")
 if [[ -n "$SCREEN_ARG" ]]; then
     record_args+=(--screen "$SCREEN_ARG")
 fi
@@ -220,9 +291,9 @@ fi
 # Run batch recording
 log "Running record.sh ${record_args[*]} ..."
 if ! "$SCRIPT_DIR/record.sh" "${record_args[@]}"; then
-    notify_slack "record.sh failed for build $latest_id"
+    notify_slack "record.sh failed for build $chosen_id"
     log "record.sh failed — marking build as processed to avoid retry loop"
 fi
 
-write_marker "$latest_id"
-log "Done. Marker updated to $latest_id"
+write_marker "$chosen_id"
+log "Done. Marker updated to $chosen_id"
