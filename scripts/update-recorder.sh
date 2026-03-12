@@ -60,6 +60,31 @@ if ! gh auth token &>/dev/null; then
     exit 1
 fi
 
+repair_framework_symlinks() {
+    local app_path="$1"
+    local frameworks_dir="$app_path/Contents/Frameworks"
+    [[ -d "$frameworks_dir" ]] || return 0
+
+    find "$frameworks_dir" -name "*.framework" -type d -maxdepth 1 | while read -r fw; do
+        local versions_dir="$fw/Versions"
+        [[ -d "$versions_dir/A" ]] || continue
+
+        if [[ -d "$versions_dir/Current" && ! -L "$versions_dir/Current" ]]; then
+            rm -rf "$versions_dir/Current"
+            ln -s A "$versions_dir/Current"
+        fi
+
+        for item in "$versions_dir/A"/*; do
+            local name
+            name=$(basename "$item")
+            if [[ -e "$fw/$name" && ! -L "$fw/$name" ]]; then
+                rm -rf "$fw/$name"
+                ln -s "Versions/Current/$name" "$fw/$name"
+            fi
+        done
+    done
+}
+
 mkdir -p "$INSTALL_DIR"
 
 STAGING_DIR="$(mktemp -d)"
@@ -77,7 +102,7 @@ fi
 ZIP_FILE=$(ls -1 "$STAGING_DIR"/*.zip 2>/dev/null | head -1)
 if [[ -n "$ZIP_FILE" ]]; then
     echo -e "${YELLOW}Extracting...${NC}"
-    unzip -o -q "$ZIP_FILE" -d "$STAGING_DIR"
+    ditto -x -k "$ZIP_FILE" "$STAGING_DIR"
     rm -f "$ZIP_FILE"
 fi
 
@@ -87,6 +112,8 @@ if [[ ! -d "$STAGING_DIR/$APP_NAME" ]]; then
     exit 1
 fi
 
+repair_framework_symlinks "$STAGING_DIR/$APP_NAME"
+
 # Strip only the quarantine flag (Gatekeeper), NOT all xattrs.
 # Preserves com.apple.macl which links the app to TCC consent records.
 xattr -dr com.apple.quarantine "$STAGING_DIR/$APP_NAME" 2>/dev/null || true
@@ -95,7 +122,7 @@ if [[ -d "$INSTALL_DIR/$APP_NAME" ]]; then
     # In-place update: rsync over existing bundle to preserve TCC permissions.
     # This is how Sparkle/Chrome update — never rm -rf the old bundle.
     echo -e "${YELLOW}Updating existing installation in place...${NC}"
-    rsync -rl --delete --inplace "$STAGING_DIR/$APP_NAME/" "$INSTALL_DIR/$APP_NAME/"
+    rsync -rl --delete "$STAGING_DIR/$APP_NAME/" "$INSTALL_DIR/$APP_NAME/"
 else
     echo -e "${YELLOW}First install...${NC}"
     cp -a "$STAGING_DIR/$APP_NAME" "$INSTALL_DIR/$APP_NAME"
@@ -104,5 +131,22 @@ else
     echo "Screen Recording, Input Monitoring, and Accessibility permissions."
 fi
 
+repair_framework_symlinks "$INSTALL_DIR/$APP_NAME"
+
+BUNDLE_SIZE="$(du -sh "$INSTALL_DIR/$APP_NAME" | cut -f1 | xargs)"
+
 echo ""
-echo -e "${GREEN}Updated: $INSTALL_DIR/$APP_NAME${NC}"
+echo -e "${GREEN}Updated: $INSTALL_DIR/$APP_NAME ($BUNDLE_SIZE)${NC}"
+
+notify_slack() {
+    local msg="$1"
+    local webhook
+    webhook="${SLACK_WEBHOOK_URL:-$(cat "$HOME/.innervision-slack-webhook" 2>/dev/null || true)}"
+    [[ -z "$webhook" ]] && return 0
+    local payload
+    payload="$(python3 -c "import json,sys; print(json.dumps({'text':'[update-recorder] '+sys.argv[1]}))" "$msg")"
+    curl -sf -X POST -H 'Content-type: application/json' \
+        --data "$payload" "$webhook" >/dev/null 2>&1 || true
+}
+
+notify_slack "Updated to latest build. Bundle size: $BUNDLE_SIZE"
