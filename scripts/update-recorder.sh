@@ -14,7 +14,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${INNERVISION_INSTALL_DIR:-$HOME/innervision-recorder}"
 APP_NAME="Innervision Desktop.app"
-ARTIFACT_NAME="innervision-desktop-darwin-universal-portable"
+ARTIFACT_NAME="innervision-desktop-darwin-universal-dmg"
 REPO="InnervisionHQ/innervision-apps"
 
 RED='\033[0;31m'
@@ -88,7 +88,11 @@ repair_framework_symlinks() {
 mkdir -p "$INSTALL_DIR"
 
 STAGING_DIR="$(mktemp -d)"
-trap 'rm -rf "$STAGING_DIR"' EXIT
+DMG_MOUNT=""
+trap '
+    [[ -n "$DMG_MOUNT" ]] && hdiutil detach "$DMG_MOUNT" -quiet 2>/dev/null || true
+    rm -rf "$DMG_MOUNT" "$STAGING_DIR"
+' EXIT
 
 echo -e "${YELLOW}Downloading latest build from CI...${NC}"
 
@@ -100,14 +104,26 @@ if ! gh run download $RUN_ID "${DOWNLOAD_ARGS[@]}"; then
 fi
 
 ZIP_FILE=$(ls -1 "$STAGING_DIR"/*.zip 2>/dev/null | head -1)
+DMG_FILE=$(ls -1 "$STAGING_DIR"/*.dmg 2>/dev/null | head -1)
+
 if [[ -n "$ZIP_FILE" ]]; then
-    echo -e "${YELLOW}Extracting...${NC}"
+    echo -e "${YELLOW}Extracting zip...${NC}"
     ditto -x -k "$ZIP_FILE" "$STAGING_DIR"
     rm -f "$ZIP_FILE"
+elif [[ -n "$DMG_FILE" ]]; then
+    echo -e "${YELLOW}Mounting DMG...${NC}"
+    DMG_MOUNT="$(mktemp -d)"
+    hdiutil attach "$DMG_FILE" -mountpoint "$DMG_MOUNT" -nobrowse -quiet
+    if [[ -d "$DMG_MOUNT/$APP_NAME" ]]; then
+        cp -a "$DMG_MOUNT/$APP_NAME" "$STAGING_DIR/$APP_NAME"
+    fi
+    hdiutil detach "$DMG_MOUNT" -quiet 2>/dev/null || true
+    rm -rf "$DMG_MOUNT"; DMG_MOUNT=""
+    rm -f "$DMG_FILE"
 fi
 
 if [[ ! -d "$STAGING_DIR/$APP_NAME" ]]; then
-    echo -e "${RED}$APP_NAME not found in download (no .zip and no .app directory).${NC}"
+    echo -e "${RED}$APP_NAME not found in download.${NC}"
     ls -la "$STAGING_DIR" >&2
     exit 1
 fi
