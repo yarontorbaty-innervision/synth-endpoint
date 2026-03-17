@@ -33,7 +33,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 REPO="InnervisionHQ/innervision-apps"
 WORKFLOW_NAME="Native Build"
-ARTIFACT_NAME="innervision-desktop-darwin-universal-portable"
+ARTIFACT_NAME="innervision-desktop-darwin-universal-dmg"
 MIN_ARTIFACT_BYTES=10000000  # 10 MB — a valid Electron .app zip is 100 MB+
 MARKER_FILE="$HOME/.innervision-last-run-id"
 MAX_CANDIDATES=5
