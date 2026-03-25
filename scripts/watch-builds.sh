@@ -161,7 +161,8 @@ has_valid_artifact() {
     local expired size
     IFS=$'\t' read -r expired size <<< "$info"
     [[ "$expired" == "true" ]] && return 1
-    [[ "$size" -lt "$MIN_ARTIFACT_BYTES" ]] 2>/dev/null && return 1
+    [[ -z "$size" || "$size" == "null" ]] && return 1
+    [[ "$size" -lt "$MIN_ARTIFACT_BYTES" ]] && return 1
     return 0
 }
 
