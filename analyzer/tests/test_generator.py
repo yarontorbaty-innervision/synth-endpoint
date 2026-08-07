@@ -208,6 +208,68 @@ def _reserved_id_workflow() -> dict:
     }
 
 
+def _tab_navigation_workflow() -> dict:
+    return {
+        "id": "tab-navigation",
+        "name": "Tab Navigation",
+        "style": "modern web",
+        "start_screen_id": "dashboard",
+        "screens": [
+            {
+                "id": "dashboard",
+                "name": "Dashboard",
+                "elements": [
+                    {
+                        "id": "local-tab",
+                        "type": "tab",
+                        "label": "Details",
+                    },
+                    {
+                        "id": "action-tab",
+                        "type": "tab",
+                        "label": "Remote details",
+                    },
+                    {
+                        "id": "declared-tab",
+                        "type": "tab",
+                        "label": "Configured",
+                        "target_screen_id": "orders",
+                    },
+                    {
+                        "id": "matched-tab",
+                        "type": "tab",
+                        "label": "Orders",
+                    },
+                    {
+                        "id": "local-link",
+                        "type": "link",
+                        "label": "Help",
+                    },
+                    {
+                        "id": "continue-button",
+                        "type": "button",
+                        "label": "Continue",
+                    },
+                ],
+            },
+            {
+                "id": "orders",
+                "name": "Orders",
+                "elements": [],
+            },
+        ],
+        "actions": [
+            {
+                "id": "action-tab-navigation",
+                "type": "click",
+                "screen_id": "dashboard",
+                "element_id": "action-tab",
+                "next_screen_id": "orders",
+            }
+        ],
+    }
+
+
 def test_materialized_app_has_persistent_shell_and_control_contract(
     tmp_path: Path,
     enterprise_workflow: dict,
@@ -462,6 +524,133 @@ def test_navigation_elements_are_partitioned_without_dom_duplication(
     assert "case 'tab':" in renderer_js
     assert 'role="tab"' in renderer_js
     assert 'aria-current="page"' in renderer_js
+
+
+def test_tabs_only_map_to_reliable_navigation_targets(tmp_path: Path) -> None:
+    app_dir = _materialize(tmp_path, _tab_navigation_workflow(), "tab-navigation-app")
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+    navigation = _read_js_constant(renderer_js, "navigation")["dashboard"]
+
+    assert "local-tab" not in navigation
+    assert "local-link" not in navigation
+    assert navigation["action-tab"] == "orders"
+    assert navigation["declared-tab"] == "orders"
+    assert navigation["matched-tab"] == "orders"
+    assert navigation["continue-button"] == "orders"
+
+    ambiguous_workflow = _tab_navigation_workflow()
+    ambiguous_workflow["screens"].append(
+        {
+            "id": "archived-orders",
+            "name": "Orders",
+            "elements": [],
+        }
+    )
+    ambiguous_navigation = PythonAppGenerator(
+        ambiguous_workflow,
+        tmp_path / "unused-ambiguous-app",
+    )._build_navigation()["dashboard"]
+    assert "matched-tab" not in ambiguous_navigation
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None,
+    reason="Node.js is required for generated tab runtime checks",
+)
+def test_local_tab_stays_put_while_explicit_tab_navigates(tmp_path: Path) -> None:
+    app_dir = _materialize(
+        tmp_path,
+        _tab_navigation_workflow(),
+        "tab-navigation-runtime-app",
+    )
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+    prelude = renderer_js[: renderer_js.index("function renderElement")]
+    prelude = prelude.replace(
+        "const { ipcRenderer } = require('electron');",
+        "const ipcRenderer = {};",
+    )
+    bind_navigation = renderer_js[
+        renderer_js.index("function bindNavigationControls"):
+        renderer_js.index("function renderScreen")
+    ]
+    runtime_source = (
+        prelude
+        + r'''
+function tabControl(elementId) {
+  const attributes = { role: 'tab', 'aria-selected': 'false' };
+  const classes = new Set();
+  const listeners = {};
+  return {
+    attributes,
+    classes,
+    dataset: { elementId },
+    listeners,
+    tagName: 'BUTTON',
+    addEventListener: (name, listener) => { listeners[name] = listener; },
+    classList: {
+      add: (name) => classes.add(name),
+      toggle: (name, enabled) => {
+        if (enabled) classes.add(name);
+        else classes.delete(name);
+      },
+    },
+    focus: () => {},
+    getAttribute: (name) => attributes[name] || null,
+    setAttribute: (name, value) => { attributes[name] = value; },
+  };
+}
+const localTab = tabControl('local-tab');
+const explicitTab = tabControl('action-tab');
+const tabs = [localTab, explicitTab];
+const document = {
+  querySelectorAll: (selector) => (
+    selector.includes('[data-navigation-control]')
+    || selector === '#screen-container [role="tab"]'
+      ? tabs
+      : []
+  ),
+};
+const navigated = [];
+const window = { setTimeout: (callback) => callback() };
+function renderScreen(screenId) { navigated.push(screenId); }
+'''
+        + bind_navigation
+        + r'''
+bindNavigationControls();
+localTab.listeners.click({ preventDefault: () => {} });
+if (navigated.length !== 0) {
+  throw new Error('local-only tab navigated away from the current screen');
+}
+if (localTab.attributes['aria-selected'] !== 'true' || !localTab.classes.has('active')) {
+  throw new Error('local-only tab did not update local selected state');
+}
+explicitTab.listeners.click({ preventDefault: () => {} });
+if (navigated.length !== 1 || navigated[0] !== 'orders') {
+  throw new Error('explicit target tab did not navigate to orders');
+}
+if (
+  explicitTab.attributes['aria-selected'] !== 'true'
+  || !explicitTab.classes.has('active')
+  || localTab.attributes['aria-selected'] !== 'false'
+) {
+  throw new Error('explicit tab did not update selected state before navigation');
+}
+console.log('tab navigation runtime passed');
+'''
+    )
+    runtime_path = tmp_path / "tab-navigation-runtime.js"
+    runtime_path.write_text(runtime_source, encoding="utf-8")
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(
+        [node, str(runtime_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "tab navigation runtime passed" in result.stdout
 
 
 def test_reserved_ids_are_serialized_as_inert_json_data(tmp_path: Path) -> None:

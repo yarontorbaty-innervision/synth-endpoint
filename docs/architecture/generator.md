@@ -36,7 +36,7 @@ Generated windows open at 1920×1080 with a 960×640 minimum and respond down to
 
 Screen rendering updates only the sidebar, breadcrumbs, and content container; the shell itself remains mounted. Screens whose ID or name indicates login, sign-in, sign-on, or authentication switch the same shell to minimal mode. Minimal mode retains application identity, centers the form, and hides workspace navigation and user controls.
 
-Workflow `menu_item` elements are partitioned into the current screen's sidebar and are not duplicated in the content form. Their original `id` and `data-element-id` remain intact. `link` elements render as links and `tab` elements render as ARIA tabs with arrow, Home, and End key navigation. Explicit action `next_screen_id`/`target_screen_id` values take priority when resolving navigation; screen-name matches and sequential flow provide fallbacks.
+Workflow `menu_item` elements are partitioned into the current screen's sidebar and are not duplicated in the content form. Their original `id` and `data-element-id` remain intact. `link` elements render as links and `tab` elements render as ARIA tabs with arrow, Home, and End key navigation. Explicit action or element `next_screen_id`/`target_screen_id` values take priority, and exact normalized screen-name matches provide reliable navigation for links and tabs. Untargeted tabs only update local `aria-selected`/active state and remain on the current screen; sequential next-screen fallback is limited to action buttons, while menu items use the sidebar screen mapping.
 
 ## UI Styles
 

@@ -1641,13 +1641,13 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
         navigable_screen_ids = [
             _screen_id(screen) for screen in screens if not _is_login_screen(screen)
         ]
-        normalized_screens: dict[str, str] = {}
+        normalized_screens: dict[str, set[str]] = {}
         for screen in screens:
             screen_id = _screen_id(screen)
             for value in (screen_id, _screen_name(screen)):
                 normalized = "".join(character for character in value.lower() if character.isalnum())
                 if normalized:
-                    normalized_screens[normalized] = screen_id
+                    normalized_screens.setdefault(normalized, set()).add(screen_id)
 
         for index, screen in enumerate(screens):
             elements = screen.get("elements") or self._default_elements(screen)
@@ -1682,14 +1682,17 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
                 normalized_label = "".join(
                     character for character in label.lower() if character.isalnum()
                 )
-                matching_screen = normalized_screens.get(normalized_label)
+                matching_screens = normalized_screens.get(normalized_label, set())
+                matching_screen = (
+                    next(iter(matching_screens)) if len(matching_screens) == 1 else ""
+                )
                 if matching_screen:
                     screen_navigation[element_id] = matching_screen
                 elif element_type == "menu_item" and navigable_screen_ids:
                     screen_navigation[element_id] = navigable_screen_ids[
                         menu_index % len(navigable_screen_ids)
                     ]
-                elif next_screen_id:
+                elif element_type == "button" and next_screen_id:
                     screen_navigation[element_id] = next_screen_id
                 if element_type == "menu_item":
                     menu_index += 1
