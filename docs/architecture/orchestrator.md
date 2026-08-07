@@ -48,9 +48,9 @@ Humanized mouse movement uses an eased cubic curve, per-action `mouse_speed`, an
 
 `delay_before` is used only by humanized profiles. Values greater than 10 are interpreted as milliseconds, matching catalog output; smaller values are seconds. Explicit delay, reading time, think time, and optional hesitation share a 3.5-second pre-action cap after global speed scaling. Mouse, hover, character, scroll, and total typing sleep also have hard caps. Verified retries skip optional pre-action delays and use only the minimum required pre-click hover, keeping recovery bounded.
 
-Explicit `scroll` actions accept `value`, `amount`, `delta`, or `direction`. Pixel-like values such as `-300` are normalized to wheel ticks and clamped to eight ticks per action; humanized profiles split the action into small chunks with bounded pauses.
+Explicit `scroll` actions accept `value`, `amount`, `delta`, or `direction`. Pixel-like values such as `-300` are normalized to wheel ticks and clamped to eight ticks per action; humanized profiles split the action into small chunks with bounded pauses. Before issuing wheel input, both players click an anchor inside the live renderer-reported content pane. If those bounds are unavailable or empty, playback emits no wheel input and records the action as failed.
 
-`select` actions resolve the target on `action.screen_id`, reject values absent from that control's options, and use native keyboard option navigation rather than typing the label. Success is recorded only when the renderer ground-truth response reports the exact selected value. Scroll-to-find anchors wheel input inside renderer-reported content-pane padding so a persistent sidebar cannot capture the wheel event.
+`select` actions resolve the target on `action.screen_id`, reject values absent from that control's options, and use native keyboard option navigation rather than typing the label. Success is recorded only when the renderer ground-truth response reports the exact selected value. Scroll-to-find uses the same required content-pane anchor as explicit scroll actions, so a persistent sidebar cannot capture the wheel event.
 
 ## OSController
 

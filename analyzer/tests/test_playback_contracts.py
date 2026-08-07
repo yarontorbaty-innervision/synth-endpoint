@@ -132,6 +132,20 @@ def _select_workflow() -> dict:
     }
 
 
+def _scroll_workflow() -> dict:
+    return {
+        "screens": [{"id": "page", "name": "Page", "elements": []}],
+        "actions": [
+            {
+                "type": "scroll",
+                "screen_id": "page",
+                "direction": "down",
+                "value": -300,
+            }
+        ],
+    }
+
+
 def test_select_contract_scopes_options_to_action_screen(
     bundled_orchestrator,
 ) -> None:
@@ -368,3 +382,105 @@ def test_players_anchor_scroll_inside_content_not_sidebar(
 
     assert player.os.clicks == [(392, 190)]
     assert player.os.clicks[0][0] > 100 + 280
+
+
+@pytest.mark.parametrize("class_name", ["SimplePlayer", "VerifiedOrchestrator"])
+@pytest.mark.parametrize("has_content_bounds", [True, False])
+def test_explicit_scroll_anchors_in_content_or_fails_without_bounds(
+    bundled_orchestrator,
+    class_name: str,
+    has_content_bounds: bool,
+) -> None:
+    class FakeBehavior:
+        @staticmethod
+        def normalize_scroll_amount(_action: dict) -> int:
+            return -3
+
+        @staticmethod
+        def bounded_delay(_delay: float, _cap: float) -> float:
+            return 0.0
+
+    class FakeOS:
+        def __init__(self) -> None:
+            self.cursor = (105, 250)
+            self.events: list[tuple] = []
+
+        def click(self, x: int, y: int) -> None:
+            self.cursor = (x, y)
+            self.events.append(("click", self.cursor))
+
+        def scroll(self, ticks: int) -> None:
+            self.events.append(("scroll", ticks, self.cursor))
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    async def no_action(*_args, **_kwargs) -> None:
+        return None
+
+    async def get_screen_text() -> dict:
+        return {"screen": "page", "lines": ["Page"], "elements": []}
+
+    workflow = _scroll_workflow()
+    player_class = getattr(bundled_orchestrator, class_name)
+    player = player_class.__new__(player_class)
+    player.workflow = workflow
+    player.window_offset = (100, 50)
+    player.title_bar_height = 28
+    player.viewport_width = 1200
+    player.control_panel_top = 700
+    player.content_bounds = (
+        {"x": 280, "y": 100, "width": 900, "height": 600}
+        if has_content_bounds
+        else None
+    )
+    player.os = FakeOS()
+    player.behavior = FakeBehavior()
+    player.get_screen_text = get_screen_text
+    player._before_action = no_action
+    bundled_orchestrator.asyncio = types.SimpleNamespace(sleep=no_sleep)
+
+    if class_name == "SimplePlayer":
+        player.distractor = None
+        player.session_log = []
+        player.screen_width = 1920
+        player.screen_height = 1080
+        player.screenshots_dir = ""
+
+        async def get_elements() -> dict:
+            return {"screen": "page", "elements": {}}
+
+        player.get_elements = get_elements
+        player._save_session_log = lambda: None
+        bundled_orchestrator._capture_screenshot = lambda *_args: (None, None)
+        bundled_orchestrator.check_pause = no_action
+        asyncio.run(player.play())
+        action_event = next(
+            event for event in player.session_log if event["event"] == "action"
+        )
+        success = action_event["success"]
+        captured = action_event["ground_truth_text"]
+    else:
+        player.max_retries = 0
+        player.stats = {
+            "total": 0,
+            "success": 0,
+            "failed": 0,
+            "retried": 0,
+            "distractions": 0,
+        }
+        success, events = asyncio.run(
+            player.execute_verified(workflow["actions"][0], {})
+        )
+        captured = events[0]["ground_truth_text"]
+
+    assert captured["screen"] == "page"
+    if has_content_bounds:
+        assert success is True
+        assert player.os.events == [
+            ("click", (392, 190)),
+            ("scroll", -3, (392, 190)),
+        ]
+    else:
+        assert success is False
+        assert player.os.events == []

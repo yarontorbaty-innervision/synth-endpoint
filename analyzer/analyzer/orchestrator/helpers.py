@@ -65,16 +65,16 @@ def _content_scroll_anchor(
     viewport_width: int,
     control_panel_top: int,
     content_bounds,
-) -> tuple[int, int]:
-    """Return a viewport-safe wheel anchor inside content padding, never the sidebar."""
-    if isinstance(content_bounds, dict):
-        width = max(1, int(content_bounds.get("width", 0) or 0))
-        height = max(1, int(content_bounds.get("height", 0) or 0))
-        local_x = int(content_bounds.get("x", 0) or 0) + min(12, width - 1)
-        local_y = int(content_bounds.get("y", 0) or 0) + min(12, height - 1)
-    else:
-        local_x = max(24, int(viewport_width * 0.35))
-        local_y = min(max(24, control_panel_top - 1), 112)
+) -> Optional[tuple[int, int]]:
+    """Return a live content-pane wheel anchor, or None when bounds are unavailable."""
+    if not isinstance(content_bounds, dict):
+        return None
+    width = int(content_bounds.get("width", 0) or 0)
+    height = int(content_bounds.get("height", 0) or 0)
+    if width <= 0 or height <= 0:
+        return None
+    local_x = int(content_bounds.get("x", 0) or 0) + min(12, width - 1)
+    local_y = int(content_bounds.get("y", 0) or 0) + min(12, height - 1)
 
     local_x = max(0, min(local_x, max(0, viewport_width - 1)))
     local_y = max(0, min(local_y, max(0, control_panel_top - 1)))
