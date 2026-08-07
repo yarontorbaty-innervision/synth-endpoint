@@ -152,6 +152,39 @@ def _canonical(workflow: dict[str, Any]) -> str:
     return json.dumps(workflow, separators=(",", ":"), sort_keys=True)
 
 
+def _resolve_generated_auto_run_provider(
+    node: str,
+    main_js: Path,
+    *cli_args: str,
+) -> str:
+    harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const start = source.indexOf('// Parse CLI args');
+const end = source.indexOf('// Safe IPC send');
+if (start < 0 || end < 0) {
+  throw new Error('Generated CLI parser markers are missing');
+}
+const context = {
+  app: { commandLine: { hasSwitch: () => false } },
+  console: { log: () => {} },
+  process: { argv: process.argv.slice(2) },
+};
+const parser = source.slice(start, end);
+vm.runInNewContext(parser + '\nthis.provider = autoRunOptions.provider;', context);
+process.stdout.write(context.provider);
+"""
+    result = subprocess.run(
+        [node, "-e", harness, str(main_js), "--auto-run", *cli_args],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
 def test_hundreds_are_unique_and_seeded_generation_is_deterministic() -> None:
     base = _base_workflow()
     first = [
@@ -310,6 +343,69 @@ def test_catalog_manifest_and_files_repeat_for_the_same_seed(tmp_path: Path) -> 
     for entry in first_manifest["entries"]:
         workflow_path = first_dir / entry["workflow_path"]
         assert sha256_file(workflow_path) == entry["workflow_sha256"]
+
+
+def test_workflows_only_regeneration_preserves_materialized_apps(tmp_path: Path) -> None:
+    base_path = _write_base(tmp_path / "base.json")
+    catalog_dir = tmp_path / "catalog"
+    materialized_manifest = generate_variation_catalog(
+        catalog_dir,
+        count=1,
+        seed=807,
+        base_workflow_paths=[base_path],
+        materialize_apps=True,
+    )
+    app_dir = catalog_dir / materialized_manifest["entries"][0]["app_path"]
+    app_sentinel = app_dir / "recovery-sentinel.txt"
+    app_sentinel.write_text("keep for recovery", encoding="utf-8")
+    stale_workflow = catalog_dir / "workflows" / "stale-workflow.json"
+    stale_workflow.write_text("{}", encoding="utf-8")
+
+    workflows_only_manifest = generate_variation_catalog(
+        catalog_dir,
+        count=2,
+        seed=808,
+        base_workflow_paths=[base_path],
+        materialize_apps=False,
+    )
+
+    assert app_sentinel.read_text(encoding="utf-8") == "keep for recovery"
+    assert not stale_workflow.exists()
+    assert len(list((catalog_dir / "workflows").glob("*.json"))) == 2
+    assert json.loads((catalog_dir / "manifest.json").read_text(encoding="utf-8")) == (
+        workflows_only_manifest
+    )
+    assert workflows_only_manifest["materialized_apps"] is False
+    assert all(
+        entry["app_path"] is None and entry["app_sha256"] is None
+        for entry in workflows_only_manifest["entries"]
+    )
+
+
+def test_generated_auto_run_defaults_to_local_and_honors_gemini(
+    tmp_path: Path,
+) -> None:
+    base_path = _write_base(tmp_path / "base.json")
+    catalog_dir = tmp_path / "catalog"
+    manifest = generate_variation_catalog(
+        catalog_dir,
+        count=1,
+        seed=809,
+        base_workflow_paths=[base_path],
+        materialize_apps=True,
+    )
+    main_js = catalog_dir / manifest["entries"][0]["app_path"] / "src/main/index.js"
+    source = main_js.read_text(encoding="utf-8")
+
+    assert "provider: getArgValue('--provider') || 'local'," in source
+    node = shutil.which("node")
+    if node:
+        assert _resolve_generated_auto_run_provider(node, main_js) == "local"
+        assert (
+            _resolve_generated_auto_run_provider(node, main_js, "--provider", "gemini")
+            == "gemini"
+        )
+        assert _resolve_generated_auto_run_provider(node, main_js, "--provider=gemini") == "gemini"
 
 
 def test_small_catalog_generates_hashed_electron_source_with_valid_syntax(

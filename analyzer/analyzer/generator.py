@@ -330,7 +330,7 @@ const autoRun = hasArg('--auto-run');
 const autoRunOptions = {{
   speed: parseFloat(getArgValue('--speed') || '1.0'),
   verify: (getArgValue('--playback-mode') || 'verified') !== 'deterministic',
-  provider: getArgValue('--provider') || 'gemini',
+  provider: getArgValue('--provider') || 'local',
   distractions: hasArg('--distractions'),
   distractionFreq: parseFloat(getArgValue('--distraction-freq') || '0.2'),
   cleanup: !hasArg('--no-cleanup'),

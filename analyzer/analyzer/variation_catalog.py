@@ -1002,20 +1002,19 @@ def _install_staged_catalog(
     materialize_apps: bool,
 ) -> None:
     token = uuid.uuid4().hex
-    targets = (("workflows", True), ("apps", materialize_apps))
+    targets = ("workflows", "apps") if materialize_apps else ("workflows",)
     backups: dict[Path, Path] = {}
     installed: list[Path] = []
 
     try:
-        for name, should_install in targets:
+        for name in targets:
             target = output_dir / name
             if target.exists():
                 backup = output_dir / f".{name}.backup-{token}"
                 target.replace(backup)
                 backups[target] = backup
-            if should_install:
-                (staging_dir / name).replace(target)
-                installed.append(target)
+            (staging_dir / name).replace(target)
+            installed.append(target)
 
         temporary_manifest = output_dir / f".manifest-{token}.json"
         shutil.copy2(staging_dir / "manifest.json", temporary_manifest)
