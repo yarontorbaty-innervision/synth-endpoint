@@ -299,10 +299,17 @@ def sha256_file(path: Path) -> str:
 
 
 def sha256_tree(path: Path) -> str:
-    """Hash a directory by relative names and file contents."""
+    """Hash a directory canonically across case-sensitive and Windows hosts."""
 
     digest = hashlib.sha256()
-    for file_path in sorted(item for item in path.rglob("*") if item.is_file()):
+    files = [item for item in path.rglob("*") if item.is_file()]
+    files.sort(
+        key=lambda file_path: (
+            file_path.relative_to(path).as_posix().casefold(),
+            file_path.relative_to(path).as_posix(),
+        )
+    )
+    for file_path in files:
         relative = file_path.relative_to(path).as_posix().encode("utf-8")
         digest.update(len(relative).to_bytes(4, "big"))
         digest.update(relative)

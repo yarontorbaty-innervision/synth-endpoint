@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -183,6 +184,23 @@ process.stdout.write(context.provider);
     )
     assert result.returncode == 0, result.stderr
     return result.stdout
+
+
+def test_tree_hash_uses_cross_platform_casefolded_path_order(tmp_path: Path) -> None:
+    root = tmp_path / "tree"
+    nested = root / "orchestrator"
+    nested.mkdir(parents=True)
+    (nested / "README.md").write_text("readme", encoding="utf-8")
+    (nested / "orchestrator_bundle.py").write_text("bundle", encoding="utf-8")
+
+    digest = hashlib.sha256()
+    for relative in ("orchestrator/orchestrator_bundle.py", "orchestrator/README.md"):
+        relative_bytes = relative.encode("utf-8")
+        digest.update(len(relative_bytes).to_bytes(4, "big"))
+        digest.update(relative_bytes)
+        digest.update(hashlib.sha256((root / relative).read_bytes()).digest())
+
+    assert sha256_tree(root) == digest.hexdigest()
 
 
 def test_hundreds_are_unique_and_seeded_generation_is_deterministic() -> None:
