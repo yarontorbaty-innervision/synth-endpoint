@@ -3,34 +3,60 @@ Electron app generator - Python interface.
 
 Generates Electron apps from workflow definitions.
 """
+# ruff: noqa: E501
 
 from __future__ import annotations
+
+import html
 import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
+
+def _as_text(value: Any, default: str = "") -> str:
+    """Return an LLM-provided scalar as display-safe source text."""
+    if value is None:
+        return default
+    return str(value)
+
+
+def _javascript_literal(value: Any, *, indent: int | None = None) -> str:
+    """Serialize data for an external JavaScript file without HTML-significant bytes."""
+    return (
+        json.dumps(value, ensure_ascii=True, indent=indent)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
+def _javascript_json_parse(value: Any, *, indent: int | None = None) -> str:
+    """Return a JSON.parse expression whose input is an inert JavaScript string."""
+    serialized = _javascript_literal(value, indent=indent)
+    return f"JSON.parse({_javascript_literal(serialized)})"
 
 
 def _screen_id(screen: dict[str, Any]) -> str:
     """Canonical screen id: support both id and screen_id (SAP/enterprise schema)."""
-    return screen.get("id") or screen.get("screen_id") or ""
+    return _as_text(screen.get("id") or screen.get("screen_id"))
 
 
 def _screen_name(screen: dict[str, Any]) -> str:
     """Canonical screen name: support both name and screen_name."""
-    return screen.get("name") or screen.get("screen_name") or _screen_id(screen)
+    return _as_text(screen.get("name") or screen.get("screen_name") or _screen_id(screen))
 
 
 def _element_id(e: dict[str, Any]) -> str:
     """Canonical element id: support both id and element_id (SAP/enterprise schema)."""
-    return e.get("id") or e.get("element_id") or ""
+    return _as_text(e.get("id") or e.get("element_id"))
 
 
 def _element_type(e: dict[str, Any]) -> str:
     """Canonical element type: support both type and element_type."""
-    return e.get("type") or e.get("element_type") or "text"
+    return _as_text(e.get("type") or e.get("element_type") or "text").lower()
 
 
 def _humanize_label(element_id: str) -> str:
@@ -45,20 +71,30 @@ def _humanize_label(element_id: str) -> str:
     return element_id.replace("_", " ").strip().title() or ""
 
 
+def _is_login_screen(screen: dict[str, Any]) -> bool:
+    """Identify authentication views that should use the minimal shell."""
+    identity = f"{_screen_id(screen)} {_screen_name(screen)}".lower()
+    normalized = identity.replace("_", " ").replace("-", " ")
+    return any(
+        marker in normalized
+        for marker in ("login", "log in", "sign in", "signin", "sign on", "authentication")
+    )
 
-def find_npm() -> Optional[str]:
+
+
+def find_npm() -> str | None:
     """Find npm executable - prefer bundled Node.js version."""
     import platform
     is_win = platform.system() == 'Windows'
     npm_name = 'npm.cmd' if is_win else 'npm'
-    
+
     # Check for bundled Node.js in Synth Studio resources
     bundled_paths = []
-    
+
     # Environment variable override (only if set)
     if os.environ.get('SYNTH_NPM_PATH'):
         bundled_paths.append(Path(os.environ['SYNTH_NPM_PATH']))
-    
+
     if is_win:
         # Packaged app location (Windows: node/npm.cmd)
         if os.environ.get('SYNTH_NODE_PATH'):
@@ -67,18 +103,18 @@ def find_npm() -> Optional[str]:
         # Packaged app location (only if SYNTH_NODE_PATH is set)
         if os.environ.get('SYNTH_NODE_PATH'):
             bundled_paths.append(Path(os.environ['SYNTH_NODE_PATH']) / 'bin' / 'npm')
-        
+
         # Development and system locations
         bundled_paths.extend([
             Path(__file__).parent.parent.parent.parent / 'webapp' / 'node-bundle' / 'node' / 'bin' / 'npm',
             Path('/usr/local/bin/npm'),
             Path('/opt/homebrew/bin/npm'),
         ])
-    
+
     for npm_path in bundled_paths:
         if npm_path.is_file():
             return str(npm_path)
-    
+
     # Fall back to PATH
     return npm_name
 
@@ -91,33 +127,33 @@ def generate_electron_app(
 ) -> Path:
     """
     Generate an Electron app from a workflow definition.
-    
+
     Args:
         workflow_path: Path to workflow JSON file
         output_dir: Directory to generate app in
         install_deps: Whether to run npm install
         bundle_orchestrator: Whether to create bundled orchestrator executable
-        
+
     Returns:
         Path to generated app directory
     """
     # Load workflow
     with open(workflow_path) as f:
         workflow = json.load(f)
-    
+
     # Create output directory
     output_dir.mkdir(parents=True, exist_ok=True)
-    
+
     # Generate using Python (simpler than calling TypeScript)
     generator = PythonAppGenerator(workflow, output_dir)
     generator.generate()
-    
+
     # Install dependencies
     if install_deps:
         import platform
         npm_cmd = find_npm()
         is_win = platform.system() == 'Windows'
-        print(f"📦 Installing dependencies...")
+        print("📦 Installing dependencies...")
         result = subprocess.run(
             [npm_cmd, "install"],
             cwd=output_dir,
@@ -127,26 +163,26 @@ def generate_electron_app(
         )
         if result.returncode != 0:
             print(f"⚠️  npm install failed: {result.stderr[:200] if result.stderr else 'Unknown error'}")
-            raise FileNotFoundError(f"npm not found or install failed. Make sure Node.js is installed.")
-    
+            raise FileNotFoundError("npm not found or install failed. Make sure Node.js is installed.")
+
     # Bundle orchestrator
     if bundle_orchestrator:
         print("🔧 Bundling orchestrator...")
         bundle_orchestrator_executable(output_dir / "orchestrator")
-    
+
     print(f"✅ App generated: {output_dir}")
     return output_dir
 
 
-def find_pyinstaller() -> Optional[str]:
+def find_pyinstaller() -> str | None:
     """Find pyinstaller executable - prefer bundled Python's version."""
     import platform
     is_win = platform.system() == 'Windows'
     exe_name = 'pyinstaller.exe' if is_win else 'pyinstaller'
-    
+
     # Check for bundled Python in Synth Studio resources
     bundled_paths = []
-    
+
     if is_win:
         # Windows: Scripts directory
         if os.environ.get('SYNTH_PYTHON_PATH'):
@@ -155,29 +191,29 @@ def find_pyinstaller() -> Optional[str]:
         # macOS/Linux: bin directory
         if os.environ.get('SYNTH_PYTHON_PATH'):
             bundled_paths.append(Path(os.environ['SYNTH_PYTHON_PATH']) / 'bin' / 'pyinstaller')
-        
+
         # Development and system locations
         bundled_paths.extend([
             Path(__file__).parent.parent.parent.parent / 'webapp' / 'python-bundle' / 'python' / 'bin' / 'pyinstaller',
             Path('/usr/local/bin/pyinstaller'),
             Path('/opt/homebrew/bin/pyinstaller'),
         ])
-    
+
     for pyinstaller_path in bundled_paths:
         if pyinstaller_path.is_file():
             return str(pyinstaller_path)
-    
+
     # Fall back to PATH
     return exe_name
 
 
-def bundle_orchestrator_executable(orchestrator_dir: Path) -> Optional[Path]:
+def bundle_orchestrator_executable(orchestrator_dir: Path) -> Path | None:
     """
     Bundle the orchestrator Python script into a standalone executable.
-    
+
     Args:
         orchestrator_dir: Directory containing orchestrator_bundle.py
-        
+
     Returns:
         Path to bundled executable, or None if bundling failed
     """
@@ -185,13 +221,13 @@ def bundle_orchestrator_executable(orchestrator_dir: Path) -> Optional[Path]:
     if not script_path.exists():
         print("   ⚠️  No orchestrator script found")
         return None
-    
+
     import platform
     exe_name = "orchestrator.exe" if platform.system() == "Windows" else "orchestrator"
     output_exe = orchestrator_dir / exe_name
-    
+
     pyinstaller_cmd = find_pyinstaller()
-    
+
     try:
         # Run PyInstaller
         result = subprocess.run(
@@ -210,7 +246,7 @@ def bundle_orchestrator_executable(orchestrator_dir: Path) -> Optional[Path]:
             capture_output=True,
             text=True
         )
-        
+
         if result.returncode == 0 and output_exe.exists():
             print(f"   ✓ Bundled: {output_exe}")
             # Clean up build artifacts
@@ -221,7 +257,7 @@ def bundle_orchestrator_executable(orchestrator_dir: Path) -> Optional[Path]:
         else:
             print(f"   ⚠️  PyInstaller failed: {result.stderr[:200] if result.stderr else 'Unknown error'}")
             return None
-            
+
     except FileNotFoundError:
         print("   ⚠️  PyInstaller not installed. Run: pip install pyinstaller")
         return None
@@ -232,11 +268,11 @@ def bundle_orchestrator_executable(orchestrator_dir: Path) -> Optional[Path]:
 
 class PythonAppGenerator:
     """Pure Python Electron app generator."""
-    
+
     def __init__(self, workflow: dict, output_dir: Path):
         self.workflow = workflow
         self.output_dir = output_dir
-        
+
     def generate(self) -> None:
         """Generate all app files."""
         self._create_dirs()
@@ -247,19 +283,23 @@ class PythonAppGenerator:
         self._write_styles_css()
         self._write_workflow_json()
         self._write_orchestrator()
-        
+
     def _create_dirs(self) -> None:
         (self.output_dir / "src" / "main").mkdir(parents=True, exist_ok=True)
         (self.output_dir / "src" / "renderer").mkdir(parents=True, exist_ok=True)
-        
+
     def _write_package_json(self) -> None:
-        name = self.workflow.get("name", "app").lower()
+        name = (_as_text(self.workflow.get("name"), "app") or "app").lower()
         name = "".join(c if c.isalnum() else "-" for c in name).strip("-")
-        
+        name = name or "app"
+
         pkg = {
             "name": name,
             "version": "1.0.0",
-            "description": self.workflow.get("description", "Generated app"),
+            "description": (
+                _as_text(self.workflow.get("description"), "Generated app")
+                or "Generated app"
+            ),
             "main": "src/main/index.js",
             "author": "Innervision",
             "scripts": {
@@ -292,13 +332,17 @@ class PythonAppGenerator:
                 ]
             }
         }
-        
+
         (self.output_dir / "package.json").write_text(json.dumps(pkg, indent=2), encoding='utf-8')
-        
+
     def _write_main_js(self) -> None:
         start_screen = self.workflow.get("start_screen_id") or \
                        (_screen_id(self.workflow["screens"][0]) if self.workflow.get("screens") else "screen_1")
-        
+        start_screen_js = _javascript_literal(_as_text(start_screen))
+        window_title_js = _javascript_literal(
+            _as_text(self.workflow.get("name"), "App") or "App"
+        )
+
         code = f'''const {{ app, BrowserWindow, ipcMain }} = require('electron');
 const {{ spawn }} = require('child_process');
 const path = require('path');
@@ -310,7 +354,7 @@ const isWin = process.platform === 'win32';
 let mainWindow;
 let controlServer;
 let orchestratorProcess = null;
-let currentScreen = '{start_screen}';
+let currentScreen = {start_screen_js};
 const pendingResponses = new Map();
 let responseId = 0;
 // Cross-platform pause: on Windows, use a flag file since SIGSTOP/SIGCONT don't exist
@@ -327,6 +371,10 @@ function hasArg(flag) {{
   return app.commandLine.hasSwitch(flag.replace(/^--/, '')) || process.argv.includes(flag);
 }}
 const autoRun = hasArg('--auto-run');
+const behaviorProfileArg = getArgValue('--behavior-profile').toLowerCase();
+const behaviorProfile = ['off', 'normal', 'careful', 'deterministic'].includes(behaviorProfileArg)
+  ? behaviorProfileArg
+  : '';
 const autoRunOptions = {{
   speed: parseFloat(getArgValue('--speed') || '1.0'),
   verify: (getArgValue('--playback-mode') || 'verified') !== 'deterministic',
@@ -337,6 +385,9 @@ const autoRunOptions = {{
   loop: hasArg('--loop'),
   verifySampleRate: parseFloat(getArgValue('--verify-sample-rate') || '1.0'),
   geminiModel: getArgValue('--gemini-model') || 'gemini-3.5-flash-lite',
+  behaviorProfile,
+  behaviorSeed: getArgValue('--behavior-seed'),
+  noTypos: hasArg('--no-typos'),
 }};
 console.log('[Args]', process.argv.join(' '));
 console.log('[auto-run]', autoRun, '[options]', JSON.stringify(autoRunOptions), '[output]', getArgValue('--output'));
@@ -350,9 +401,9 @@ function safeSend(channel, ...args) {{
 
 function createWindow() {{
   mainWindow = new BrowserWindow({{
-    width: 1200, height: 800, x: 100, y: 100,
+    width: 1920, height: 1080, minWidth: 960, minHeight: 640,
     webPreferences: {{ nodeIntegration: true, contextIsolation: false }},
-    title: '{self.workflow.get("name", "App")}'
+    title: {window_title_js}
   }});
   mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   startControlServer();
@@ -368,7 +419,7 @@ function startControlServer() {{
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Access-Control-Allow-Origin', '*');
     const url = new URL(req.url, 'http://localhost');
-    
+
     if (req.method === 'GET' && url.pathname === '/status') {{
       res.end(JSON.stringify({{ screen: currentScreen, window: mainWindow?.getBounds(), ready: true }}));
       return;
@@ -399,7 +450,7 @@ function startControlServer() {{
       return;
     }}
     if (req.method === 'POST' && url.pathname === '/reset') {{
-      currentScreen = '{start_screen}';
+      currentScreen = {start_screen_js};
       mainWindow.webContents.send('navigate', currentScreen);
       res.end(JSON.stringify({{ success: true, screen: currentScreen }}));
       return;
@@ -441,7 +492,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   if (orchestratorProcess) {{
     return {{ success: false, error: 'Orchestrator already running' }};
   }}
-  
+
   const speed = options.speed || 1.0;
   const verify = options.verify || false;
   const provider = options.provider || 'local';
@@ -451,47 +502,55 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const loop = options.loop || false;
   const verifySampleRate = Number.isFinite(options.verifySampleRate) ? options.verifySampleRate : 1.0;
   const geminiModel = options.geminiModel || 'gemini-3.5-flash-lite';
+  const requestedBehaviorProfile = String(options.behaviorProfile || '').toLowerCase();
+  const behaviorProfile = ['off', 'normal', 'careful', 'deterministic'].includes(requestedBehaviorProfile)
+    ? requestedBehaviorProfile
+    : '';
+  const behaviorSeed = options.behaviorSeed === undefined || options.behaviorSeed === null
+    ? ''
+    : String(options.behaviorSeed);
+  const noTypos = options.noTypos === true;
   const os = require('os');
-  
+
   // Get workflow - need to copy to temp because ASAR files can't be read by external processes
   const asarWorkflowPath = path.join(__dirname, '../renderer/workflow.json');
   const tempWorkflowPath = path.join(os.tmpdir(), 'synth-workflow-' + Date.now() + '.json');
-  
+
   try {{
     const workflowContent = fs.readFileSync(asarWorkflowPath, 'utf8');
     fs.writeFileSync(tempWorkflowPath, workflowContent);
   }} catch (err) {{
     return {{ success: false, error: 'Cannot read workflow: ' + err.message }};
   }}
-  
+
   // Find orchestrator - check multiple locations for dev vs packaged
   let orchestratorDir;
   let bundledExe;
-  
+
   // Check if we're running in a packaged app (Resources folder exists)
   const resourcesPath = process.resourcesPath || path.join(__dirname, '../../..');
   const packagedOrchDir = path.join(resourcesPath, 'orchestrator');
   const devOrchDir = path.join(__dirname, '../../orchestrator');
-  
+
   console.log('Looking for orchestrator in:', packagedOrchDir, 'or', devOrchDir);
-  
+
   if (fs.existsSync(packagedOrchDir)) {{
     orchestratorDir = packagedOrchDir;
   }} else {{
     orchestratorDir = devOrchDir;
   }}
-  
+
   bundledExe = isWin
     ? path.join(orchestratorDir, 'orchestrator.exe')
     : path.join(orchestratorDir, 'orchestrator');
-  
+
   console.log('Orchestrator executable:', bundledExe, 'exists:', fs.existsSync(bundledExe));
-  
+
   // Setup cross-platform pause flag file path
   pauseFlagPath = path.join(os.tmpdir(), 'synth-pause-' + process.pid);
   // Clean up any stale pause flag
   try {{ fs.unlinkSync(pauseFlagPath); }} catch (e) {{}}
-  
+
   let cmd, args;
   if (fs.existsSync(bundledExe)) {{
     // Make executable on macOS/Linux
@@ -500,6 +559,9 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     }}
     cmd = bundledExe;
     args = ['--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
+    if (behaviorProfile) args.push('--behavior-profile', behaviorProfile);
+    if (behaviorSeed) args.push('--behavior-seed', behaviorSeed);
+    if (noTypos) args.push('--no-typos');
     if (verify) {{
       args.push('--verify');
       args.push('--provider', provider);
@@ -525,6 +587,9 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     const pythonCmd = isWin ? 'python' : 'python3';
     cmd = pythonCmd;
     args = [pythonScript, '--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
+    if (behaviorProfile) args.push('--behavior-profile', behaviorProfile);
+    if (behaviorSeed) args.push('--behavior-seed', behaviorSeed);
+    if (noTypos) args.push('--no-typos');
     if (verify) {{
       args.push('--verify');
       args.push('--provider', provider);
@@ -544,38 +609,40 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       args.push('--llm-usage-path', path.join(outputArgPy, 'llm-usage.jsonl'));
     }}
   }}
-  
+
   console.log('Starting orchestrator:', cmd, args.join(' '));
-  
+
   // Platform-aware PATH extension
   const extraPath = isWin ? '' : ':/usr/local/bin:/opt/homebrew/bin';
-  
+
   try {{
     const outputArg = getArgValue('--output');
     const childEnv = {{
       ...process.env,
       PATH: process.env.PATH + extraPath,
+      PYTHONUTF8: '1',
+      PYTHONIOENCODING: 'utf-8',
       SYNTH_VLM_SAMPLE_RATE: String(verifySampleRate),
       SYNTH_GEMINI_MODEL: geminiModel,
     }};
     if (outputArg) {{
       childEnv.SYNTH_LLM_USAGE_PATH = path.join(outputArg, 'llm-usage.jsonl');
     }}
-    orchestratorProcess = spawn(cmd, args, {{ 
+    orchestratorProcess = spawn(cmd, args, {{
       stdio: 'pipe',
       env: childEnv
     }});
-    
+
     orchestratorProcess.stdout.on('data', (data) => {{
       console.log('[Orchestrator]', data.toString());
       safeSend('orchestrator-output', data.toString());
     }});
-    
+
     orchestratorProcess.stderr.on('data', (data) => {{
       console.error('[Orchestrator ERR]', data.toString());
       safeSend('orchestrator-output', data.toString());
     }});
-    
+
     orchestratorProcess.on('error', (err) => {{
       console.error('[Orchestrator spawn error]', err);
       safeSend('orchestrator-output', 'Spawn error: ' + err.message);
@@ -584,7 +651,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       // Clean up temp file
       try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
     }});
-    
+
     orchestratorProcess.on('close', (code) => {{
       console.log('[Orchestrator] exited with code', code);
       orchestratorProcess = null;
@@ -595,7 +662,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
         app.quit();
       }}
     }});
-    
+
     return {{ success: true }};
   }} catch (err) {{
     console.error('[Orchestrator] Failed to start:', err);
@@ -656,28 +723,77 @@ ipcMain.handle('stop-orchestrator', async () => {{
 }});
 
 app.whenReady().then(createWindow);
-app.on('window-all-closed', () => {{ 
+app.on('window-all-closed', () => {{
   if (orchestratorProcess) orchestratorProcess.kill();
-  if (controlServer) controlServer.close(); 
+  if (controlServer) controlServer.close();
   // Clean up pause flag on exit
   if (pauseFlagPath) try {{ fs.unlinkSync(pauseFlagPath); }} catch (e) {{}}
-  if (process.platform !== 'darwin') app.quit(); 
+  if (process.platform !== 'darwin') app.quit();
 }});
 '''
         (self.output_dir / "src" / "main" / "index.js").write_text(code, encoding='utf-8')
-        
+
     def _write_index_html(self) -> None:
-        html = f'''<!DOCTYPE html>
+        app_name = html.escape(
+            _as_text(self.workflow.get("name"), "App") or "App",
+            quote=True,
+        )
+        document = f'''<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
-  <title>{self.workflow.get("name", "App")}</title>
+  <title>{app_name}</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div id="app"></div>
-  <div id="control-panel">
+  <a class="skip-link" href="#content-pane">Skip to main content</a>
+  <div id="app">
+    <div id="application-shell" class="app-shell" data-shell-mode="enterprise">
+      <header id="top-bar" class="top-bar">
+        <div id="application-identity" class="application-identity" aria-label="{app_name}">
+          <span class="identity-mark" aria-hidden="true">IV</span>
+          <span class="identity-copy">
+            <strong id="application-name">{app_name}</strong>
+            <span class="identity-context">Enterprise workspace</span>
+          </span>
+        </div>
+        <div class="top-bar-controls" aria-label="Application status and user controls">
+          <span id="application-status" class="status-control" role="status">
+            <span class="status-dot" aria-hidden="true"></span>
+            System online
+          </span>
+          <div class="user-control">
+            <button id="user-menu-button" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="user-menu-popover">
+              <span class="user-avatar" aria-hidden="true">OP</span>
+              <span>Operator</span>
+              <span aria-hidden="true">▾</span>
+            </button>
+            <div id="user-menu-popover" class="user-menu-popover" hidden>
+              <strong>Operator</strong>
+              <span>Standard access</span>
+            </div>
+          </div>
+        </div>
+      </header>
+      <div class="shell-body">
+        <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+          <div class="sidebar-heading">Navigation</div>
+          <nav id="sidebar-nav"></nav>
+        </aside>
+        <div class="workspace">
+          <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb">
+            <ol id="breadcrumb-list"></ol>
+          </nav>
+          <main id="content-pane" class="content-pane" tabindex="-1">
+            <div id="screen-container" aria-live="polite"></div>
+          </main>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="control-panel" aria-label="Playback controls">
     <button id="play-btn" title="Start automated playback">▶ Play</button>
     <button id="pause-btn" title="Pause/Resume playback" disabled>⏸ Pause</button>
     <button id="stop-btn" title="Stop and reset" disabled>■ Stop</button>
@@ -709,73 +825,356 @@ app.on('window-all-closed', () => {{
   <script src="renderer.js"></script>
 </body>
 </html>'''
-        (self.output_dir / "src" / "renderer" / "index.html").write_text(html, encoding='utf-8')
-        
+        (self.output_dir / "src" / "renderer" / "index.html").write_text(
+            document,
+            encoding="utf-8",
+        )
+
     def _write_renderer_js(self) -> None:
         screens_config = self._build_screens_config()
         navigation = self._build_navigation()
         start_screen = self.workflow.get("start_screen_id") or \
                        (_screen_id(self.workflow["screens"][0]) if self.workflow.get("screens") else "screen_1")
-        
-        code = f'''const {{ ipcRenderer }} = require('electron');
+        screen_order = list(screens_config)
+        application_name = _as_text(self.workflow.get("name"), "App") or "App"
 
-const screens = {json.dumps(screens_config, indent=2)};
-const navigation = {json.dumps(navigation, indent=2)};
-let currentScreenId = '{start_screen}';
+        code = (
+            "const { ipcRenderer } = require('electron');\n\n"
+            + r'''function ownDataRecord(data) {
+  const record = Object.create(null);
+  for (const [key, value] of Object.entries(data || {})) {
+    Object.defineProperty(record, key, {
+      configurable: false,
+      enumerable: true,
+      value,
+      writable: false,
+    });
+  }
+  return record;
+}
 
-function renderScreen(screenId) {{
-  const screen = screens[screenId];
-  if (!screen) return;
-  currentScreenId = screenId;
-  
-  document.getElementById('app').innerHTML = `
-    <div class="screen">
-      <header tabindex="-1"><h1>${{screen.title}}</h1><span class="screen-id">${{screenId}}</span></header>
-      <main tabindex="-1"><form class="form" onsubmit="return false;">${{screen.elements.map(renderElement).join('')}}</form></main>
-    </div>`;
-  
-  document.querySelectorAll('button').forEach(btn => btn.addEventListener('click', () => {{
-    const next = navigation[btn.id];
-    if (next) {{ btn.classList.add('clicked'); setTimeout(() => renderScreen(next), 200); }}
-  }}));
-  
-  window.scrollTo(0, 0);
-  ipcRenderer.send('screen-changed', screenId);
-  const first = document.querySelector('input, select, button');
-  if (first) first.focus();
-}}
+function ownNestedDataRecord(data) {
+  const nested = Object.create(null);
+  for (const [key, value] of Object.entries(data || {})) {
+    Object.defineProperty(nested, key, {
+      configurable: false,
+      enumerable: true,
+      value: ownDataRecord(value),
+      writable: false,
+    });
+  }
+  return nested;
+}
 
-function renderElement(el) {{
-  const tt = el.tooltip ? ` data-tooltip="${{el.tooltip}}"` : (el.type === 'button' ? ` data-tooltip="Click to ${{el.label}}"` : '');
-  const attrs = `id="${{el.id}}" data-element-id="${{el.id}}" tabindex="${{el.tabIndex || 0}}"${{tt}}`;
-  switch (el.type) {{
-    case 'text': case 'password': case 'email': case 'number': case 'date':
-      return `<div class="form-group"><label>${{el.label}}</label><input type="${{el.type}}" ${{attrs}} placeholder="${{el.placeholder || el.label}}"/></div>`;
-    case 'select':
-      return `<div class="form-group"><label>${{el.label}}</label><select ${{attrs}}><option value="">Select...</option>${{(el.options||[]).map(o => `<option value="${{o}}">${{o}}</option>`).join('')}}</select></div>`;
+function ownValue(record, key) {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+'''
+            + "const screensData = "
+            + _javascript_json_parse(screens_config, indent=2)
+            + ";\n"
+            + "const navigationData = "
+            + _javascript_json_parse(navigation, indent=2)
+            + ";\n"
+            + "const screenOrder = "
+            + _javascript_json_parse(screen_order)
+            + ";\n"
+            + "const screens = ownDataRecord(screensData);\n"
+            + "const navigation = ownNestedDataRecord(navigationData);\n"
+            + "const startScreenId = "
+            + _javascript_literal(_as_text(start_screen))
+            + ";\n"
+            + "const applicationName = "
+            + _javascript_literal(application_name)
+            + ";\n"
+            + r'''
+let currentScreenId = startScreenId;
+
+const focusableSelector = [
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'button:not([disabled])',
+  'a[href]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
+function toText(value, fallback = '') {
+  return value === null || value === undefined ? fallback : String(value);
+}
+
+function escapeHtml(value) {
+  return toText(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeAttribute(value) {
+  return escapeHtml(value).replace(/`/g, '&#96;');
+}
+
+function finiteNumber(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function elementAttributes(el, extra = '') {
+  const id = toText(el.id);
+  const tabIndex = Number.isInteger(el.tabIndex) ? el.tabIndex : 0;
+  const tooltip = el.tooltip
+    ? ` data-tooltip="${escapeAttribute(el.tooltip)}"`
+    : '';
+  const disabled = el.enabled === false ? ' disabled aria-disabled="true"' : '';
+  const required = el.required === true ? ' required aria-required="true"' : '';
+  return `id="${escapeAttribute(id)}" data-element-id="${escapeAttribute(id)}" data-element-type="${escapeAttribute(el.type)}" tabindex="${tabIndex}"${tooltip}${disabled}${required}${extra}`;
+}
+
+function elementLabel(el) {
+  return toText(el.label ?? el.text ?? el.id, '');
+}
+
+function navigationTarget(elementId, declaredTarget = '') {
+  const perScreen = ownValue(navigation, currentScreenId);
+  const target = declaredTarget || ownValue(perScreen, toText(elementId));
+  return target && Object.hasOwn(screens, target) ? target : null;
+}
+
+function renderElement(el) {
+  const labelText = elementLabel(el);
+  const label = escapeHtml(labelText);
+  const placeholder = escapeAttribute(el.placeholder ?? labelText);
+  const valueText = toText(el.value, '');
+  const value = escapeAttribute(valueText);
+  const attrs = elementAttributes(el);
+  const labelFor = escapeAttribute(el.id);
+
+  switch (el.type) {
+    case 'text':
+    case 'password':
+    case 'email':
+    case 'number':
+    case 'date':
+    case 'time':
+      return `<div class="form-group"><label for="${labelFor}">${label}</label><input type="${el.type}" ${attrs} placeholder="${placeholder}" value="${value}"></div>`;
+    case 'textarea':
+      return `<div class="form-group"><label for="${labelFor}">${label}</label><textarea ${attrs} placeholder="${placeholder}">${escapeHtml(valueText)}</textarea></div>`;
+    case 'select': {
+      const options = Array.isArray(el.options) ? el.options : [];
+      const optionMarkup = options.map((option) => {
+        const optionText = toText(option);
+        const selected = optionText === valueText ? ' selected' : '';
+        return `<option value="${escapeAttribute(optionText)}"${selected}>${escapeHtml(optionText)}</option>`;
+      }).join('');
+      return `<div class="form-group"><label for="${labelFor}">${label}</label><select ${attrs}><option value="">Select...</option>${optionMarkup}</select></div>`;
+    }
     case 'button':
-      return `<div class="form-group button-group"><button type="button" ${{attrs}} class="btn">${{el.label}}</button></div>`;
+      return `<div class="form-group button-group"><button type="button" ${elementAttributes(el, ' data-navigation-control="true"')} class="btn">${label}</button></div>`;
+    case 'menu_item':
+      return `<div class="form-group button-group"><button type="button" ${elementAttributes(el, ' data-navigation-control="true"')} class="btn navigation-button">${label}</button></div>`;
+    case 'link':
+      return `<div class="form-group link-group"><a href="#" ${elementAttributes(el, ' data-navigation-control="true"')} class="text-link">${label}</a></div>`;
+    case 'tab':
+      return `<div class="form-group tab-group"><button type="button" role="tab" aria-selected="${el.active === true ? 'true' : 'false'}" ${elementAttributes(el, ' data-navigation-control="true"')} class="tab-control${el.active === true ? ' active' : ''}">${label}</button></div>`;
     case 'checkbox':
-      return `<div class="form-group"><label>${{el.label}}</label><input type="checkbox" ${{attrs}} /></div>`;
-    case 'slider': case 'range':
-      return `<div class="form-group"><label>${{el.label}}: <span id="${{el.id}}_val">${{el.value || 50}}</span></label><input type="range" ${{attrs}} min="${{el.min || 0}}" max="${{el.max || 100}}" value="${{el.value || 50}}" oninput="document.getElementById('${{el.id}}_val').textContent=this.value" /></div>`;
+    case 'toggle': {
+      const checked = el.value === true || valueText.toLowerCase() === 'true' ? ' checked' : '';
+      return `<div class="form-group choice-group"><input type="checkbox" ${elementAttributes(el, `${checked}${el.type === 'toggle' ? ' role="switch"' : ''}`)}><label for="${labelFor}">${label}</label></div>`;
+    }
+    case 'radio': {
+      const checked = el.value === true || valueText.toLowerCase() === 'true' ? ' checked' : '';
+      return `<div class="form-group choice-group"><input type="radio" ${elementAttributes(el, checked)}><label for="${labelFor}">${label}</label></div>`;
+    }
+    case 'slider':
+    case 'range': {
+      const min = finiteNumber(el.min, 0);
+      const max = finiteNumber(el.max, 100);
+      const current = finiteNumber(el.value, 50);
+      const outputId = `${toText(el.id)}_value`;
+      const extra = ` min="${min}" max="${max}" value="${current}" data-range-output="${escapeAttribute(outputId)}"`;
+      return `<div class="form-group"><label for="${labelFor}">${label}: <output id="${escapeAttribute(outputId)}">${current}</output></label><input type="range" ${elementAttributes(el, extra)}></div>`;
+    }
+    case 'heading':
+      return `<div class="form-group heading-group"><h2 ${attrs}>${label || escapeHtml(valueText)}</h2></div>`;
+    case 'progress_bar': {
+      const progress = Math.max(0, Math.min(100, finiteNumber(el.value, 0)));
+      return `<div class="form-group"><label>${label}</label><div ${elementAttributes(el, ` role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progress}"`)} class="progress-track"><span style="width: ${progress}%"></span></div></div>`;
+    }
     case 'label':
-      return `<div class="form-group readonly"><label>${{el.label}}</label><span ${{attrs}} class="display-value">${{el.value || ''}}</span></div>`;
+      return `<div class="form-group readonly"><label>${label}</label><span ${attrs} class="display-value">${escapeHtml(valueText)}</span></div>`;
+    case 'icon':
+    case 'image':
+      return `<div class="form-group visual-group"><span ${elementAttributes(el, ` role="img" aria-label="${escapeAttribute(labelText)}"`)} class="generated-visual">${label || escapeHtml(valueText)}</span></div>`;
+    case 'table':
+    case 'table_row':
+    case 'table_cell':
+      return `<div class="form-group data-group"><span ${elementAttributes(el, ` role="${el.type === 'table' ? 'table' : el.type === 'table_row' ? 'row' : 'cell'}"`)} class="display-value">${label || escapeHtml(valueText)}</span></div>`;
+    case 'panel':
+    case 'sidebar':
+    case 'toolbar':
+    case 'navigation':
+    case 'modal':
+      return `<div class="form-group generated-region"><section ${elementAttributes(el, ` aria-label="${escapeAttribute(labelText)}"`)}>${label || escapeHtml(valueText)}</section></div>`;
     default:
-      return `<div class="form-group"><label>${{el.label}}</label><span ${{attrs}}>${{el.value || ''}}</span></div>`;
-  }}
-}}
+      return `<div class="form-group readonly"><label>${label}</label><span ${attrs} class="display-value">${escapeHtml(valueText)}</span></div>`;
+  }
+}
 
-function getAllElementBounds() {{
+function renderSidebarElement(el) {
+  const target = navigationTarget(el.id);
+  const active = target === currentScreenId || el.active === true;
+  const activeAttributes = active ? ' aria-current="page"' : '';
+  const targetAttribute = target ? ` data-screen-target="${escapeAttribute(target)}"` : '';
+  return `<button type="button" ${elementAttributes(el, ` data-navigation-control="true"${targetAttribute}${activeAttributes}`)} class="shell-nav-item${active ? ' active' : ''}"><span class="nav-item-marker" aria-hidden="true"></span><span>${escapeHtml(elementLabel(el))}</span></button>`;
+}
+
+function renderSidebar(screen) {
+  const sidebarNav = document.getElementById('sidebar-nav');
+  if (!sidebarNav) return;
+  if (screen.minimalShell) {
+    sidebarNav.replaceChildren();
+    return;
+  }
+
+  const explicitItems = Array.isArray(screen.navigationElements)
+    ? screen.navigationElements
+    : [];
+  if (explicitItems.length) {
+    sidebarNav.innerHTML = explicitItems.map(renderSidebarElement).join('');
+    return;
+  }
+
+  sidebarNav.innerHTML = screenOrder
+    .filter((screenId) => {
+      const candidate = ownValue(screens, screenId);
+      return candidate && !candidate.minimalShell;
+    })
+    .map((screenId) => {
+      const active = screenId === currentScreenId;
+      const candidate = ownValue(screens, screenId);
+      return `<button type="button" class="shell-nav-item synthetic-nav${active ? ' active' : ''}" data-screen-target="${escapeAttribute(screenId)}"${active ? ' aria-current="page"' : ''}><span class="nav-item-marker" aria-hidden="true"></span><span>${escapeHtml(candidate.title)}</span></button>`;
+    })
+    .join('');
+}
+
+function renderBreadcrumbs(screen) {
+  const list = document.getElementById('breadcrumb-list');
+  if (!list) return;
+  if (screen.minimalShell) {
+    list.replaceChildren();
+    return;
+  }
+  list.innerHTML = `<li>${escapeHtml(applicationName)}</li><li aria-current="page">${escapeHtml(screen.title)}</li>`;
+}
+
+function renderContent(screen, screenId) {
+  const container = document.getElementById('screen-container');
+  if (!container) return;
+  const elements = Array.isArray(screen.contentElements) ? screen.contentElements : [];
+  const content = elements.length
+    ? elements.map(renderElement).join('')
+    : '<p class="empty-state">No workflow controls are configured for this view.</p>';
+  const eyebrow = screen.minimalShell ? 'Secure access' : 'Workspace';
+  container.innerHTML = `
+    <section class="screen" data-screen-id="${escapeAttribute(screenId)}" aria-labelledby="screen-title">
+      <div class="screen-heading">
+        <div>
+          <p class="screen-eyebrow">${eyebrow}</p>
+          <h1 id="screen-title">${escapeHtml(screen.title)}</h1>
+        </div>
+        <span class="screen-id">${escapeHtml(screenId)}</span>
+      </div>
+      <form class="form" aria-label="${escapeAttribute(screen.title)}" onsubmit="return false;">${content}</form>
+    </section>`;
+}
+
+function bindRangeControls() {
+  document.querySelectorAll('#screen-container input[type="range"][data-range-output]').forEach((input) => {
+    input.addEventListener('input', () => {
+      const output = document.getElementById(input.dataset.rangeOutput);
+      if (output) output.textContent = input.value;
+    });
+  });
+}
+
+function bindNavigationControls() {
+  document.querySelectorAll('#sidebar-nav [data-navigation-control], #screen-container [data-navigation-control], #sidebar-nav [data-screen-target]').forEach((control) => {
+    control.addEventListener('click', (event) => {
+      if (control.tagName === 'A') event.preventDefault();
+      const target = navigationTarget(
+        control.dataset.elementId || '',
+        control.dataset.screenTarget || '',
+      );
+      if (control.getAttribute('role') === 'tab') {
+        document.querySelectorAll('#screen-container [role="tab"]').forEach((tab) => {
+          tab.setAttribute('aria-selected', tab === control ? 'true' : 'false');
+          tab.classList.toggle('active', tab === control);
+        });
+      }
+      if (target && target !== currentScreenId) {
+        control.classList.add('clicked');
+        window.setTimeout(() => renderScreen(target), 160);
+      }
+    });
+  });
+
+  const tabs = Array.from(document.querySelectorAll('#screen-container [role="tab"]'));
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      let nextIndex = index;
+      if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabs.length;
+      if (event.key === 'ArrowLeft') nextIndex = (index - 1 + tabs.length) % tabs.length;
+      if (event.key === 'Home') nextIndex = 0;
+      if (event.key === 'End') nextIndex = tabs.length - 1;
+      tabs[nextIndex]?.focus();
+    });
+  });
+}
+
+function renderScreen(screenId) {
+  const normalizedScreenId = toText(screenId);
+  const screen = ownValue(screens, normalizedScreenId);
+  if (!screen) return;
+  currentScreenId = normalizedScreenId;
+
+  const shell = document.getElementById('application-shell');
+  if (shell) {
+    shell.dataset.shellMode = screen.minimalShell ? 'minimal' : 'enterprise';
+    shell.classList.toggle('minimal-shell', screen.minimalShell);
+  }
+  document.title = `${applicationName} — ${toText(screen.title)}`;
+  renderSidebar(screen);
+  renderBreadcrumbs(screen);
+  renderContent(screen, normalizedScreenId);
+  bindRangeControls();
+  bindNavigationControls();
+
+  window.scrollTo(0, 0);
+  ipcRenderer.send('screen-changed', normalizedScreenId);
+  window.requestAnimationFrame(() => {
+    const container = document.getElementById('screen-container');
+    const first = container?.querySelector(focusableSelector);
+    (first || document.getElementById('content-pane'))?.focus();
+  });
+}
+
+function getAllElementBounds() {
   const cp = document.getElementById('control-panel');
   const cpTop = cp ? cp.getBoundingClientRect().top : window.innerHeight;
+  const contentPane = document.getElementById('content-pane');
+  const contentRect = contentPane ? contentPane.getBoundingClientRect() : null;
   const vw = window.innerWidth;
-  const elements = {{}};
-  document.querySelectorAll('[data-element-id]').forEach(el => {{
+  const elements = {};
+  document.querySelectorAll('[data-element-id]').forEach((el) => {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return;
     const fullArea = r.width * r.height;
-    // Clip rect to viewport (0,0)-(vw, cpTop)
+    // Clip rect to viewport (0,0)-(vw, cpTop).
     const cx = Math.max(0, r.left);
     const cy = Math.max(0, r.top);
     const cx2 = Math.min(vw, r.right);
@@ -784,72 +1183,110 @@ function getAllElementBounds() {{
     const clippedH = cy2 - cy;
     if (clippedW <= 0 || clippedH <= 0) return;
     const visible = (clippedW * clippedH) / fullArea >= 0.5;
-    elements[el.dataset.elementId] = {{
+    elements[el.dataset.elementId] = {
       id: el.dataset.elementId,
-      x: Math.round(cx), y: Math.round(cy),
-      width: Math.round(clippedW), height: Math.round(clippedH),
-      centerX: Math.round(cx + clippedW/2), centerY: Math.round(cy + clippedH/2),
-      visible
-    }};
-  }});
+      x: Math.round(cx),
+      y: Math.round(cy),
+      width: Math.round(clippedW),
+      height: Math.round(clippedH),
+      centerX: Math.round(cx + clippedW / 2),
+      centerY: Math.round(cy + clippedH / 2),
+      visible,
+    };
+  });
   const titleBarHeight = window.outerHeight - window.innerHeight;
-  return {{ screen: currentScreenId, window: {{ x: window.screenX, y: window.screenY, titleBarHeight, innerWidth: window.innerWidth, innerHeight: window.innerHeight, controlPanelTop: cpTop }}, elements }};
-}}
+  const contentLeft = contentRect ? Math.max(0, contentRect.left) : 0;
+  const contentTop = contentRect ? Math.max(0, contentRect.top) : 0;
+  const contentBounds = contentRect ? {
+    x: Math.round(contentLeft),
+    y: Math.round(contentTop),
+    width: Math.round(Math.max(0, Math.min(vw, contentRect.right) - contentLeft)),
+    height: Math.round(Math.max(0, Math.min(cpTop, contentRect.bottom) - contentTop)),
+  } : null;
+  return {
+    screen: currentScreenId,
+    window: {
+      x: window.screenX,
+      y: window.screenY,
+      titleBarHeight,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      controlPanelTop: cpTop,
+      contentBounds,
+    },
+    elements,
+  };
+}
 
-function getScreenText() {{
+function getScreenText() {
   const lines = [];
   const elements = [];
-  document.querySelectorAll('[data-element-id]').forEach(el => {{
+  document.querySelectorAll('[data-element-id]').forEach((el) => {
     const rect = el.getBoundingClientRect();
-    if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) return;
+    if (
+      rect.bottom < 0
+      || rect.top > window.innerHeight
+      || rect.right < 0
+      || rect.left > window.innerWidth
+    ) return;
     const id = el.dataset.elementId;
     const formGroup = el.closest('.form-group');
     const labelEl = formGroup ? formGroup.querySelector('label') : null;
     const label = labelEl ? labelEl.textContent.trim() : '';
-    let type = 'text';
+    let type = el.dataset.elementType || 'text';
     let value = '';
     let placeholder = '';
-    if (el.tagName === 'INPUT') {{
-      type = el.type || 'text';
+    if (el.tagName === 'INPUT') {
+      type = el.type || type;
       value = (el.value || '').trim();
       placeholder = (el.placeholder || '').trim();
-      if (type === 'checkbox') {{
+      if (type === 'checkbox' || type === 'radio') {
         if (label) lines.push(label);
-      }} else if (type === 'password') {{
+      } else if (type === 'password') {
         if (label) lines.push(label);
         if (!value && placeholder) lines.push(placeholder);
-      }} else {{
+      } else {
         if (label) lines.push(label);
         if (value) lines.push(value);
         else if (placeholder) lines.push(placeholder);
-      }}
-    }} else if (el.tagName === 'SELECT') {{
+      }
+    } else if (el.tagName === 'SELECT') {
       type = 'select';
-      const opt = el.options[el.selectedIndex];
-      value = opt ? opt.text.trim() : '';
+      const option = el.options[el.selectedIndex];
+      value = option ? option.text.trim() : '';
       if (label) lines.push(label);
       if (value) lines.push(value);
-    }} else if (el.tagName === 'BUTTON') {{
-      type = 'button';
+    } else if (el.tagName === 'BUTTON' || el.tagName === 'A') {
+      type = el.tagName === 'A' ? 'link' : 'button';
       value = (el.textContent || '').trim();
       if (value) lines.push(value);
-    }} else {{
+    } else {
       value = (el.textContent || el.value || '').trim();
       if (label) lines.push(label);
       if (value) lines.push(value);
-    }}
-    elements.push({{ id, type, label: label || undefined, value: value || undefined, placeholder: placeholder || undefined }});
-  }});
-  return {{ screen: currentScreenId, lines, elements }};
-}}
+    }
+    elements.push({
+      id,
+      type,
+      label: label || undefined,
+      value: value || undefined,
+      placeholder: placeholder || undefined,
+    });
+  });
+  return { screen: currentScreenId, lines, elements };
+}
 
-ipcRenderer.on('get-elements', (e, id) => ipcRenderer.send('elements-response', id, getAllElementBounds()));
-ipcRenderer.on('get-screen-text', (e, id) => ipcRenderer.send('screen-text-response', id, getScreenText()));
-ipcRenderer.on('get-scroll-position', (e, id) => {{
+ipcRenderer.on('get-elements', (event, id) => {
+  ipcRenderer.send('elements-response', id, getAllElementBounds());
+});
+ipcRenderer.on('get-screen-text', (event, id) => {
+  ipcRenderer.send('screen-text-response', id, getScreenText());
+});
+ipcRenderer.on('get-scroll-position', (event, id) => {
   const app = document.getElementById('app');
   const screen = app ? app.querySelector('.screen') : null;
   const activeEl = document.activeElement;
-  ipcRenderer.send('scroll-position-response', id, {{
+  ipcRenderer.send('scroll-position-response', id, {
     scrollY: window.scrollY,
     scrollX: window.scrollX,
     scrollHeight: document.body.scrollHeight,
@@ -860,27 +1297,49 @@ ipcRenderer.on('get-scroll-position', (e, id) => {{
     screenScrollHeight: screen ? screen.scrollHeight : null,
     screenClientHeight: screen ? screen.clientHeight : null,
     screenOverflow: screen ? window.getComputedStyle(screen).overflowY : null,
-    activeElement: activeEl ? `${{activeEl.tagName}}#${{activeEl.id || activeEl.dataset?.elementId || ''}}` : null,
+    activeElement: activeEl
+      ? `${activeEl.tagName}#${activeEl.id || activeEl.dataset?.elementId || ''}`
+      : null,
     scrollable: document.body.scrollHeight > document.documentElement.clientHeight,
-  }});
-}});
+  });
+});
 
-let _lastWheelTs = 0;
-document.addEventListener('wheel', (evt) => {{
+let lastWheelTimestamp = 0;
+document.addEventListener('wheel', (event) => {
   const now = Date.now();
-  if (now - _lastWheelTs > 300) {{
-    console.log(`[wheel] deltaY=${{evt.deltaY}} scrollY=${{window.scrollY}} scrollable=${{document.body.scrollHeight > document.documentElement.clientHeight}} active=${{document.activeElement?.tagName}}#${{document.activeElement?.id || ''}}`);
-    _lastWheelTs = now;
-  }}
-}}, {{ passive: true }});
+  if (now - lastWheelTimestamp > 300) {
+    console.log(`[wheel] deltaY=${event.deltaY} scrollY=${window.scrollY} scrollable=${document.body.scrollHeight > document.documentElement.clientHeight} active=${document.activeElement?.tagName}#${document.activeElement?.id || ''}`);
+    lastWheelTimestamp = now;
+  }
+}, { passive: true });
 
-ipcRenderer.on('navigate', (e, screenId) => renderScreen(screenId));
-ipcRenderer.on('highlight-element', (e, elemId) => {{
-  const el = document.querySelector(`[data-element-id="${{elemId}}"]`);
-  if (el) {{ el.classList.add('highlighted'); setTimeout(() => el.classList.remove('highlighted'), 500); }}
-}});
+ipcRenderer.on('navigate', (event, screenId) => renderScreen(screenId));
+ipcRenderer.on('highlight-element', (event, elementId) => {
+  const expectedId = toText(elementId);
+  const element = Array.from(document.querySelectorAll('[data-element-id]'))
+    .find((candidate) => candidate.dataset.elementId === expectedId);
+  if (element) {
+    element.classList.add('highlighted');
+    window.setTimeout(() => element.classList.remove('highlighted'), 500);
+  }
+});
 
-// Control panel
+// Shell user control.
+const userMenuButton = document.getElementById('user-menu-button');
+const userMenuPopover = document.getElementById('user-menu-popover');
+userMenuButton?.addEventListener('click', () => {
+  const willOpen = userMenuPopover?.hidden !== false;
+  if (userMenuPopover) userMenuPopover.hidden = !willOpen;
+  userMenuButton.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || !userMenuPopover || userMenuPopover.hidden) return;
+  userMenuPopover.hidden = true;
+  userMenuButton?.setAttribute('aria-expanded', 'false');
+  userMenuButton?.focus();
+});
+
+// Control panel.
 const playBtn = document.getElementById('play-btn');
 const pauseBtn = document.getElementById('pause-btn');
 const stopBtn = document.getElementById('stop-btn');
@@ -888,7 +1347,7 @@ const resetBtn = document.getElementById('reset-btn');
 const statusEl = document.getElementById('status');
 let isPaused = false;
 
-playBtn?.addEventListener('click', async () => {{
+playBtn?.addEventListener('click', async () => {
   playBtn.disabled = true;
   pauseBtn.disabled = false;
   stopBtn.disabled = false;
@@ -911,37 +1370,41 @@ playBtn?.addEventListener('click', async () => {{
   if (distractions) status += ' + Distractions';
   statusEl.textContent = status + '...';
   statusEl.className = 'running';
-  const result = await ipcRenderer.invoke('start-orchestrator', {{ 
-    speed: 0.8, verify, provider, distractions, distractionFreq, cleanup, loop 
-  }});
-  if (!result.success) {{
+  const result = await ipcRenderer.invoke('start-orchestrator', {
+    speed: 0.8,
+    verify,
+    provider,
+    distractions,
+    distractionFreq,
+    cleanup,
+    loop,
+  });
+  if (!result.success) {
     statusEl.textContent = 'Error: ' + result.error;
     statusEl.className = 'error';
     playBtn.disabled = false;
     pauseBtn.disabled = true;
     stopBtn.disabled = true;
-  }}
-}});
+  }
+});
 
-pauseBtn?.addEventListener('click', async () => {{
-  if (isPaused) {{
-    // Resume
+pauseBtn?.addEventListener('click', async () => {
+  if (isPaused) {
     await ipcRenderer.invoke('resume-orchestrator');
     isPaused = false;
     pauseBtn.textContent = '⏸ Pause';
     statusEl.textContent = 'Running...';
     statusEl.className = 'running';
-  }} else {{
-    // Pause
+  } else {
     await ipcRenderer.invoke('pause-orchestrator');
     isPaused = true;
     pauseBtn.textContent = '▶ Resume';
     statusEl.textContent = 'Paused';
     statusEl.className = 'paused';
-  }}
-}});
+  }
+});
 
-stopBtn?.addEventListener('click', async () => {{
+stopBtn?.addEventListener('click', async () => {
   await ipcRenderer.invoke('stop-orchestrator');
   statusEl.textContent = 'Stopped';
   statusEl.className = '';
@@ -950,105 +1413,143 @@ stopBtn?.addEventListener('click', async () => {{
   stopBtn.disabled = true;
   isPaused = false;
   pauseBtn.textContent = '⏸ Pause';
-}});
+});
 
-resetBtn?.addEventListener('click', () => renderScreen('{start_screen}'));
+resetBtn?.addEventListener('click', () => renderScreen(startScreenId));
 
-// Log panel
+// Log panel.
 const logPanel = document.getElementById('log-panel');
 const logContent = document.getElementById('log-content');
 const toggleLogsBtn = document.getElementById('toggle-logs');
 const clearLogsBtn = document.getElementById('clear-logs');
 
-toggleLogsBtn?.addEventListener('click', () => {{
+toggleLogsBtn?.addEventListener('click', () => {
   logPanel?.classList.toggle('hidden');
   toggleLogsBtn.textContent = logPanel?.classList.contains('hidden') ? '📋' : '✕';
-}});
-clearLogsBtn?.addEventListener('click', () => {{
+});
+clearLogsBtn?.addEventListener('click', () => {
   if (logContent) logContent.textContent = '';
-}});
+});
 
-function appendLog(text) {{
-  if (logContent) {{
+function appendLog(text) {
+  if (logContent) {
     logContent.textContent += text;
     logContent.scrollTop = logContent.scrollHeight;
-  }}
-}}
+  }
+}
 
-ipcRenderer.on('auto-start-playback', async (event, options = {{}}) => {{
+ipcRenderer.on('auto-start-playback', async (event, options = {}) => {
   const verifyCb = document.getElementById('verify-cb');
   if (verifyCb) verifyCb.checked = options.verify !== false;
   if (playBtn) playBtn.disabled = true;
-  if (pauseBtn) {{ pauseBtn.disabled = false; pauseBtn.textContent = '⏸ Pause'; }}
+  if (pauseBtn) {
+    pauseBtn.disabled = false;
+    pauseBtn.textContent = '⏸ Pause';
+  }
   if (stopBtn) stopBtn.disabled = false;
   isPaused = false;
-  if (statusEl) {{
-    statusEl.textContent = options.verify === false ? 'Running deterministic...' : 'Running + Verify...';
+  if (statusEl) {
+    statusEl.textContent = options.verify === false
+      ? 'Running deterministic...'
+      : 'Running + Verify...';
     statusEl.className = 'running';
-  }}
+  }
   const result = await ipcRenderer.invoke('start-orchestrator', options);
-  if (!result.success) {{
-    if (statusEl) {{ statusEl.textContent = 'Error: ' + result.error; statusEl.className = 'error'; }}
+  if (!result.success) {
+    if (statusEl) {
+      statusEl.textContent = 'Error: ' + result.error;
+      statusEl.className = 'error';
+    }
     if (playBtn) playBtn.disabled = false;
     if (pauseBtn) pauseBtn.disabled = true;
     if (stopBtn) stopBtn.disabled = true;
-  }}
-}});
+  }
+});
 
-ipcRenderer.on('orchestrator-output', (e, text) => {{
+ipcRenderer.on('orchestrator-output', (event, text) => {
   console.log('[Orchestrator]', text);
   appendLog(text);
-  // Show last line in status
-  const lines = text.trim().split('\\n');
+  const lines = text.trim().split('\n');
   const lastLine = lines[lines.length - 1];
-  if (lastLine && statusEl) {{
-    statusEl.textContent = lastLine.substring(0, 50);
-  }}
-}});
-ipcRenderer.on('orchestrator-stopped', (e, code) => {{
-  const msg = code === 0 ? '✅ Complete!' : '❌ Stopped (code ' + code + ')';
-  statusEl.textContent = msg;
+  if (lastLine && statusEl) statusEl.textContent = lastLine.substring(0, 50);
+});
+ipcRenderer.on('orchestrator-stopped', (event, code) => {
+  const message = code === 0 ? '✅ Complete!' : '❌ Stopped (code ' + code + ')';
+  statusEl.textContent = message;
   statusEl.className = code === 0 ? 'complete' : 'error';
-  appendLog('\\n' + msg + '\\n');
+  appendLog('\n' + message + '\n');
   playBtn.disabled = false;
   pauseBtn.disabled = true;
   stopBtn.disabled = true;
   isPaused = false;
   pauseBtn.textContent = '⏸ Pause';
-}});
+});
 
 document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId));
 '''
+        )
         (self.output_dir / "src" / "renderer" / "renderer.js").write_text(code, encoding='utf-8')
-        
+
     def _build_screens_config(self) -> dict:
         config = {}
         for screen in self.workflow.get("screens", []):
             elements = screen.get("elements") or self._default_elements(screen)
             sid = _screen_id(screen)
+            minimal_shell = _is_login_screen(screen)
+            rendered_elements = [
+                {
+                    "id": _element_id(element) or f"elem_{index}",
+                    "type": self._map_type(_element_type(element)),
+                    "label": (
+                        element.get("label")
+                        or element.get("text")
+                        or element.get("placeholder")
+                        or _humanize_label(_element_id(element))
+                        or f"Field {index + 1}"
+                    ),
+                    "text": element.get("text"),
+                    "placeholder": element.get("placeholder"),
+                    "options": element.get("options"),
+                    "value": element.get("value"),
+                    "tooltip": element.get("tooltip"),
+                    "min": element.get("min"),
+                    "max": element.get("max"),
+                    "enabled": element.get("enabled", True),
+                    "required": element.get("required", False),
+                    "active": element.get("active", element.get("selected", False)),
+                    "tabIndex": 0,
+                }
+                for index, element in enumerate(elements)
+            ]
+            navigation_elements = (
+                []
+                if minimal_shell
+                else [
+                    element
+                    for element in rendered_elements
+                    if element["type"] == "menu_item"
+                ]
+            )
+            content_elements = (
+                rendered_elements
+                if minimal_shell
+                else [
+                    element
+                    for element in rendered_elements
+                    if element["type"] != "menu_item"
+                ]
+            )
             config[sid] = {
                 "title": _screen_name(screen),
-                "elements": [
-                    {
-                        "id": _element_id(e) or f"elem_{i}",
-                        "type": self._map_type(_element_type(e)),
-                        "label": e.get("label") or e.get("text") or e.get("placeholder") or _humanize_label(_element_id(e)) or f"Field {i+1}",
-                        "placeholder": e.get("placeholder"),
-                        "options": e.get("options"),
-                        "value": e.get("value"),
-                        "tooltip": e.get("tooltip"),
-                        "min": e.get("min"),
-                        "max": e.get("max"),
-                        "tabIndex": i + 1
-                    }
-                    for i, e in enumerate(elements)
-                ]
+                "minimalShell": minimal_shell,
+                "navigationElements": navigation_elements,
+                "contentElements": content_elements,
             }
         return config
-    
+
     def _default_elements(self, screen: dict) -> list:
         name = (_screen_name(screen) or "").lower()
-        if "login" in name:
+        if _is_login_screen(screen):
             return [
                 {"id": "username", "type": "text", "label": "Username"},
                 {"id": "password", "type": "password", "label": "Password"},
@@ -1062,45 +1563,586 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
             ]
         else:
             return [{"id": "continue-btn", "type": "button", "label": "Continue"}]
-    
+
     def _map_type(self, t: str) -> str:
-        return {"text_input": "text", "password_input": "password", "dropdown": "select"}.get(t, t)
-    
+        return {
+            "text_input": "text",
+            "password_input": "password",
+            "dropdown": "select",
+            "combobox": "select",
+            "date_picker": "date",
+            "time_picker": "time",
+        }.get(t, t)
+
     def _build_navigation(self) -> dict:
-        nav = {}
+        nav: dict[str, dict[str, str]] = {}
         screens = self.workflow.get("screens", [])
-        for i, screen in enumerate(screens[:-1]):
+        screen_ids = [_screen_id(screen) for screen in screens]
+        valid_screen_ids = set(screen_ids)
+
+        for action in self.workflow.get("actions", []):
+            screen_id = _as_text(action.get("screen_id"))
+            element_id = _as_text(action.get("element_id") or action.get("target_element_id"))
+            target = _as_text(
+                action.get("target_screen_id") or action.get("next_screen_id")
+            )
+            if (
+                screen_id in valid_screen_ids
+                and element_id
+                and target in valid_screen_ids
+            ):
+                nav.setdefault(screen_id, {})[element_id] = target
+
+        navigable_screen_ids = [
+            _screen_id(screen) for screen in screens if not _is_login_screen(screen)
+        ]
+        normalized_screens: dict[str, str] = {}
+        for screen in screens:
+            screen_id = _screen_id(screen)
+            for value in (screen_id, _screen_name(screen)):
+                normalized = "".join(character for character in value.lower() if character.isalnum())
+                if normalized:
+                    normalized_screens[normalized] = screen_id
+
+        for index, screen in enumerate(screens):
             elements = screen.get("elements") or self._default_elements(screen)
-            next_sid = _screen_id(screens[i + 1])
-            for j, e in enumerate(elements):
-                if _element_type(e) == "button":
-                    eid = _element_id(e) or f"btn_{j}"
-                    nav[eid] = next_sid
+            screen_id = _screen_id(screen)
+            next_screen_id = (
+                _screen_id(screens[index + 1]) if index + 1 < len(screens) else ""
+            )
+            menu_index = 0
+            for element_index, element in enumerate(elements):
+                element_type = self._map_type(_element_type(element))
+                if element_type not in {"button", "link", "tab", "menu_item"}:
+                    continue
+                element_id = _element_id(element) or f"elem_{element_index}"
+                screen_navigation = nav.setdefault(screen_id, {})
+                if element_id in screen_navigation:
+                    if element_type == "menu_item":
+                        menu_index += 1
+                    continue
+
+                declared_target = _as_text(
+                    element.get("target_screen_id") or element.get("next_screen_id")
+                )
+                if declared_target in valid_screen_ids:
+                    screen_navigation[element_id] = declared_target
+                    if element_type == "menu_item":
+                        menu_index += 1
+                    continue
+
+                label = _as_text(
+                    element.get("label") or element.get("text") or element_id
+                )
+                normalized_label = "".join(
+                    character for character in label.lower() if character.isalnum()
+                )
+                matching_screen = normalized_screens.get(normalized_label)
+                if matching_screen:
+                    screen_navigation[element_id] = matching_screen
+                elif element_type == "menu_item" and navigable_screen_ids:
+                    screen_navigation[element_id] = navigable_screen_ids[
+                        menu_index % len(navigable_screen_ids)
+                    ]
+                elif next_screen_id:
+                    screen_navigation[element_id] = next_screen_id
+                if element_type == "menu_item":
+                    menu_index += 1
         return nav
-        
+
     def _write_styles_css(self) -> None:
-        style = self.workflow.get("style", "").lower()
-        css = self._get_style_css(style)
-        css += self._get_shared_element_css()
+        style = _as_text(self.workflow.get("style")).lower()
+        css = self._get_shared_element_css()
+        css += self._get_style_css(style)
         css += self._get_control_panel_css()
         (self.output_dir / "src" / "renderer" / "styles.css").write_text(css, encoding='utf-8')
 
     def _get_shared_element_css(self) -> str:
-        """CSS for tooltips and slider elements (shared across all styles)."""
+        """Responsive shell and element CSS shared by every visual theme."""
         return '''
-/* Tooltip on hover */
+/* Generated Enterprise Application Shell */
+:root {
+  color-scheme: dark;
+  --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --bg: #111827;
+  --surface: #182235;
+  --surface-raised: #202c42;
+  --topbar-bg: #141d2e;
+  --topbar-text: #f8fafc;
+  --sidebar-bg: #111a2a;
+  --input-bg: #0d1625;
+  --text: #e5e7eb;
+  --text-muted: #9ca3af;
+  --accent: #38bdf8;
+  --accent-strong: #0ea5e9;
+  --accent-contrast: #082f49;
+  --border: #30405a;
+  --success: #34d399;
+  --danger: #f87171;
+  --focus: #fbbf24;
+  --shadow: 0 18px 45px rgba(0, 0, 0, 0.24);
+  --radius: 10px;
+  --sidebar-width: 264px;
+  --topbar-height: 72px;
+  --control-panel-height: 58px;
+}
+
+* { box-sizing: border-box; }
+html {
+  min-width: 320px;
+  min-height: 100%;
+  background: var(--bg);
+  scroll-behavior: smooth;
+}
+body {
+  min-height: 100vh;
+  margin: 0;
+  padding: 0 0 var(--control-panel-height);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-family);
+  font-size: 14px;
+  line-height: 1.45;
+}
+button, input, select, textarea { font: inherit; }
+button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
+button { color: inherit; }
+[hidden] { display: none !important; }
+
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 12000;
+  padding: 9px 13px;
+  color: var(--accent-contrast);
+  background: var(--focus);
+  border-radius: 4px;
+  transform: translateY(-150%);
+}
+.skip-link:focus { transform: translateY(0); }
+
+#app { min-height: calc(100vh - var(--control-panel-height)); }
+.app-shell {
+  min-height: calc(100vh - var(--control-panel-height));
+  background: var(--bg);
+}
+.top-bar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  min-height: var(--topbar-height);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 12px 28px;
+  color: var(--topbar-text);
+  background: var(--topbar-bg);
+  border-bottom: 1px solid var(--border);
+}
+.application-identity {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.identity-mark {
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--accent-contrast);
+  background: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 70%, white);
+  border-radius: calc(var(--radius) * 0.75);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+.identity-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+#application-name {
+  overflow: hidden;
+  font-size: 16px;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.identity-context {
+  color: color-mix(in srgb, var(--topbar-text) 65%, transparent);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.top-bar-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.status-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: color-mix(in srgb, var(--topbar-text) 78%, transparent);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.status-dot {
+  width: 8px;
+  height: 8px;
+  background: var(--success);
+  border-radius: 999px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 20%, transparent);
+}
+.user-control { position: relative; }
+#user-menu-button {
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 10px 5px 6px;
+  color: var(--topbar-text);
+  background: color-mix(in srgb, var(--topbar-text) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--topbar-text) 18%, transparent);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.user-avatar {
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--accent-contrast);
+  background: var(--accent);
+  border-radius: calc(var(--radius) * 0.65);
+  font-size: 10px;
+  font-weight: 800;
+}
+.user-menu-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 110;
+  min-width: 190px;
+  display: grid;
+  gap: 4px;
+  padding: 14px;
+  color: var(--text);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.user-menu-popover span { color: var(--text-muted); font-size: 12px; }
+
+.shell-body {
+  min-height: calc(100vh - var(--topbar-height) - var(--control-panel-height));
+  display: grid;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+}
+.sidebar {
+  position: sticky;
+  top: var(--topbar-height);
+  align-self: start;
+  min-height: calc(100vh - var(--topbar-height) - var(--control-panel-height));
+  max-height: calc(100vh - var(--topbar-height) - var(--control-panel-height));
+  overflow-y: auto;
+  padding: 22px 16px 32px;
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--border);
+}
+.sidebar-heading {
+  padding: 0 10px 10px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+#sidebar-nav { display: grid; gap: 5px; }
+.shell-nav-item {
+  width: 100%;
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  overflow: hidden;
+  color: var(--text-muted);
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius) * 0.75);
+  cursor: pointer;
+}
+.shell-nav-item > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nav-item-marker {
+  width: 5px;
+  height: 18px;
+  flex: 0 0 5px;
+  background: transparent;
+  border-radius: 999px;
+}
+.shell-nav-item:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.shell-nav-item.active {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  font-weight: 650;
+}
+.shell-nav-item.active .nav-item-marker { background: var(--accent); }
+
+.workspace { min-width: 0; }
+.breadcrumbs {
+  position: sticky;
+  top: var(--topbar-height);
+  z-index: 80;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  padding: 0 clamp(20px, 3vw, 48px);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  border-bottom: 1px solid var(--border);
+}
+.breadcrumbs ol {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  list-style: none;
+}
+.breadcrumbs li + li::before {
+  content: "/";
+  margin-right: 8px;
+  color: color-mix(in srgb, var(--text-muted) 60%, transparent);
+}
+.breadcrumbs [aria-current="page"] { color: var(--text); font-weight: 600; }
+.content-pane {
+  min-height: calc(100vh - var(--topbar-height) - 44px - var(--control-panel-height));
+  padding: clamp(22px, 3vw, 48px);
+  outline: none;
+}
+.screen {
+  width: min(100%, 1280px);
+  margin: 0 auto;
+}
+.screen-heading {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  margin-bottom: 22px;
+}
+.screen-eyebrow {
+  margin: 0 0 4px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.screen-heading h1 {
+  margin: 0;
+  color: var(--text);
+  font-size: clamp(24px, 2vw, 34px);
+  line-height: 1.18;
+}
+.screen-id {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  color: var(--text-muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-size: 11px;
+}
+.form {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px 24px;
+  padding: clamp(20px, 2.5vw, 34px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.form-group {
+  min-width: 0;
+  margin: 0;
+}
+.form-group > label:first-child,
+.form-group > div > label:first-child {
+  display: block;
+  margin: 0 0 7px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+select,
+textarea {
+  width: 100%;
+  min-height: 42px;
+  padding: 9px 12px;
+  color: var(--text);
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 0.7);
+}
+textarea { min-height: 104px; resize: vertical; }
+input::placeholder, textarea::placeholder {
+  color: color-mix(in srgb, var(--text-muted) 75%, transparent);
+}
+.button-group { display: flex; align-items: flex-end; }
+.btn {
+  min-height: 42px;
+  min-width: 132px;
+  padding: 9px 18px;
+  color: var(--accent-contrast);
+  background: var(--accent);
+  border: 1px solid var(--accent-strong);
+  border-radius: calc(var(--radius) * 0.7);
+  font-weight: 700;
+  cursor: pointer;
+}
+.btn:hover { background: var(--accent-strong); }
+.btn.clicked { transform: translateY(1px); }
+.choice-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+}
+.choice-group > label {
+  margin: 0 !important;
+  color: var(--text) !important;
+  cursor: pointer;
+}
+.choice-group input { width: 18px; height: 18px; accent-color: var(--accent); }
+.readonly { display: grid; gap: 7px; }
+.display-value {
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  padding: 9px 12px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--input-bg) 70%, transparent);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 0.7);
+  overflow-wrap: anywhere;
+}
+.link-group { display: flex; align-items: center; min-height: 42px; }
+.text-link { color: var(--accent); font-weight: 650; text-underline-offset: 3px; }
+.tab-group { display: flex; align-items: end; }
+.tab-control {
+  min-height: 40px;
+  padding: 8px 15px;
+  color: var(--text-muted);
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid var(--border);
+  cursor: pointer;
+}
+.tab-control:hover, .tab-control.active, .tab-control[aria-selected="true"] {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+.heading-group { grid-column: 1 / -1; }
+.heading-group h2 { margin: 4px 0; font-size: 18px; }
+.progress-track {
+  height: 14px;
+  overflow: hidden;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.progress-track span { height: 100%; display: block; background: var(--accent); }
+.visual-group, .data-group, .generated-region { grid-column: 1 / -1; }
+.generated-visual {
+  min-height: 42px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text);
+}
+.generated-region section {
+  min-height: 48px;
+  padding: 12px;
+  background: color-mix(in srgb, var(--input-bg) 68%, transparent);
+  border: 1px dashed var(--border);
+  border-radius: calc(var(--radius) * 0.7);
+}
+.empty-state {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+/* Minimal shell for login and sign-in screens. */
+.app-shell[data-shell-mode="minimal"] .top-bar {
+  position: static;
+  justify-content: center;
+  padding-top: clamp(26px, 6vh, 70px);
+  background: transparent;
+  border-bottom: 0;
+}
+.app-shell[data-shell-mode="minimal"] .top-bar-controls,
+.app-shell[data-shell-mode="minimal"] .sidebar,
+.app-shell[data-shell-mode="minimal"] .breadcrumbs {
+  display: none;
+}
+.app-shell[data-shell-mode="minimal"] .shell-body { display: block; }
+.app-shell[data-shell-mode="minimal"] .content-pane {
+  min-height: auto;
+  display: grid;
+  place-items: start center;
+  padding-top: clamp(28px, 7vh, 84px);
+}
+.app-shell[data-shell-mode="minimal"] .screen { width: min(100%, 480px); }
+.app-shell[data-shell-mode="minimal"] .screen-heading {
+  justify-content: center;
+  text-align: center;
+}
+.app-shell[data-shell-mode="minimal"] .screen-id { display: none; }
+.app-shell[data-shell-mode="minimal"] .form {
+  grid-template-columns: 1fr;
+  padding: clamp(24px, 4vw, 40px);
+}
+.app-shell[data-shell-mode="minimal"] .button-group .btn { width: 100%; }
+
+/* Tooltip on hover and keyboard focus. */
 [data-tooltip] { position: relative; }
-[data-tooltip]:hover::after {
+[data-tooltip]:hover::after,
+[data-tooltip]:focus-visible::after {
   content: attr(data-tooltip);
   position: absolute;
   bottom: calc(100% + 6px);
   left: 50%;
   transform: translateX(-50%);
-  background: #1e1e2e;
+  background: #090d16;
   color: #fff;
   padding: 6px 12px;
-  border-radius: 6px;
-  font-size: 13px;
+  border-radius: 5px;
+  font-size: 12px;
   white-space: nowrap;
   z-index: 999;
   pointer-events: none;
@@ -1113,7 +2155,7 @@ input[type="range"] {
   width: 100%;
   height: 6px;
   border-radius: 3px;
-  background: var(--border, #444);
+  background: var(--border);
   outline: none;
   padding: 0;
   border: none;
@@ -1124,33 +2166,74 @@ input[type="range"]::-webkit-slider-thumb {
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: var(--accent, #e94560);
+  background: var(--accent);
   cursor: grab;
   box-shadow: 0 1px 4px rgba(0,0,0,0.3);
 }
 input[type="range"]::-webkit-slider-thumb:active { cursor: grabbing; }
-/* Read-only label display values */
-.readonly { display: flex; align-items: baseline; gap: 8px; }
-.display-value {
-  display: inline-block;
-  padding: 8px 12px;
-  background: var(--input-bg, #0d1b2a);
-  border: 1px solid var(--border, #1b3a5c);
-  border-radius: 6px;
-  font-weight: 600;
-  color: var(--accent, #e94560);
-  flex: 1;
+
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+.highlighted { animation: element-highlight 0.5s ease-in-out; }
+@keyframes element-highlight {
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--focus) 75%, transparent); }
+}
+
+@media (max-width: 960px) {
+  :root { --topbar-height: 64px; }
+  .top-bar { padding-inline: 18px; }
+  .shell-body { grid-template-columns: 1fr; }
+  .sidebar {
+    position: static;
+    min-height: auto;
+    max-height: none;
+    padding: 10px 14px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .sidebar-heading { display: none; }
+  #sidebar-nav {
+    display: flex;
+    gap: 7px;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+  }
+  .shell-nav-item { width: auto; min-width: max-content; }
+  .content-pane { min-height: auto; }
+}
+
+@media (max-width: 680px) {
+  .identity-context, .status-control, #user-menu-button > span:nth-child(2) { display: none; }
+  .top-bar { gap: 10px; }
+  .content-pane { padding: 20px 14px 34px; }
+  .breadcrumbs { padding-inline: 16px; }
+  .screen-heading { align-items: flex-start; }
+  .screen-id { max-width: 42%; overflow: hidden; text-overflow: ellipsis; }
+  .form { grid-template-columns: 1fr; padding: 18px; }
+  .heading-group, .visual-group, .data-group, .generated-region { grid-column: auto; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 '''
-    
+
     def _get_control_panel_css(self) -> str:
         """CSS for the playback control panel."""
         return '''
 /* Control Panel */
 #control-panel {
   position: fixed; bottom: 0; left: 0; right: 0;
-  background: rgba(0,0,0,0.9); padding: 12px 20px;
-  display: flex; align-items: center; gap: 12px;
+  min-height: var(--control-panel-height);
+  background: rgba(0,0,0,0.94); padding: 10px 18px;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   border-top: 1px solid rgba(255,255,255,0.1);
   z-index: 9999;
 }
@@ -1167,7 +2250,7 @@ input[type="range"]::-webkit-slider-thumb:active { cursor: grabbing; }
 #stop-btn:hover:not(:disabled) { background: #dc2626; }
 #reset-btn { background: #3b82f6; color: white; }
 #reset-btn:hover { background: #2563eb; }
-button:disabled { opacity: 0.5; cursor: not-allowed; }
+#control-panel button:disabled { opacity: 0.5; cursor: not-allowed; }
 #verify-label, #distract-label, #cleanup-label, #loop-label { font-size: 13px; color: #888; display: flex; align-items: center; gap: 4px; cursor: pointer; }
 #verify-label:hover, #distract-label:hover, #cleanup-label:hover, #loop-label:hover { color: #fff; }
 #verify-cb, #distract-cb, #cleanup-cb, #loop-cb { cursor: pointer; }
@@ -1184,7 +2267,7 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* Log Panel */
 #log-panel {
-  position: fixed; bottom: 52px; left: 0; right: 0;
+  position: fixed; bottom: var(--control-panel-height); left: 0; right: 0;
   height: 200px; background: rgba(0,0,0,0.95);
   border-top: 1px solid #333; z-index: 9998;
   display: flex; flex-direction: column;
@@ -1202,132 +2285,210 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
   font-family: 'Monaco', 'Consolas', monospace; font-size: 11px;
   color: #0f0; background: #111; margin: 0; white-space: pre-wrap; word-break: break-all;
 }
+@media (max-width: 900px) {
+  #control-panel { gap: 7px; padding: 8px 10px; }
+  #control-panel button { padding: 7px 10px; }
+  #status { width: 100%; margin-left: 0; }
+}
 '''
-    
+
     def _get_style_css(self, style: str) -> str:
-        """Get CSS based on workflow style preference."""
-        
-        if "sap" in style or "2000" in style or "enterprise" in style:
-            # Classic SAP/Enterprise 2000s style
-            return '''/* SAP Enterprise Style */
-:root { --bg: #d4d0c8; --bg2: #ece9d8; --accent: #003399; --text: #000000; --text2: #333333; --input-bg: #ffffff; --border: #808080; --highlight: #316ac5; }
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: "Segoe UI", Tahoma, sans-serif; font-size: 11px; background: var(--bg); color: var(--text); min-height: 100vh; }
-.screen { display: flex; flex-direction: column; min-height: 100vh; }
-header { background: linear-gradient(180deg, #0054e3 0%, #003399 100%); padding: 4px 8px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #002266; }
-header h1 { font-size: 12px; font-weight: bold; color: white; text-shadow: 1px 1px 1px rgba(0,0,0,0.3); }
-.screen-id { font-size: 10px; color: #ccc; background: rgba(0,0,0,0.2); padding: 2px 8px; }
-main { flex: 1; padding: 20px; background: var(--bg); display: flex; justify-content: center; align-items: flex-start; }
-.form { background: var(--bg2); border: 2px groove #fff; padding: 12px; width: 100%; max-width: 500px; margin-top: 20px; }
-.form-group { margin-bottom: 8px; display: flex; align-items: center; }
-.form-group label { width: 140px; font-size: 11px; color: var(--text); text-align: right; padding-right: 8px; }
-input, select, textarea { flex: 1; padding: 3px 4px; font-size: 11px; font-family: "Segoe UI", Tahoma, sans-serif; color: var(--text); background: var(--input-bg); border: 1px solid var(--border); border-style: inset; }
-input:focus, select:focus { outline: 1px dotted var(--highlight); }
-.button-group { margin-top: 12px; display: flex; justify-content: flex-end; gap: 4px; }
-.btn { padding: 4px 16px; font-size: 11px; font-family: "Segoe UI", Tahoma, sans-serif; background: var(--bg2); color: var(--text); border: 2px outset #fff; cursor: pointer; min-width: 75px; }
-.btn:hover { background: #e8e4d8; }
+        """Get coherent shell theme overrides from the workflow style preference."""
+
+        modern_style = any(token in style for token in ("web", "modern", "saas"))
+        if (
+            "sap" in style
+            or "2000" in style
+            or ("enterprise" in style and not modern_style)
+        ):
+            return '''/* SAP Enterprise Shell */
+:root {
+  color-scheme: light;
+  --font-family: "Segoe UI", Tahoma, sans-serif;
+  --bg: #d7d5ce;
+  --surface: #ece9df;
+  --surface-raised: #f5f3eb;
+  --topbar-bg: #003b77;
+  --topbar-text: #ffffff;
+  --sidebar-bg: #e4e1d8;
+  --input-bg: #ffffff;
+  --text: #111111;
+  --text-muted: #4f4f4f;
+  --accent: #0a6ed1;
+  --accent-strong: #085caf;
+  --accent-contrast: #ffffff;
+  --border: #8b8b84;
+  --success: #188918;
+  --focus: #ffb300;
+  --shadow: 0 4px 10px rgba(0, 0, 0, 0.16);
+  --radius: 3px;
+  --sidebar-width: 248px;
+}
+.top-bar { background: linear-gradient(180deg, #07569a, #003b77); }
+.identity-mark { color: #003b77; background: #f7f5ed; border-color: #ffffff; }
+.form { border: 2px groove #ffffff; }
+.btn {
+  color: #111111;
+  background: #ece9df;
+  border: 2px outset #ffffff;
+}
+.btn:hover { background: #f8f6ef; }
 .btn:active, .btn.clicked { border-style: inset; }
-.highlighted { background: var(--highlight) !important; color: white !important; }
+.shell-nav-item.active { color: #ffffff; background: #0a6ed1; }
+.shell-nav-item.active .nav-item-marker { background: #ffffff; }
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+select,
+textarea { border-style: inset; }
 '''
-        
-        elif "90" in style or "windows" in style and "95" in style or "98" in style:
-            # Windows 95/98 style
-            return '''/* Windows 95/98 Style */
-:root { --bg: #c0c0c0; --bg2: #c0c0c0; --accent: #000080; --text: #000000; --text2: #000000; --input-bg: #ffffff; --border: #808080; }
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: "MS Sans Serif", Tahoma, sans-serif; font-size: 11px; background: var(--bg); color: var(--text); min-height: 100vh; }
-.screen { display: flex; flex-direction: column; min-height: 100vh; border: 2px outset #dfdfdf; }
-header { background: linear-gradient(90deg, #000080 0%, #1084d0 100%); padding: 3px 4px; display: flex; justify-content: space-between; align-items: center; }
-header h1 { font-size: 11px; font-weight: bold; color: white; }
-.screen-id { font-size: 9px; color: #ccc; }
-main { flex: 1; padding: 20px; background: var(--bg); display: flex; justify-content: center; align-items: flex-start; }
-.form { background: var(--bg2); border: 2px groove #dfdfdf; padding: 8px; width: 100%; max-width: 400px; margin-top: 20px; }
-.form-group { margin-bottom: 6px; }
-.form-group label { display: block; font-size: 11px; margin-bottom: 2px; }
-input, select { width: 100%; padding: 2px; font-size: 11px; font-family: "MS Sans Serif", Tahoma; background: var(--input-bg); border: 2px inset #808080; }
-input:focus, select:focus { outline: 1px dotted black; }
-.button-group { margin-top: 10px; text-align: center; }
-.btn { padding: 4px 12px; font-size: 11px; font-family: "MS Sans Serif", Tahoma; background: var(--bg); border: 2px outset #dfdfdf; cursor: pointer; min-width: 75px; }
-.btn:active, .btn.clicked { border: 2px inset #808080; }
-.highlighted { background: var(--accent) !important; color: white !important; }
+
+        if (
+            "win95" in style
+            or "win 95" in style
+            or "windows 95" in style
+            or "win98" in style
+            or "windows 98" in style
+            or "90s" in style
+        ):
+            return '''/* Windows 95/98 Enterprise Shell */
+:root {
+  color-scheme: light;
+  --font-family: "MS Sans Serif", Tahoma, sans-serif;
+  --bg: #c0c0c0;
+  --surface: #c0c0c0;
+  --surface-raised: #c0c0c0;
+  --topbar-bg: #000080;
+  --topbar-text: #ffffff;
+  --sidebar-bg: #c0c0c0;
+  --input-bg: #ffffff;
+  --text: #000000;
+  --text-muted: #222222;
+  --accent: #000080;
+  --accent-strong: #000060;
+  --accent-contrast: #ffffff;
+  --border: #808080;
+  --success: #008000;
+  --focus: #ffff00;
+  --shadow: 2px 2px 0 #000000;
+  --radius: 0px;
+  --sidebar-width: 244px;
+}
+body { font-size: 12px; }
+.top-bar { background: linear-gradient(90deg, #000080, #1084d0); border: 2px outset #dfdfdf; }
+.identity-mark, .user-avatar { border: 2px outset #dfdfdf; }
+.sidebar, .breadcrumbs, .form { border: 2px outset #dfdfdf; }
+.shell-nav-item, #user-menu-button { border: 2px outset #dfdfdf; }
+.shell-nav-item:active, .shell-nav-item.clicked { border-style: inset; }
+.btn {
+  color: #000000;
+  background: #c0c0c0;
+  border: 2px outset #dfdfdf;
+}
+.btn:hover { background: #d4d4d4; }
+.btn:active, .btn.clicked { border-style: inset; }
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+select,
+textarea { border: 2px inset #dfdfdf; }
 '''
-        
-        elif "dos" in style or "80" in style or "terminal" in style:
-            # DOS/80s terminal style
-            return '''/* DOS Terminal Style */
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: "Courier New", "Lucida Console", monospace; font-size: 14px; background: #000080; color: #aaaaaa; min-height: 100vh; }
-.screen { display: flex; flex-direction: column; min-height: 100vh; padding: 8px; }
-header { background: #00aaaa; color: #000000; padding: 4px 8px; display: flex; justify-content: space-between; margin-bottom: 16px; }
-header h1 { font-size: 14px; font-weight: normal; }
-.screen-id { font-size: 12px; color: #000000; }
-main { flex: 1; display: flex; justify-content: center; align-items: flex-start; padding-top: 20px; }
-.form { width: 100%; max-width: 600px; }
-.form-group { margin-bottom: 8px; display: flex; }
-.form-group label { width: 200px; color: #ffff00; }
-input, select { flex: 1; padding: 0; font-size: 14px; font-family: "Courier New", monospace; color: #ffffff; background: #000080; border: none; border-bottom: 1px solid #555555; outline: none; }
-input:focus, select:focus { border-bottom-color: #00ffff; color: #00ffff; }
-select { background: #000080; }
-select option { background: #000080; color: #ffffff; }
-.button-group { margin-top: 16px; }
-.btn { padding: 4px 16px; font-size: 14px; font-family: "Courier New", monospace; background: #00aaaa; color: #000000; border: none; cursor: pointer; }
+
+        if "dos" in style or "80s" in style or "terminal" in style:
+            return '''/* DOS Terminal Enterprise Shell */
+:root {
+  color-scheme: dark;
+  --font-family: "Courier New", "Lucida Console", monospace;
+  --bg: #000080;
+  --surface: #000080;
+  --surface-raised: #000060;
+  --topbar-bg: #00aaaa;
+  --topbar-text: #000000;
+  --sidebar-bg: #000060;
+  --input-bg: #000080;
+  --text: #ffffff;
+  --text-muted: #aaaaaa;
+  --accent: #00ffff;
+  --accent-strong: #00aaaa;
+  --accent-contrast: #000000;
+  --border: #00aaaa;
+  --success: #00ff00;
+  --focus: #ffff00;
+  --shadow: none;
+  --radius: 0px;
+  --sidebar-width: 270px;
+}
+body { font-size: 14px; }
+.top-bar { color: #000000; }
+.identity-mark { color: #00aaaa; background: #000000; border-color: #000000; }
+.identity-context, .status-control { color: #000000; }
+#user-menu-button { color: #000000; background: transparent; border-color: #000000; }
+.form { border: 1px solid #00ffff; }
+.screen-eyebrow, .form-group > label:first-child { color: #ffff00; }
+.shell-nav-item.active { color: #000000; background: #00aaaa; }
+.btn { color: #000000; background: #00aaaa; border-color: #00aaaa; }
 .btn:hover { background: #00ffff; }
-.btn.clicked { background: #005555; }
-.highlighted { background: #ffff00 !important; color: #000000 !important; }
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+select,
+textarea {
+  border: 0;
+  border-bottom: 1px solid #00aaaa;
+  border-radius: 0;
+}
 '''
-        
-        elif "web" in style or "modern" in style or "saas" in style:
-            # Modern web/SaaS style
-            return '''/* Modern Web/SaaS Style */
-:root { --bg: #f8fafc; --bg2: #ffffff; --accent: #3b82f6; --text: #1e293b; --text2: #64748b; --input-bg: #ffffff; --border: #e2e8f0; }
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: "Inter", -apple-system, sans-serif; font-size: 14px; background: var(--bg); color: var(--text); min-height: 100vh; }
-.screen { display: flex; flex-direction: column; min-height: 100vh; }
-header { background: var(--bg2); padding: 16px 24px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
-header h1 { font-size: 18px; font-weight: 600; color: var(--text); }
-.screen-id { font-size: 12px; color: var(--text2); background: var(--bg); padding: 4px 12px; border-radius: 16px; }
-main { flex: 1; padding: 32px; display: flex; justify-content: center; align-items: flex-start; }
-.form { width: 100%; max-width: 420px; background: var(--bg2); padding: 32px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); }
-.form-group { margin-bottom: 20px; }
-.form-group label { display: block; font-size: 13px; font-weight: 500; color: var(--text2); margin-bottom: 6px; }
-input, select { width: 100%; padding: 10px 14px; font-size: 14px; color: var(--text); background: var(--input-bg); border: 1px solid var(--border); border-radius: 8px; transition: all 0.15s; }
-input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(59,130,246,0.1); }
-.button-group { margin-top: 24px; }
-.btn { width: 100%; padding: 12px 20px; font-size: 14px; font-weight: 500; background: var(--accent); color: white; border: none; border-radius: 8px; cursor: pointer; transition: all 0.15s; }
-.btn:hover { background: #2563eb; }
-.btn.clicked { transform: scale(0.98); }
-.highlighted { box-shadow: 0 0 0 3px var(--accent) !important; }
+
+        if modern_style:
+            return '''/* Modern Web/SaaS Enterprise Shell */
+:root {
+  color-scheme: light;
+  --font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --bg: #f3f6fa;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --topbar-bg: #ffffff;
+  --topbar-text: #172033;
+  --sidebar-bg: #f9fafc;
+  --input-bg: #ffffff;
+  --text: #172033;
+  --text-muted: #64748b;
+  --accent: #2563eb;
+  --accent-strong: #1d4ed8;
+  --accent-contrast: #ffffff;
+  --border: #dbe2ea;
+  --success: #16a34a;
+  --focus: #f59e0b;
+  --shadow: 0 14px 36px rgba(15, 23, 42, 0.08);
+  --radius: 10px;
+}
+.top-bar { box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06); }
+.identity-mark { box-shadow: 0 6px 14px rgba(37, 99, 235, 0.2); }
 '''
-        
-        else:
-            # Default dark modern style
-            return ''':root { --bg: #1a1a2e; --bg2: #16213e; --accent: #e94560; --text: #eaeaea; --text2: #a0a0a0; --input-bg: #0d1b2a; --border: #1b3a5c; }
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: -apple-system, sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; }
-.screen { display: flex; flex-direction: column; min-height: 100vh; animation: fadeIn 0.3s; }
-@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
-header { background: var(--bg2); padding: 20px 30px; display: flex; justify-content: space-between; border-bottom: 1px solid var(--border); }
-header h1 { font-size: 1.4rem; }
-.screen-id { font-size: 0.75rem; color: var(--text2); background: var(--bg); padding: 4px 12px; border-radius: 12px; }
-main { flex: 1; padding: 40px; display: flex; justify-content: center; }
-.form { width: 100%; max-width: 450px; background: var(--bg2); padding: 30px; border-radius: 12px; border: 1px solid var(--border); }
-.form-group { margin-bottom: 20px; }
-.form-group label { display: block; font-size: 0.875rem; color: var(--text2); margin-bottom: 8px; }
-input, select, textarea { width: 100%; padding: 12px 16px; font-size: 1rem; color: var(--text); background: var(--input-bg); border: 2px solid var(--border); border-radius: 8px; outline: none; }
-input:focus, select:focus { border-color: var(--accent); }
-.button-group { margin-top: 25px; }
-.btn { width: 100%; padding: 14px; font-size: 1rem; font-weight: 600; background: var(--accent); color: white; border: none; border-radius: 8px; cursor: pointer; }
-.btn:hover { background: #ff6b6b; }
-.btn.clicked { transform: scale(0.98); }
-.highlighted { animation: highlight 0.5s; }
-@keyframes highlight { 50% { box-shadow: 0 0 20px var(--accent); } }
+
+        return '''/* Dark Enterprise Shell */
+:root {
+  color-scheme: dark;
+  --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --bg: #0f172a;
+  --surface: #172033;
+  --surface-raised: #202b40;
+  --topbar-bg: #111a2c;
+  --topbar-text: #f8fafc;
+  --sidebar-bg: #0c1424;
+  --input-bg: #0b1322;
+  --text: #e5edf8;
+  --text-muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-strong: #0ea5e9;
+  --accent-contrast: #082f49;
+  --border: #2b3a52;
+  --success: #34d399;
+  --focus: #fbbf24;
+  --shadow: 0 18px 45px rgba(0, 0, 0, 0.3);
+  --radius: 10px;
+}
 '''
-        
+
     def _write_workflow_json(self) -> None:
         (self.output_dir / "src" / "renderer" / "workflow.json").write_text(
             json.dumps(self.workflow, indent=2), encoding='utf-8'
         )
-    
+
     def _write_orchestrator(self) -> None:
         """Write orchestrator files for bundled playback with full verification."""
         orch_dir = self.output_dir / "orchestrator"
@@ -1357,6 +2518,9 @@ python orchestrator_bundle.py --workflow ../src/renderer/workflow.json --speed 0
 ## Options
 - `--speed 0.5` = slower, `--speed 2.0` = faster
 - `--app-url http://localhost:9876` = default port
+- `--behavior-profile off|normal|careful|deterministic` = input behavior
+- `--behavior-seed 12345` = reproducible behavior seed override
+- `--no-typos` = disable corrected typo simulation
 
 ## macOS Permissions
 Grant Terminal accessibility permissions:

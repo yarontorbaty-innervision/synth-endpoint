@@ -1,0 +1,454 @@
+"""Focused tests for the generated Electron application shell."""
+
+from __future__ import annotations
+
+import copy
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from analyzer.generator import PythonAppGenerator
+
+
+@pytest.fixture
+def enterprise_workflow() -> dict:
+    return {
+        "id": "enterprise-shell",
+        "name": 'Northstar <script>alert("name")</script>',
+        "description": "Generated enterprise workflow",
+        "style": "modern web",
+        "start_screen_id": "sign-in",
+        "screens": [
+            {
+                "id": "sign-in",
+                "name": "Sign In",
+                "elements": [
+                    {
+                        "id": "email-input",
+                        "type": "email",
+                        "label": 'Email <img src=x onerror="bad()">',
+                        "placeholder": 'person@example.test" autofocus',
+                    },
+                    {
+                        "id": "password-input",
+                        "type": "password",
+                        "label": "Password",
+                    },
+                    {
+                        "id": "forgot-link",
+                        "type": "link",
+                        "label": "Forgot password?",
+                    },
+                    {
+                        "id": "sign-in-button",
+                        "type": "button",
+                        "label": "Sign in",
+                    },
+                ],
+            },
+            {
+                "id": "dashboard",
+                "name": "Dashboard",
+                "elements": [
+                    {
+                        "id": "dashboard-menu",
+                        "type": "menu_item",
+                        "label": "Dashboard",
+                    },
+                    {
+                        "id": "orders-menu",
+                        "type": "menu_item",
+                        "label": "Orders",
+                    },
+                    {
+                        "id": "overview-heading",
+                        "type": "heading",
+                        "text": "Operations overview",
+                    },
+                    {
+                        "id": "details-tab",
+                        "type": "tab",
+                        "label": "Details",
+                    },
+                    {
+                        "id": "help-link",
+                        "type": "link",
+                        "label": "Open help",
+                    },
+                    {
+                        "id": "region-select",
+                        "type": "select",
+                        "label": "Region",
+                        "options": ["East", 'West</option><script>bad()</script>'],
+                    },
+                ],
+            },
+            {
+                "id": "orders",
+                "name": "Orders",
+                "elements": [
+                    {
+                        "id": "order-number",
+                        "type": "text_input",
+                        "label": "Order number",
+                    },
+                    {
+                        "id": "save-button",
+                        "type": "button",
+                        "label": "Save",
+                    },
+                ],
+            },
+        ],
+        "actions": [
+            {
+                "id": "sign-in-action",
+                "type": "click",
+                "screen_id": "sign-in",
+                "element_id": "sign-in-button",
+                "next_screen_id": "dashboard",
+            },
+            {
+                "id": "dashboard-menu-action",
+                "type": "click",
+                "screen_id": "dashboard",
+                "element_id": "dashboard-menu",
+                "next_screen_id": "dashboard",
+            },
+            {
+                "id": "orders-menu-action",
+                "type": "click",
+                "screen_id": "dashboard",
+                "element_id": "orders-menu",
+                "next_screen_id": "orders",
+            },
+        ],
+    }
+
+
+def _materialize(tmp_path: Path, workflow: dict, name: str = "generated-app") -> Path:
+    output_dir = tmp_path / name
+    PythonAppGenerator(copy.deepcopy(workflow), output_dir).generate()
+    return output_dir
+
+
+def _read_js_constant(source: str, name: str) -> object:
+    prefix = f"const {name}Data = JSON.parse("
+    start = source.index(prefix) + len(prefix)
+    end = source.index(");\n", start)
+    serialized = json.loads(source[start:end])
+    return json.loads(serialized)
+
+
+def _reserved_id_workflow() -> dict:
+    return {
+        "id": "reserved-identifiers",
+        "name": "Reserved Identifier Workflow",
+        "style": "dark",
+        "start_screen_id": "__proto__",
+        "screens": [
+            {
+                "id": "__proto__",
+                "name": "Prototype Home",
+                "elements": [
+                    {
+                        "id": "constructor",
+                        "type": "menu_item",
+                        "label": "Prototype",
+                    },
+                    {
+                        "id": "__proto__",
+                        "type": "link",
+                        "label": "Constructor",
+                    },
+                ],
+            },
+            {
+                "id": "constructor",
+                "name": "Constructor",
+                "elements": [
+                    {
+                        "id": "prototype",
+                        "type": "button",
+                        "label": "Continue",
+                    }
+                ],
+            },
+            {
+                "id": "prototype",
+                "name": "Prototype",
+                "elements": [
+                    {
+                        "id": "toString",
+                        "type": "label",
+                        "label": "Complete",
+                    }
+                ],
+            },
+        ],
+        "actions": [
+            {
+                "id": "reserved-action-1",
+                "type": "click",
+                "screen_id": "__proto__",
+                "element_id": "constructor",
+                "next_screen_id": "prototype",
+            },
+            {
+                "id": "reserved-action-2",
+                "type": "click",
+                "screen_id": "__proto__",
+                "element_id": "__proto__",
+                "next_screen_id": "constructor",
+            },
+        ],
+    }
+
+
+def test_materialized_app_has_persistent_shell_and_control_contract(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+) -> None:
+    app_dir = _materialize(tmp_path, enterprise_workflow)
+    index_html = (app_dir / "src/renderer/index.html").read_text(encoding="utf-8")
+    main_js = (app_dir / "src/main/index.js").read_text(encoding="utf-8")
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+
+    for shell_id in (
+        "application-shell",
+        "top-bar",
+        "application-identity",
+        "sidebar",
+        "sidebar-nav",
+        "breadcrumbs",
+        "content-pane",
+        "screen-container",
+    ):
+        assert f'id="{shell_id}"' in index_html
+
+    assert "width: 1920, height: 1080, minWidth: 960, minHeight: 640" in main_js
+    assert "url.pathname === '/elements'" in main_js
+    assert "document.querySelectorAll('[data-element-id]')" in renderer_js
+    assert "const cy2 = Math.min(cpTop, r.bottom);" in renderer_js
+    assert "controlPanelTop: cpTop" in renderer_js
+    assert "const contentPane = document.getElementById('content-pane')" in renderer_js
+    assert "const contentBounds = contentRect ?" in renderer_js
+    assert "PYTHONUTF8: '1'" in main_js
+    assert "PYTHONIOENCODING: 'utf-8'" in main_js
+    assert 'data-shell-mode="enterprise"' in index_html
+    assert "shell.dataset.shellMode = screen.minimalShell ? 'minimal' : 'enterprise'" in renderer_js
+
+
+def test_navigation_elements_are_partitioned_without_dom_duplication(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+) -> None:
+    app_dir = _materialize(tmp_path, enterprise_workflow)
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+    screens = _read_js_constant(renderer_js, "screens")
+    navigation = _read_js_constant(renderer_js, "navigation")
+
+    dashboard = screens["dashboard"]
+    navigation_ids = [element["id"] for element in dashboard["navigationElements"]]
+    content_ids = [element["id"] for element in dashboard["contentElements"]]
+    source_ids = [
+        element["id"]
+        for element in enterprise_workflow["screens"][1]["elements"]
+    ]
+
+    assert navigation_ids == ["dashboard-menu", "orders-menu"]
+    assert not set(navigation_ids).intersection(content_ids)
+    assert sorted(navigation_ids + content_ids) == sorted(source_ids)
+    assert len(navigation_ids + content_ids) == len(set(navigation_ids + content_ids))
+    assert navigation["dashboard"]["dashboard-menu"] == "dashboard"
+    assert navigation["dashboard"]["orders-menu"] == "orders"
+
+    assert "case 'menu_item':" in renderer_js
+    assert "case 'link':" in renderer_js
+    assert "case 'tab':" in renderer_js
+    assert 'role="tab"' in renderer_js
+    assert 'aria-current="page"' in renderer_js
+
+
+def test_reserved_ids_are_serialized_as_inert_json_data(tmp_path: Path) -> None:
+    app_dir = _materialize(tmp_path, _reserved_id_workflow(), "reserved-id-app")
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+    screens = _read_js_constant(renderer_js, "screens")
+    navigation = _read_js_constant(renderer_js, "navigation")
+
+    assert set(screens) == {"__proto__", "constructor", "prototype"}
+    assert screens["__proto__"]["title"] == "Prototype Home"
+    assert navigation["__proto__"]["constructor"] == "prototype"
+    assert navigation["__proto__"]["__proto__"] == "constructor"
+    assert "const screensData = JSON.parse(" in renderer_js
+    assert "const navigationData = JSON.parse(" in renderer_js
+    assert "const screens = ownDataRecord(screensData);" in renderer_js
+    assert "const navigation = ownNestedDataRecord(navigationData);" in renderer_js
+    assert "Object.hasOwn(record, key)" in renderer_js
+    assert "const screens = {" not in renderer_js
+    assert "const navigation = {" not in renderer_js
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None,
+    reason="Node.js is required for JS runtime checks",
+)
+def test_reserved_ids_are_own_retrievable_null_prototype_mappings(
+    tmp_path: Path,
+) -> None:
+    app_dir = _materialize(tmp_path, _reserved_id_workflow(), "reserved-id-runtime-app")
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+    prelude = renderer_js[: renderer_js.index("function renderElement")]
+    prelude = prelude.replace(
+        "const { ipcRenderer } = require('electron');",
+        "const ipcRenderer = {};",
+    )
+    runtime_check = (
+        prelude
+        + r'''
+if (Object.getPrototypeOf(screens) !== null) {
+  throw new Error('screens must have a null prototype');
+}
+if (Object.getPrototypeOf(navigation) !== null) {
+  throw new Error('navigation must have a null prototype');
+}
+if (!Object.hasOwn(screens, '__proto__')) {
+  throw new Error('reserved screen id is not an own property');
+}
+if (!Object.hasOwn(navigation, '__proto__')) {
+  throw new Error('reserved navigation id is not an own property');
+}
+const reservedNavigation = ownValue(navigation, '__proto__');
+if (Object.getPrototypeOf(reservedNavigation) !== null) {
+  throw new Error('nested navigation must have a null prototype');
+}
+if (!Object.hasOwn(reservedNavigation, 'constructor')) {
+  throw new Error('reserved element id is not an own property');
+}
+currentScreenId = '__proto__';
+if (navigationTarget('constructor') !== 'prototype') {
+  throw new Error('constructor navigation was not retrievable');
+}
+if (navigationTarget('__proto__') !== 'constructor') {
+  throw new Error('__proto__ navigation was not retrievable');
+}
+if (ownValue(screens, '__proto__').title !== 'Prototype Home') {
+  throw new Error('__proto__ screen was not retrievable');
+}
+if (Object.prototype.polluted !== undefined) {
+  throw new Error('Object.prototype was mutated');
+}
+console.log('reserved-id runtime passed');
+'''
+    )
+    runtime_path = tmp_path / "reserved-id-runtime.js"
+    runtime_path.write_text(runtime_check, encoding="utf-8")
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(
+        [node, str(runtime_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "reserved-id runtime passed" in result.stdout
+
+
+def test_login_uses_minimal_shell_and_keeps_all_workflow_ids(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+) -> None:
+    app_dir = _materialize(tmp_path, enterprise_workflow)
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+    styles_css = (app_dir / "src/renderer/styles.css").read_text(encoding="utf-8")
+    screens = _read_js_constant(renderer_js, "screens")
+
+    sign_in = screens["sign-in"]
+    expected_ids = {
+        element["id"]
+        for element in enterprise_workflow["screens"][0]["elements"]
+    }
+    rendered_ids = {element["id"] for element in sign_in["contentElements"]}
+
+    assert sign_in["minimalShell"] is True
+    assert sign_in["navigationElements"] == []
+    assert rendered_ids == expected_ids
+    assert screens["dashboard"]["minimalShell"] is False
+    assert '.app-shell[data-shell-mode="minimal"] .sidebar' in styles_css
+    assert '.app-shell[data-shell-mode="minimal"] .form' in styles_css
+
+
+def test_llm_text_is_escaped_before_reaching_generated_html(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+) -> None:
+    app_dir = _materialize(tmp_path, enterprise_workflow)
+    index_html = (app_dir / "src/renderer/index.html").read_text(encoding="utf-8")
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+
+    assert '&lt;script&gt;alert(&quot;name&quot;)&lt;/script&gt;' in index_html
+    assert '<script>alert("name")</script>' not in index_html
+    assert '<img src=x onerror="bad()">' not in renderer_js
+    assert "</option><script>bad()</script>" not in renderer_js
+    assert "\\\\u003cimg src=x onerror=" in renderer_js
+    assert "\\\\u003c/option\\\\u003e\\\\u003cscript\\\\u003ebad()" in renderer_js
+    assert "function escapeHtml(value)" in renderer_js
+    assert "function escapeAttribute(value)" in renderer_js
+    assert "escapeHtml(elementLabel(el))" in renderer_js
+    assert "escapeAttribute(optionText)" in renderer_js
+
+
+@pytest.mark.parametrize(
+    ("style", "marker"),
+    [
+        ("modern web", "Modern Web/SaaS Enterprise Shell"),
+        ("dark", "Dark Enterprise Shell"),
+        ("SAP enterprise", "SAP Enterprise Shell"),
+        ("Windows 95", "Windows 95/98 Enterprise Shell"),
+        ("DOS terminal", "DOS Terminal Enterprise Shell"),
+    ],
+)
+def test_all_supported_styles_emit_shell_theme(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+    style: str,
+    marker: str,
+) -> None:
+    workflow = copy.deepcopy(enterprise_workflow)
+    workflow["style"] = style
+    app_dir = _materialize(tmp_path, workflow, style.replace(" ", "-").lower())
+    styles_css = (app_dir / "src/renderer/styles.css").read_text(encoding="utf-8")
+
+    assert marker in styles_css
+    assert ".top-bar" in styles_css
+    assert ".shell-nav-item" in styles_css
+    assert ".content-pane" in styles_css
+    assert ":focus-visible" in styles_css
+    assert "@media (max-width: 960px)" in styles_css
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required for JS syntax checks")
+def test_generated_javascript_passes_node_check(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+) -> None:
+    app_dir = _materialize(tmp_path, enterprise_workflow)
+    node = shutil.which("node")
+    assert node is not None
+
+    for generated_js in (
+        app_dir / "src/main/index.js",
+        app_dir / "src/renderer/renderer.js",
+    ):
+        result = subprocess.run(
+            [node, "--check", str(generated_js)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr

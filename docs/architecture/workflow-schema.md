@@ -68,6 +68,21 @@
 | `icon` | Icon display | |
 | `table` | Data table | |
 
+### Application Shell Hints
+
+Generated apps use navigation-oriented elements to build a persistent
+application shell around each workflow screen:
+
+- `menu_item`, `tab`, and navigation-oriented `link` elements are rendered in
+  the sidebar while retaining their original `data-element-id`.
+- `sidebar`, `navigation`, `toolbar`, and `panel` elements provide structural
+  hints but do not create additional target IDs.
+- Login and sign-in screens use a minimal shell; authenticated screens show the
+  top bar, sidebar, breadcrumbs, user/status controls, and content pane.
+
+The renderer partitions navigation from content without duplicating workflow
+elements, so orchestrator target IDs and `/elements` bounds remain authoritative.
+
 ## Action Definition
 
 ```json
