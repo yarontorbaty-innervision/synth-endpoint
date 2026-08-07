@@ -27,7 +27,7 @@ Text prompts       ──┘      (webapp/)          (screens,          (with or
 | **Generator** | `analyzer/generator.py` | Python | Creates Electron apps from workflow JSON |
 | **Orchestrator** | Bundled per app | Python | OS-level playback with mouse/keyboard automation |
 | **Session Generator** | `analyzer/session_generator.py` | Python | LLM-powered workflow creation from prompts |
-| **Variation Catalog** | `analyzer/variation_catalog.py` | Python | Seeded workflow/app batches for continuous Windows playback |
+| **Variation Catalog** | `analyzer/variation_catalog.py` | Python | Seeded workflow/app batches with optional bounded realism enrichment |
 
 ## Data Flow
 
@@ -59,6 +59,7 @@ Text prompts       ──┘      (webapp/)          (screens,          (with or
 | [Orchestrator](architecture/orchestrator.md) | OS playback, VLM verification, distractions, pause/resume |
 | [Session Generator](architecture/session-generator.md) | LLM agent workflow creation, templates, error screens |
 | [Variation Catalog](architecture/variation-catalog.md) | Seeded catalogs, manifest integrity, Windows 24/7 worker |
+| [Catalog Enrichment](architecture/catalog-enrichment.md) | Offline structured LLM enrichment, cache, safety, and cost bounds |
 | [Workflow Schema](architecture/workflow-schema.md) | JSON schema, screens, elements, actions |
 | [Deployment](architecture/deployment.md) | Packaging, Windows/macOS, AWS, bundling |
 

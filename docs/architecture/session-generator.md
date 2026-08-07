@@ -114,9 +114,11 @@ extended = await extender.generate(
 
 ### LLM-Powered (`LLMDataGenerator`)
 ```python
-llm = LLMDataGenerator(api_key="...")
+llm = LLMDataGenerator(model="gemini-3.5-flash-lite")
 data = await llm.generate_dataset("Restaurant POS", "vendor_name", count=20)
 ```
+
+`gemini-3.5-flash-lite` is the active Gemini default. Existing interactive analyzer commands may still supply their provider credential through their established interfaces; new catalog realism enrichment is stricter and reads `GEMINI_API_KEY` from the environment only.
 
 ### Static Fallback (`DataGenerator`)
 Generates realistic data without LLM:
@@ -124,3 +126,9 @@ Generates realistic data without LLM:
 - Email addresses with professional domains
 - Phone numbers, amounts, dates, invoice numbers
 - Passwords, card numbers
+
+## Catalog Enrichment Is Separate
+
+`LLMDataGenerator` and `WorkflowExtender` are interactive session-authoring features. The static variation catalog does not call either one during playback.
+
+Catalog realism enrichment is an optional offline batch-generation pass implemented in `catalog_enrichment.py`. It can rewrite only allowlisted visible strings, applies results transactionally, validates all action/option references, and falls back to seeded local values. Generated Electron apps and the 24/7 rotator receive finalized JSON and make no enrichment calls. See [Catalog Realism Enrichment](catalog-enrichment.md).

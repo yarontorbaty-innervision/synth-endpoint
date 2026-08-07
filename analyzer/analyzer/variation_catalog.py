@@ -1,7 +1,8 @@
-"""Deterministic static workflow variation catalog generation.
+"""Deterministic workflow variation catalog generation.
 
-The catalog generator deliberately uses only local templates and curated fake
-data.  It does not import or call an LLM client.
+Static generation uses only local templates and curated generated data. An
+explicit batch-generation option may add bounded Gemini realism enrichment;
+generated apps and 24/7 playback never import or call the enrichment client.
 """
 
 from __future__ import annotations
@@ -14,16 +15,27 @@ import random
 import shutil
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from analyzer.catalog_enrichment import EnrichmentConfig, StructuredOutputClient
 
 CATALOG_FORMAT = "innervision-static-variation-catalog/v1"
-ALGORITHM_VERSION = "1"
+ALGORITHM_VERSION = "2"
 DEFAULT_SEED = 20260806
 MIN_WAIT_MS = 250
 MAX_WAIT_MS = 2_000
+_GENERATED_CONTENT_PROVENANCE: dict[str, Any] = {
+    "content_origin": "generated",
+    "customer_input_pii_sourced": False,
+    "fake_data_only": True,
+    "fake_data_only_deprecated": True,
+    "fake_data_only_definition": "generated content with no customer or input PII source",
+    "real_entity_non_collision_guaranteed": False,
+}
 
 _DEFAULT_EXAMPLE_NAMES = (
     "sample-workflow.json",
@@ -45,145 +57,145 @@ _STYLES = (
 _BUSINESS_PROFILES: tuple[dict[str, Any], ...] = (
     {
         "key": "inventory",
-        "industry": "Synthetic inventory operations",
+        "industry": "inventory and procurement operations",
         "companies": (
-            "Northstar Demo Supply",
-            "Bluebird Sample Goods",
-            "Fictional Stockroom Co",
+            "Alder Ridge Supply",
+            "Blue Heron Goods",
+            "Granite Vale Distribution",
         ),
-        "applications": ("DemoStock", "SampleShelf", "TestInventory"),
-        "workflows": ("Inventory Intake", "Stock Reconciliation", "Sample Order Review"),
+        "applications": ("Depot Ledger", "Inventory Hub", "Stockline Operations"),
+        "workflows": ("Inventory Intake", "Stock Reconciliation", "Purchase Order Review"),
         "screens": (
-            "Demo Sign In",
-            "Sample Dashboard",
+            "Operations Sign In",
+            "Inventory Dashboard",
             "Inventory Search",
             "Item Review",
             "Adjustment Entry",
-            "Test Confirmation",
+            "Reconciliation Confirmation",
         ),
     },
     {
         "key": "clinic",
-        "industry": "Synthetic clinic administration",
+        "industry": "clinic administration",
         "companies": (
-            "Harbor Test Clinic",
-            "Example Valley Health",
-            "Fictional Care Group",
+            "Harborlight Medical Group",
+            "Juniper Vale Health",
+            "Willowmere Care Network",
         ),
-        "applications": ("DemoCare Desk", "SampleClinic", "TestPatient Portal"),
-        "workflows": ("Sample Visit Intake", "Demo Appointment Review", "Test Check-In"),
+        "applications": ("Care Coordination", "Clinic Registry", "Patient Operations"),
+        "workflows": ("Visit Intake", "Appointment Review", "Patient Check-In"),
         "screens": (
             "Staff Sign In",
-            "Demo Patient Search",
+            "Patient Search",
             "Coverage Review",
             "Appointment Details",
             "Visit Confirmation",
-            "Sample Summary",
+            "Care Summary",
         ),
     },
     {
         "key": "finance",
-        "industry": "Synthetic finance operations",
+        "industry": "finance operations",
         "companies": (
-            "Fictional Ledger Works",
-            "Example River Accounting",
-            "Demo Beacon Finance",
+            "Copper Finch Accounting",
+            "Riverstone Ledger Group",
+            "Silver Brook Finance",
         ),
-        "applications": ("TestLedger", "DemoPay Console", "SampleBooks"),
-        "workflows": ("Demo Invoice Review", "Sample Payment Entry", "Test Credit Application"),
+        "applications": ("Ledgerline", "Payment Operations", "Receivables Console"),
+        "workflows": ("Invoice Review", "Payment Entry", "Credit Application"),
         "screens": (
-            "Demo Account Sign In",
+            "Account Sign In",
             "Invoice Queue",
             "Payment Details",
             "Approval Review",
-            "Synthetic Receipt",
-            "Test Ledger Summary",
+            "Payment Receipt",
+            "Ledger Summary",
         ),
     },
     {
         "key": "logistics",
-        "industry": "Synthetic logistics coordination",
+        "industry": "logistics coordination",
         "companies": (
-            "Sample Route Logistics",
-            "Fictional Freight Lab",
-            "Demo Harbor Transport",
+            "Cedar Route Logistics",
+            "Larkspur Freight Partners",
+            "Pinehaven Transport",
         ),
-        "applications": ("DemoDispatch", "SampleRoute", "TestFreight"),
-        "workflows": ("Shipment Scheduling", "Demo Load Review", "Sample Delivery Update"),
+        "applications": ("Dispatch Board", "Freight Registry", "Routecraft"),
+        "workflows": ("Shipment Scheduling", "Load Review", "Delivery Update"),
         "screens": (
             "Dispatcher Sign In",
-            "Synthetic Load Board",
+            "Load Board",
             "Route Details",
             "Carrier Selection",
             "Schedule Review",
-            "Demo Dispatch Confirmation",
+            "Dispatch Confirmation",
         ),
     },
     {
         "key": "facilities",
-        "industry": "Synthetic facilities management",
+        "industry": "facilities management",
         "companies": (
-            "Example Campus Services",
-            "Demo Building Ops",
-            "Fictional Facility Group",
+            "Maple Strand Campus Services",
+            "Northfield Building Operations",
+            "Redwood Facility Group",
         ),
-        "applications": ("SampleFacility", "DemoWorkdesk", "TestMaintenance"),
-        "workflows": ("Demo Work Order", "Sample Inspection", "Test Access Request"),
+        "applications": ("Facilities Desk", "Maintenance Registry", "Service Workspace"),
+        "workflows": ("Work Order", "Site Inspection", "Access Request"),
         "screens": (
             "Operator Sign In",
             "Request Queue",
             "Location Details",
             "Assignment Entry",
             "Review and Submit",
-            "Synthetic Completion",
+            "Service Completion",
         ),
     },
 )
 
 _FIELD_LABELS = (
-    "Demo Reference",
-    "Sample Account",
-    "Test Contact",
-    "Synthetic Category",
-    "Example Region",
-    "Demo Department",
-    "Sample Status",
-    "Test Priority",
-    "Synthetic Owner",
-    "Example Notes",
-    "Demo Quantity",
-    "Sample Date",
-    "Test Code",
-    "Synthetic Location",
-    "Example Description",
+    "Reference Number",
+    "Account",
+    "Contact Name",
+    "Category",
+    "Region",
+    "Department",
+    "Status",
+    "Priority",
+    "Assigned Owner",
+    "Request Notes",
+    "Quantity",
+    "Effective Date",
+    "Record Code",
+    "Location",
+    "Description",
 )
 
 _BUTTON_LABELS = (
-    "Continue Demo",
-    "Review Sample",
-    "Save Test Record",
-    "Submit Synthetic Entry",
-    "Confirm Example",
-    "Search Demo Data",
-    "Open Sample Item",
-    "Complete Test Step",
+    "Continue",
+    "Review Record",
+    "Save Changes",
+    "Submit Entry",
+    "Confirm Selection",
+    "Search Records",
+    "Open Item",
+    "Complete Step",
 )
 
 _OPTION_POOLS = (
-    ("Demo Alpha", "Demo Beta", "Demo Gamma", "Demo Delta", "Demo Epsilon"),
-    ("Sample New", "Sample Active", "Sample Pending", "Sample Complete", "Sample Archived"),
-    ("Test North", "Test South", "Test East", "Test West", "Test Central"),
-    ("Example Low", "Example Normal", "Example High", "Example Urgent"),
-    ("Synthetic Team A", "Synthetic Team B", "Synthetic Team C", "Synthetic Team D"),
+    ("Alder Team", "Cedar Team", "Juniper Team", "Maple Team", "Willow Team"),
+    ("New", "Active", "Pending", "Complete", "Archived"),
+    ("Northern Region", "Southern Region", "Eastern Region", "Western Region", "Central Region"),
+    ("Low", "Normal", "High", "Urgent"),
+    ("Finance", "Operations", "Procurement", "Service", "Warehouse"),
 )
 
 _TEXT_VALUES = (
-    "DEMO-REF-1001",
-    "SAMPLE-ITEM-204",
-    "TEST-ACCOUNT-42",
-    "Synthetic record for testing",
-    "Example-only workflow value",
-    "Demo department 7",
+    "REF-731048",
+    "ITEM-48271",
+    "ACCOUNT-9204",
+    "Regional inventory transfer",
+    "Quarterly equipment renewal",
+    "Operations department 7",
 )
 
 _TYPE_ALIASES = {
@@ -403,7 +415,7 @@ def _element_content(
     }:
         return {"label": label, "text": f"{label}: {rng.choice(_TEXT_VALUES)}"}
     if element_type in _TEXT_ELEMENT_TYPES:
-        content["placeholder"] = f"Enter {label.lower()} (demo only)"
+        content["placeholder"] = f"Enter {label.lower()}"
         if element_type == "date_picker":
             content["value"] = f"203{rng.randint(0, 5)}-{rng.randint(1, 12):02}-15"
         elif element_type == "time_picker":
@@ -465,13 +477,13 @@ def _action_value(
     if action_type != "type":
         return None
     if element_type == "password_input":
-        return f"DemoOnly!{rng.randint(1000, 9999)}"
+        return f"CedarGate!{rng.randint(1000, 9999)}"
     if element_type == "date_picker" or "date" in label:
         return f"203{rng.randint(0, 5)}-{rng.randint(1, 12):02}-{rng.randint(10, 28):02}"
     if element_type == "time_picker" or "time" in label:
         return f"{rng.randint(8, 16):02}:{rng.choice((0, 15, 30, 45)):02}"
     if "contact" in label or "account" in label or "owner" in label:
-        return f"demo.user{rng.randint(10, 999)}@example.test"
+        return f"operations.user{rng.randint(10, 999)}@alderridge.internal"
     if "quantity" in label:
         return str(rng.randint(1, 250))
     return rng.choice(_TEXT_VALUES)
@@ -598,7 +610,9 @@ def _build_screens(
             {
                 "id": screen_id,
                 "name": screen_name,
-                "description": f"Synthetic {screen_name.lower()} for demo-only automation.",
+                "description": (
+                    f"{screen_name} for coordinated {str(profile['industry']).lower()}."
+                ),
                 "width": width,
                 "height": height,
                 "elements": elements,
@@ -645,8 +659,7 @@ def _find_source_target(
     if previous:
         candidates.append((source_screen_id, previous))
     candidates.extend(
-        (source_screen_id, element_id)
-        for element_id in source_elements_by_screen[source_screen_id]
+        (source_screen_id, element_id) for element_id in source_elements_by_screen[source_screen_id]
     )
 
     seen: set[tuple[str, str]] = set()
@@ -688,23 +701,23 @@ def _build_actions(
         if action_type not in _VALID_ACTION_TYPES:
             continue
 
-        requested_target_value = raw_action.get("target_element_id") or raw_action.get(
-            "element_id"
-        )
+        requested_target_value = raw_action.get("target_element_id") or raw_action.get("element_id")
         requested_target = (
             str(requested_target_value) if requested_target_value is not None else None
         )
         raw_screen_value = (
-            raw_action.get("screen_id")
-            or raw_action.get("screen")
-            or raw_action.get("from_screen")
+            raw_action.get("screen_id") or raw_action.get("screen") or raw_action.get("from_screen")
         )
         raw_screen = str(raw_screen_value) if raw_screen_value is not None else None
-        if raw_screen in screen_map:
+        if raw_screen is not None and raw_screen in screen_map:
             source_screen = raw_screen
-        elif requested_target in element_owners:
+        elif requested_target is not None and requested_target in element_owners:
             source_screen = element_owners[requested_target]
-        elif requested_target in screen_map and action_type in {"navigate", "wait"}:
+        elif (
+            requested_target is not None
+            and requested_target in screen_map
+            and action_type in {"navigate", "wait"}
+        ):
             source_screen = requested_target
         else:
             source_screen = current_screen
@@ -715,7 +728,11 @@ def _build_actions(
                 or raw_action.get("next_screen_id")
                 or raw_action.get("to_screen")
             )
-            if target_value is None and requested_target in screen_map:
+            if (
+                target_value is None
+                and requested_target is not None
+                and requested_target in screen_map
+            ):
                 target_value = requested_target
             target_screen = str(target_value) if target_value is not None else None
             if target_screen not in screen_map:
@@ -864,9 +881,7 @@ def generate_workflow_variation(
     workflow = {
         "id": f"variation_{index + 1:04}_{token}",
         "name": f"{company} — {workflow_kind} {index + 1:04}",
-        "description": (
-            f"Static fake-data workflow for {profile['industry'].lower()} in {application}."
-        ),
+        "description": f"Operational workflow for {profile['industry'].lower()} in {application}.",
         "version": "1.0.0",
         "source_video": None,
         "source_application": application,
@@ -879,7 +894,7 @@ def generate_workflow_variation(
                 {
                     "name": application,
                     "type": "synthetic",
-                    "url": f"https://{_slug(application, 'demo')}.example.test",
+                    "url": f"https://{_slug(application, 'operations')}.internal",
                 }
             ],
             "catalog_generated": True,
@@ -893,7 +908,7 @@ def generate_workflow_variation(
         "catalog": {
             "algorithm_version": ALGORITHM_VERSION,
             "business_profile": profile["key"],
-            "fake_data_only": True,
+            **_GENERATED_CONTENT_PROVENANCE,
             "template_sha256": template_sha256,
             "variation_index": index,
             "variation_seed": variation_seed,
@@ -914,9 +929,7 @@ def validate_workflow_integrity(workflow: Mapping[str, Any]) -> None:
         raise ValueError("Workflow actions must be a list.")
 
     screen_ids = [str(screen.get("id") or "") for screen in screens]
-    if any(not screen_id for screen_id in screen_ids) or len(screen_ids) != len(
-        set(screen_ids)
-    ):
+    if any(not screen_id for screen_id in screen_ids) or len(screen_ids) != len(set(screen_ids)):
         raise ValueError("Workflow screen IDs must be non-empty and unique.")
     if workflow.get("start_screen_id") not in screen_ids:
         raise ValueError("Workflow start_screen_id does not reference a screen.")
@@ -954,9 +967,7 @@ def validate_workflow_integrity(workflow: Mapping[str, Any]) -> None:
         if action_type in _TARGETED_ACTION_TYPES:
             element_id = str(action.get("element_id") or "")
             if element_id not in elements_by_screen[screen_id]:
-                raise ValueError(
-                    f"Action {action_id} references missing element {element_id!r}."
-                )
+                raise ValueError(f"Action {action_id} references missing element {element_id!r}.")
             if element_id in extra_ids:
                 raise ValueError(f"Action {action_id} targets catalog extra field {element_id!r}.")
             target = elements_by_screen[screen_id][element_id]
@@ -992,7 +1003,8 @@ def _catalog_owned(output_dir: Path) -> bool:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return False
-    return manifest.get("catalog_format") == CATALOG_FORMAT
+    catalog_format: object = manifest.get("catalog_format")
+    return catalog_format == CATALOG_FORMAT
 
 
 def _install_staged_catalog(
@@ -1002,9 +1014,19 @@ def _install_staged_catalog(
     materialize_apps: bool,
 ) -> None:
     token = uuid.uuid4().hex
-    targets = ("workflows", "apps") if materialize_apps else ("workflows",)
+    targets = ["workflows"]
+    if materialize_apps:
+        targets.append("apps")
+    if (staging_dir / "enrichment-usage.jsonl").is_file():
+        targets.append("enrichment-usage.jsonl")
     backups: dict[Path, Path] = {}
     installed: list[Path] = []
+
+    def remove_path(path: Path) -> None:
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
 
     try:
         for name in targets:
@@ -1022,7 +1044,7 @@ def _install_staged_catalog(
     except Exception:
         for target in reversed(installed):
             if target.exists():
-                shutil.rmtree(target)
+                remove_path(target)
         for target, backup in backups.items():
             if backup.exists():
                 backup.replace(target)
@@ -1030,7 +1052,36 @@ def _install_staged_catalog(
     else:
         for backup in backups.values():
             if backup.exists():
-                shutil.rmtree(backup)
+                remove_path(backup)
+
+
+def plan_variation_catalog(
+    *,
+    count: int = 300,
+    seed: int = DEFAULT_SEED,
+    base_workflow_paths: Sequence[Path] | None = None,
+    enrichment_config: EnrichmentConfig,
+) -> dict[str, Any]:
+    """Return a read-only slot/cache/cost plan without writing or calling Gemini."""
+
+    if count < 1:
+        raise ValueError("Catalog count must be at least one.")
+    templates = _load_templates(base_workflow_paths)
+    workflows = []
+    for index in range(count):
+        template = templates[(seed + index) % len(templates)]
+        workflows.append(
+            generate_workflow_variation(
+                copy.deepcopy(template.data),
+                index=index,
+                seed=seed,
+                template_sha256=template.sha256,
+            )
+        )
+
+    from analyzer.catalog_enrichment import plan_catalog_enrichment
+
+    return plan_catalog_enrichment(workflows, enrichment_config)
 
 
 def generate_variation_catalog(
@@ -1040,6 +1091,8 @@ def generate_variation_catalog(
     seed: int = DEFAULT_SEED,
     base_workflow_paths: Sequence[Path] | None = None,
     materialize_apps: bool = False,
+    enrichment_config: EnrichmentConfig | None = None,
+    enrichment_client: StructuredOutputClient | None = None,
 ) -> dict[str, Any]:
     """Generate workflows and an optional Electron source tree for every entry.
 
@@ -1067,6 +1120,15 @@ def generate_variation_catalog(
         apps_dir.mkdir(parents=True)
 
     entries: list[dict[str, Any]] = []
+    enricher = None
+    if enrichment_config is not None:
+        from analyzer.catalog_enrichment import CatalogEnricher
+
+        enrichment_config = replace(
+            enrichment_config,
+            usage_path=staging_dir / "enrichment-usage.jsonl",
+        )
+        enricher = CatalogEnricher(enrichment_config, client=enrichment_client)
     try:
         for index in range(count):
             template = templates[(seed + index) % len(templates)]
@@ -1076,6 +1138,13 @@ def generate_variation_catalog(
                 seed=seed,
                 template_sha256=template.sha256,
             )
+            enrichment_report = None
+            if enricher is not None:
+                workflow, enrichment_report = enricher.enrich_workflow(
+                    workflow,
+                    fallback_seed=_derived_seed(seed, index),
+                )
+                validate_workflow_integrity(workflow)
             filename = f"{index + 1:04}-{_slug(str(workflow['name']), 'workflow')}.json"
             workflow_path = workflows_dir / filename
             _write_json(workflow_path, workflow)
@@ -1098,23 +1167,25 @@ def generate_variation_catalog(
             extra_field_count = sum(
                 int(screen["catalog"]["extra_field_count"]) for screen in workflow["screens"]
             )
-            entries.append(
-                {
-                    "action_count": len(workflow["actions"]),
-                    "app_path": app_relative_path,
-                    "app_sha256": app_sha256,
-                    "business_profile": workflow["catalog"]["business_profile"],
-                    "extra_field_count": extra_field_count,
-                    "id": workflow["id"],
-                    "index": index,
-                    "name": workflow["name"],
-                    "screen_count": len(workflow["screens"]),
-                    "style": workflow["style"],
-                    "template_sha256": template.sha256,
-                    "workflow_path": workflow_path.relative_to(staging_dir).as_posix(),
-                    "workflow_sha256": sha256_file(workflow_path),
-                }
-            )
+            entry = {
+                "action_count": len(workflow["actions"]),
+                "app_path": app_relative_path,
+                "app_sha256": app_sha256,
+                "business_profile": workflow["catalog"]["business_profile"],
+                "extra_field_count": extra_field_count,
+                "id": workflow["id"],
+                "index": index,
+                "name": workflow["name"],
+                "screen_count": len(workflow["screens"]),
+                "style": workflow["style"],
+                "template_sha256": template.sha256,
+                "workflow_path": workflow_path.relative_to(staging_dir).as_posix(),
+                "workflow_sha256": sha256_file(workflow_path),
+            }
+            if enrichment_report is not None:
+                entry["enrichment"] = enrichment_report.to_manifest()
+                entry["enrichment_sha256"] = enrichment_report.enrichment_sha256
+            entries.append(entry)
 
         entry_hashes = [entry["workflow_sha256"] for entry in entries]
         manifest = {
@@ -1123,7 +1194,12 @@ def generate_variation_catalog(
             "catalog_sha256": _canonical_json_hash(entry_hashes),
             "count": count,
             "entries": entries,
-            "fake_data_only": True,
+            "enrichment": (
+                enricher.manifest_summary()
+                if enricher is not None
+                else {"enabled": False, "status": "disabled"}
+            ),
+            **_GENERATED_CONTENT_PROVENANCE,
             "materialized_apps": materialize_apps,
             "seed": seed,
             "templates": [

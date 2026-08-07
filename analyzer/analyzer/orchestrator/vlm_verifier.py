@@ -1,6 +1,15 @@
 # =============================================================================
 # VLM Verifier
 # =============================================================================
+import base64
+import io
+import json
+import os
+from datetime import datetime
+
+import httpx
+
+
 class VLMVerifier:
     def __init__(self, provider: str = "local", api_key: str = None):
         self.provider = provider
@@ -14,16 +23,24 @@ class VLMVerifier:
         except ValueError:
             configured_sample_rate = 1.0
         self.sample_rate = min(1.0, max(0.0, configured_sample_rate))
+        self._sample_accumulator = 1.0 - self.sample_rate
         self.verification_count = 0
-    
+
+    def _should_sample(self) -> bool:
+        if self.sample_rate <= 0.0:
+            return False
+        if self.sample_rate >= 1.0:
+            return True
+        self._sample_accumulator += self.sample_rate
+        if self._sample_accumulator + 1e-12 < 1.0:
+            return False
+        self._sample_accumulator = max(0.0, self._sample_accumulator - 1.0)
+        return True
+
     async def verify(self, screenshot, action_desc: str, expected: str):
         """Verify action via VLM, returns (success, confidence, recovery_action)."""
         self.verification_count += 1
-        sample_interval = max(1, round(1.0 / self.sample_rate)) if self.sample_rate else 0
-        should_sample = self.sample_rate >= 1.0 or (
-            sample_interval > 0 and (self.verification_count - 1) % sample_interval == 0
-        )
-        if not should_sample:
+        if not self._should_sample():
             self._record_usage(
                 purpose="verify",
                 status="sampled_out",
@@ -31,22 +48,26 @@ class VLMVerifier:
             )
             return True, 1.0, None
 
-        prompt = f"""Analyze this screenshot to verify a UI action.
+        prompt = (
+            f"""Analyze this screenshot to verify a UI action.
 
 ACTION: {action_desc}
 EXPECTED: {expected}
 
 Respond with JSON only:
-{{"success": true/false, "confidence": 0.0-1.0, "observation": "...", "error_detected": false, "recovery_action": null}}
-
-If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, scroll_down, wait, retry, skip"""
+"""
+            '{"success": true/false, "confidence": 0.0-1.0, "observation": "...", '
+            '"error_detected": false, "recovery_action": null}\n\n'
+            "If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, "
+            "scroll_down, wait, retry, skip"
+        )
 
         try:
             if self.provider == "gemini" and self.api_key:
                 response = await self._call_gemini(screenshot, prompt, purpose="verify")
             else:
                 response = await self._call_ollama(screenshot, prompt)
-            
+
             return self._parse_response(response)
         except Exception as e:
             print(f"   ⚠️  VLM error: {e}")
@@ -56,19 +77,19 @@ If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, 
                 usage={},
                 error=str(e),
             )
-            return False, 0.0, Recovery.RETRY
-    
+            return False, 0.0, "retry"
+
     async def _call_ollama(self, screenshot, prompt: str) -> str:
         buf = io.BytesIO()
         screenshot.save(buf, format="PNG")
         img_b64 = base64.b64encode(buf.getvalue()).decode()
-        
+
         resp = await self.client.post(
             f"{self.ollama_url}/api/generate",
-            json={"model": "moondream", "prompt": prompt, "images": [img_b64], "stream": False}
+            json={"model": "moondream", "prompt": prompt, "images": [img_b64], "stream": False},
         )
         return resp.json().get("response", "")
-    
+
     async def _call_gemini(self, screenshot, prompt: str, purpose: str) -> str:
         parts = [{"text": prompt}]
         if screenshot is not None:
@@ -80,7 +101,7 @@ If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, 
         resp = await self.client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent",
             headers={"X-goog-api-key": self.api_key},
-            json={"contents": [{"parts": parts}]}
+            json={"contents": [{"parts": parts}]},
         )
         resp.raise_for_status()
         data = resp.json()
@@ -97,13 +118,14 @@ If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, 
 
         prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
         output_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+        thought_tokens = int(usage.get("thoughtsTokenCount", 0) or 0)
         rates = {
             "gemini-3.5-flash-lite": (0.30, 2.50),
             "gemini-3.5-flash": (1.50, 9.00),
         }
         input_rate, output_rate = rates.get(self.model, (0.0, 0.0))
         estimated_cost_usd = (
-            prompt_tokens * input_rate + output_tokens * output_rate
+            prompt_tokens * input_rate + (output_tokens + thought_tokens) * output_rate
         ) / 1_000_000
         record = {
             "timestamp": datetime.now().isoformat(),
@@ -116,7 +138,7 @@ If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, 
             "output_tokens": output_tokens,
             "total_tokens": int(usage.get("totalTokenCount", 0) or 0),
             "cached_tokens": int(usage.get("cachedContentTokenCount", 0) or 0),
-            "thought_tokens": int(usage.get("thoughtsTokenCount", 0) or 0),
+            "thought_tokens": thought_tokens,
             "estimated_cost_usd": estimated_cost_usd,
         }
         if error:
@@ -126,20 +148,26 @@ If failed, suggest recovery_action: focus_window, dismiss_dialog, press_escape, 
         os.makedirs(os.path.dirname(usage_path), exist_ok=True)
         with open(usage_path, "a", encoding="utf-8") as usage_file:
             usage_file.write(json.dumps(record) + "\n")
-    
+
     def _parse_response(self, response: str):
         try:
             response = response.strip()
             if response.startswith("```"):
                 response = "\n".join(response.split("\n")[1:-1])
             data = json.loads(response)
-            return data.get("success", True), data.get("confidence", 0.5), data.get("recovery_action")
-        except:
+            return (
+                data.get("success", True),
+                data.get("confidence", 0.5),
+                data.get("recovery_action"),
+            )
+        except Exception:
             return "success" in response.lower(), 0.5, None
-    
+
     async def generate_distractions(self, workflow_desc: str, count: int = 5) -> list:
         """Use LLM to generate contextual distractions based on workflow."""
-        prompt = f"""Generate {count} realistic workplace distractions for someone doing: {workflow_desc}
+        prompt = (
+            f"Generate {count} realistic workplace distractions for someone doing: "
+            f"""{workflow_desc}
 
 Return JSON array of distractions. Each should have:
 - type: browser, pdf, email, calculator, notes, finder
@@ -151,6 +179,7 @@ Example:
 [{{"type": "browser", "action": "check exchange rate", "url": "https://xe.com", "duration": 10}}]
 
 Return ONLY the JSON array, no explanation."""
+        )
 
         try:
             if self.provider == "gemini" and self.api_key:
@@ -162,10 +191,10 @@ Return ONLY the JSON array, no explanation."""
             else:
                 resp = await self.client.post(
                     f"{self.ollama_url}/api/generate",
-                    json={"model": "moondream", "prompt": prompt, "stream": False}
+                    json={"model": "moondream", "prompt": prompt, "stream": False},
                 )
                 response = resp.json().get("response", "[]")
-            
+
             response = response.strip()
             if response.startswith("```"):
                 response = "\n".join(response.split("\n")[1:-1])

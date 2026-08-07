@@ -260,10 +260,10 @@ def test_generated_content_uses_only_curated_fake_values() -> None:
 
     email_addresses = re.findall(r"[\w.+-]+@[\w.-]+", serialized)
     assert email_addresses
-    assert all(address.endswith("@example.test") for address in email_addresses)
+    assert all(address.endswith(".internal") for address in email_addresses)
     urls = re.findall(r"https://[^\" ]+", serialized)
     assert urls
-    assert all(".example.test" in url for url in urls)
+    assert all(".internal" in url for url in urls)
 
 
 def test_extra_fields_and_requested_dimensions_vary_without_becoming_targets() -> None:

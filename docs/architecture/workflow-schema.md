@@ -135,3 +135,19 @@ Screens with `is_error_screen: true` represent application errors:
 ```
 
 Error screens are triggered ~15-20% of the time after submit/save actions.
+
+## Catalog Enrichment Guarantees
+
+Variation workflows record generated-content provenance in `catalog`: content is
+generated without sourcing customer/input PII, but common generated names may
+coincide with real entities. The legacy `fake_data_only` field is deprecated and
+must not be interpreted as a global non-collision guarantee.
+
+Offline enrichment may replace only user-visible names, descriptions, labels,
+text, placeholders, string values/options, and string action values. It preserves
+all IDs, topology, bounds, waits, action types, targets, and transitions. Linked
+select values remain members of their rewritten option lists, typed values are
+printable ASCII, and the final workflow must pass `validate_workflow_integrity`.
+
+Generated catalogs therefore require no model client or credential during
+playback. See [Catalog Realism Enrichment](catalog-enrichment.md).
