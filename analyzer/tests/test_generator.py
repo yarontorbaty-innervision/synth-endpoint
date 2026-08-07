@@ -232,14 +232,205 @@ def test_materialized_app_has_persistent_shell_and_control_contract(
     assert "width: 1920, height: 1080, minWidth: 960, minHeight: 640" in main_js
     assert "url.pathname === '/elements'" in main_js
     assert "document.querySelectorAll('[data-element-id]')" in renderer_js
-    assert "const cy2 = Math.min(cpTop, r.bottom);" in renderer_js
+    assert "const stickyChromeBottom = Math.max(" in renderer_js
+    assert "if (contentPane?.contains(el)) clippingRect = contentVisibleRect;" in renderer_js
+    assert "else if (sidebar?.contains(el)) clippingRect = sidebarVisibleRect;" in renderer_js
+    assert "if (!visible) return;" in renderer_js
     assert "controlPanelTop: cpTop" in renderer_js
     assert "const contentPane = document.getElementById('content-pane')" in renderer_js
-    assert "const contentBounds = contentRect ?" in renderer_js
+    assert "const contentBounds = contentVisibleRect ?" in renderer_js
     assert "PYTHONUTF8: '1'" in main_js
     assert "PYTHONIOENCODING: 'utf-8'" in main_js
     assert 'data-shell-mode="enterprise"' in index_html
     assert "shell.dataset.shellMode = screen.minimalShell ? 'minimal' : 'enterprise'" in renderer_js
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None,
+    reason="Node.js is required for generated visibility runtime checks",
+)
+def test_element_bounds_clip_sticky_content_and_scrolled_sidebar(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+) -> None:
+    app_dir = _materialize(tmp_path, enterprise_workflow, "visibility-runtime-app")
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+    bounds_source = renderer_js[
+        renderer_js.index("function intersectRect"):
+        renderer_js.index("function getScreenText")
+    ]
+    runtime_source = (
+        """
+const currentScreenId = 'dashboard';
+function rect(left, top, right, bottom) {
+  return { left, top, right, bottom, width: right - left, height: bottom - top };
+}
+function workflowElement(id, region, bounds) {
+  return {
+    dataset: { elementId: id },
+    region,
+    getBoundingClientRect: () => bounds,
+  };
+}
+const coveredContent = workflowElement(
+  'covered-content',
+  'content',
+  rect(320, 78, 520, 110),
+);
+const visibleContent = workflowElement(
+  'visible-content',
+  'content',
+  rect(320, 140, 520, 180),
+);
+const coveredSidebar = workflowElement(
+  'covered-sidebar',
+  'sidebar',
+  rect(20, 44, 220, 84),
+);
+const visibleSidebar = workflowElement(
+  'visible-sidebar',
+  'sidebar',
+  rect(20, 120, 220, 160),
+);
+const contentPane = {
+  contains: (element) => element.region === 'content',
+  getBoundingClientRect: () => rect(264, -300, 1920, 1400),
+};
+const sidebar = {
+  contains: (element) => element.region === 'sidebar',
+  getBoundingClientRect: () => rect(0, 72, 264, 1020),
+};
+const nodes = {
+  'control-panel': { getBoundingClientRect: () => rect(0, 1020, 1920, 1080) },
+  'content-pane': contentPane,
+  sidebar,
+  'top-bar': { getBoundingClientRect: () => rect(0, 0, 1920, 72) },
+  breadcrumbs: { getBoundingClientRect: () => rect(264, 72, 1920, 116) },
+};
+const document = {
+  getElementById: (id) => nodes[id] || null,
+  querySelectorAll: () => [
+    coveredContent,
+    visibleContent,
+    coveredSidebar,
+    visibleSidebar,
+  ],
+};
+const window = {
+  innerHeight: 1080,
+  innerWidth: 1920,
+  outerHeight: 1108,
+  screenX: 10,
+  screenY: 20,
+};
+"""
+        + bounds_source
+        + "\nconsole.log(JSON.stringify(getAllElementBounds()));\n"
+    )
+    runtime_path = tmp_path / "visibility-runtime.js"
+    runtime_path.write_text(runtime_source, encoding="utf-8")
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(
+        [node, str(runtime_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert "covered-content" not in payload["elements"]
+    assert "covered-sidebar" not in payload["elements"]
+    assert payload["elements"]["visible-content"]["centerY"] == 160
+    assert payload["elements"]["visible-content"]["visible"] is True
+    assert payload["elements"]["visible-sidebar"]["centerY"] == 140
+    assert payload["elements"]["visible-sidebar"]["visible"] is True
+    assert payload["window"] == {
+        "x": 10,
+        "y": 20,
+        "titleBarHeight": 28,
+        "innerWidth": 1920,
+        "innerHeight": 1080,
+        "controlPanelTop": 1020,
+        "contentBounds": {
+            "x": 264,
+            "y": 116,
+            "width": 1656,
+            "height": 904,
+        },
+    }
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None,
+    reason="Node.js is required for generated screen-text runtime checks",
+)
+def test_screen_text_preserves_declared_navigation_semantics(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+) -> None:
+    app_dir = _materialize(tmp_path, enterprise_workflow, "screen-text-runtime-app")
+    renderer_js = (app_dir / "src/renderer/renderer.js").read_text(encoding="utf-8")
+    screen_text_source = renderer_js[
+        renderer_js.index("function getScreenText"):
+        renderer_js.index("ipcRenderer.on('get-elements'")
+    ]
+    runtime_source = (
+        """
+const currentScreenId = 'dashboard';
+function element(id, tagName, elementType, text) {
+  const dataset = { elementId: id };
+  if (elementType) dataset.elementType = elementType;
+  return {
+    dataset,
+    tagName,
+    textContent: text,
+    value: '',
+    getBoundingClientRect: () => ({
+      bottom: 140,
+      left: 20,
+      right: 220,
+      top: 100,
+    }),
+    closest: () => null,
+  };
+}
+const document = {
+  querySelectorAll: () => [
+    element('menu', 'BUTTON', 'menu_item', 'Dashboard'),
+    element('tab', 'BUTTON', 'tab', 'Details'),
+    element('navigation', 'A', 'navigation', 'Workspace'),
+    element('plain-button', 'BUTTON', '', 'Continue'),
+    element('plain-link', 'A', '', 'Help'),
+  ],
+};
+const window = { innerHeight: 1080, innerWidth: 1920 };
+"""
+        + screen_text_source
+        + "\nconsole.log(JSON.stringify(getScreenText()));\n"
+    )
+    runtime_path = tmp_path / "screen-text-runtime.js"
+    runtime_path.write_text(runtime_source, encoding="utf-8")
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(
+        [node, str(runtime_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    types = {element["id"]: element["type"] for element in payload["elements"]}
+    assert types == {
+        "menu": "menu_item",
+        "tab": "tab",
+        "navigation": "navigation",
+        "plain-button": "button",
+        "plain-link": "link",
+    }
 
 
 def test_navigation_elements_are_partitioned_without_dom_duplication(

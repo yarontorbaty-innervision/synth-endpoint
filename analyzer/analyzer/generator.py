@@ -1163,45 +1163,88 @@ function renderScreen(screenId) {
   });
 }
 
+function intersectRect(rect, clip) {
+  if (!rect || !clip) return null;
+  const left = Math.max(rect.left, clip.left);
+  const top = Math.max(rect.top, clip.top);
+  const right = Math.min(rect.right, clip.right);
+  const bottom = Math.min(rect.bottom, clip.bottom);
+  if (right <= left || bottom <= top) return null;
+  return {
+    left,
+    top,
+    right,
+    bottom,
+    width: right - left,
+    height: bottom - top,
+  };
+}
+
 function getAllElementBounds() {
   const cp = document.getElementById('control-panel');
   const cpTop = cp ? cp.getBoundingClientRect().top : window.innerHeight;
   const contentPane = document.getElementById('content-pane');
   const contentRect = contentPane ? contentPane.getBoundingClientRect() : null;
+  const sidebar = document.getElementById('sidebar');
+  const sidebarRect = sidebar ? sidebar.getBoundingClientRect() : null;
+  const topBar = document.getElementById('top-bar');
+  const topBarRect = topBar ? topBar.getBoundingClientRect() : null;
+  const breadcrumbs = document.getElementById('breadcrumbs');
+  const breadcrumbsRect = breadcrumbs ? breadcrumbs.getBoundingClientRect() : null;
   const vw = window.innerWidth;
+  const viewportBottom = Math.min(window.innerHeight, cpTop);
+  const viewportRect = {
+    left: 0,
+    top: 0,
+    right: vw,
+    bottom: viewportBottom,
+  };
+  const stickyChromeBottom = Math.max(
+    0,
+    topBarRect ? topBarRect.bottom : 0,
+    breadcrumbsRect ? breadcrumbsRect.bottom : 0,
+  );
+  const contentVisibleRect = contentRect
+    ? intersectRect(contentRect, {
+      ...viewportRect,
+      top: Math.max(viewportRect.top, stickyChromeBottom),
+    })
+    : viewportRect;
+  const sidebarVisibleRect = sidebarRect
+    ? intersectRect(sidebarRect, {
+      ...viewportRect,
+      top: Math.max(viewportRect.top, topBarRect ? topBarRect.bottom : 0),
+    })
+    : viewportRect;
   const elements = {};
   document.querySelectorAll('[data-element-id]').forEach((el) => {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return;
+    let clippingRect = viewportRect;
+    if (contentPane?.contains(el)) clippingRect = contentVisibleRect;
+    else if (sidebar?.contains(el)) clippingRect = sidebarVisibleRect;
+    const clipped = intersectRect(r, clippingRect);
+    if (!clipped) return;
     const fullArea = r.width * r.height;
-    // Clip rect to viewport (0,0)-(vw, cpTop).
-    const cx = Math.max(0, r.left);
-    const cy = Math.max(0, r.top);
-    const cx2 = Math.min(vw, r.right);
-    const cy2 = Math.min(cpTop, r.bottom);
-    const clippedW = cx2 - cx;
-    const clippedH = cy2 - cy;
-    if (clippedW <= 0 || clippedH <= 0) return;
-    const visible = (clippedW * clippedH) / fullArea >= 0.5;
+    const visible = (clipped.width * clipped.height) / fullArea >= 0.5;
+    if (!visible) return;
     elements[el.dataset.elementId] = {
       id: el.dataset.elementId,
-      x: Math.round(cx),
-      y: Math.round(cy),
-      width: Math.round(clippedW),
-      height: Math.round(clippedH),
-      centerX: Math.round(cx + clippedW / 2),
-      centerY: Math.round(cy + clippedH / 2),
-      visible,
+      x: Math.round(clipped.left),
+      y: Math.round(clipped.top),
+      width: Math.round(clipped.width),
+      height: Math.round(clipped.height),
+      centerX: Math.round(clipped.left + clipped.width / 2),
+      centerY: Math.round(clipped.top + clipped.height / 2),
+      visible: true,
     };
   });
   const titleBarHeight = window.outerHeight - window.innerHeight;
-  const contentLeft = contentRect ? Math.max(0, contentRect.left) : 0;
-  const contentTop = contentRect ? Math.max(0, contentRect.top) : 0;
-  const contentBounds = contentRect ? {
-    x: Math.round(contentLeft),
-    y: Math.round(contentTop),
-    width: Math.round(Math.max(0, Math.min(vw, contentRect.right) - contentLeft)),
-    height: Math.round(Math.max(0, Math.min(cpTop, contentRect.bottom) - contentTop)),
+  const contentBounds = contentVisibleRect ? {
+    x: Math.round(contentVisibleRect.left),
+    y: Math.round(contentVisibleRect.top),
+    width: Math.round(contentVisibleRect.width),
+    height: Math.round(contentVisibleRect.height),
   } : null;
   return {
     screen: currentScreenId,
@@ -1233,16 +1276,18 @@ function getScreenText() {
     const formGroup = el.closest('.form-group');
     const labelEl = formGroup ? formGroup.querySelector('label') : null;
     const label = labelEl ? labelEl.textContent.trim() : '';
-    let type = el.dataset.elementType || 'text';
+    const declaredType = (el.dataset.elementType || '').trim();
+    let type = declaredType || 'text';
     let value = '';
     let placeholder = '';
     if (el.tagName === 'INPUT') {
-      type = el.type || type;
+      const inputType = el.type || 'text';
+      type = declaredType || inputType;
       value = (el.value || '').trim();
       placeholder = (el.placeholder || '').trim();
-      if (type === 'checkbox' || type === 'radio') {
+      if (inputType === 'checkbox' || inputType === 'radio') {
         if (label) lines.push(label);
-      } else if (type === 'password') {
+      } else if (inputType === 'password') {
         if (label) lines.push(label);
         if (!value && placeholder) lines.push(placeholder);
       } else {
@@ -1251,13 +1296,13 @@ function getScreenText() {
         else if (placeholder) lines.push(placeholder);
       }
     } else if (el.tagName === 'SELECT') {
-      type = 'select';
+      type = declaredType || 'select';
       const option = el.options[el.selectedIndex];
       value = option ? option.text.trim() : '';
       if (label) lines.push(label);
       if (value) lines.push(value);
     } else if (el.tagName === 'BUTTON' || el.tagName === 'A') {
-      type = el.tagName === 'A' ? 'link' : 'button';
+      type = declaredType || (el.tagName === 'A' ? 'link' : 'button');
       value = (el.textContent || '').trim();
       if (value) lines.push(value);
     } else {

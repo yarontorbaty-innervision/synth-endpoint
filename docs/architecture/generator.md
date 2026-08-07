@@ -84,7 +84,7 @@ Generated apps run an HTTP server for orchestrator communication:
 | `/reset` | POST | Returns to first screen |
 | `/highlight/:elemId` | POST | Flashes element highlight |
 
-`/elements` continues to discover elements exclusively through `data-element-id`. It includes workflow controls whether they render in the sidebar or content pane, clips reported rectangles to the viewport above the fixed playback control panel, and preserves the existing response shape.
+`/elements` continues to discover elements exclusively through `data-element-id` and preserves the existing response shape. Content controls are clipped to the content pane below the sticky top bar and breadcrumbs, while sidebar controls are clipped to the sidebar's independent scroll viewport; both regions stop above the fixed playback control panel. Controls with less than half of their area exposed are omitted so automation cannot click chrome-covered targets.
 
 ## Build Configuration
 
@@ -115,7 +115,7 @@ Each element gets a `data-element-id` attribute for orchestrator targeting.
 
 Workflow values may originate from an LLM and are treated as untrusted. Python escapes application identity text placed in the static HTML, embeds screen and navigation data as inert escaped JSON strings, and the renderer decodes those strings with `JSON.parse` before copying lookup indexes into null-prototype own-property records. Reserved valid IDs such as `__proto__`, `constructor`, and `prototype` therefore remain ordinary retrievable keys and cannot change lookup prototypes. The renderer escapes all labels, text, placeholders, tooltips, IDs, values, and options before inserting markup. Highlight lookup compares `data-element-id` values directly instead of interpolating IDs into CSS selectors. Generated content is never accepted as raw HTML.
 
-The `/elements` response includes additive viewport-relative `contentBounds` alongside live element coordinates. Players use a point inside that content rectangle for wheel scrolling, while `/screen-text` reports each native select's current value for exact post-action confirmation.
+The `/elements` response includes additive viewport-relative `contentBounds` alongside live element coordinates. Players use a point inside that content rectangle for wheel scrolling. `/screen-text` reports each native select's current value for exact post-action confirmation and retains declared `data-element-type` values such as `menu_item`, `tab`, and `navigation`; native tag names are only fallbacks for elements without a declared semantic type.
 
 ## Variation Catalog Input
 
