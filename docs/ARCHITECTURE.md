@@ -14,8 +14,8 @@ Text prompts       ──┘      (webapp/)          (screens,          (with or
                                                 elements)              ▼
                                                                   OS-Level Playback
                                                                   (mouse, keyboard,
-                                                                   verification,
-                                                                   distractions)
+                                                                   human behavior,
+                                                                   verification)
 ```
 
 ## Components
@@ -25,9 +25,9 @@ Text prompts       ──┘      (webapp/)          (screens,          (with or
 | **Synth Studio** | `webapp/` | JS/Electron | UI for generating workflows and packaging apps |
 | **Analyzer** | `analyzer/` | Python | Video analysis, VLM integration, session generation |
 | **Generator** | `analyzer/generator.py` | Python | Creates Electron apps from workflow JSON |
-| **Orchestrator** | Bundled per app | Python | OS-level playback with mouse/keyboard automation |
+| **Orchestrator** | Bundled per app | Python | Seeded human-like OS playback with optional verification |
 | **Session Generator** | `analyzer/session_generator.py` | Python | LLM-powered workflow creation from prompts |
-| **Variation Catalog** | `analyzer/variation_catalog.py` | Python | Seeded workflow/app batches with optional bounded realism enrichment |
+| **Variation Catalog** | `analyzer/variation_catalog.py` | Python | Seeded offline workflow batches with optional bounded enrichment |
 
 ## Data Flow
 
@@ -35,11 +35,16 @@ Text prompts       ──┘      (webapp/)          (screens,          (with or
 1. INPUT        →  Video recording OR text prompt
 2. ANALYSIS     →  VLM extracts screens/elements/actions (or LLM generates them)
 3. WORKFLOW     →  JSON definition: screens, elements, actions, transitions
-4. APP GEN      →  Electron app + bundled Python orchestrator
-5. PACKAGING    →  macOS .app/.dmg or Windows .exe
-6. PLAYBACK     →  Orchestrator controls real mouse/keyboard via pyautogui
-7. VERIFICATION →  VLM screenshots verify each action succeeded
+4. CATALOG      →  Optional offline visible-string enrichment + integrity validation
+5. APP GEN      →  Electron app + bundled Python orchestrator
+6. PACKAGING    →  macOS .app/.dmg or Windows .exe
+7. PLAYBACK     →  Orchestrator controls real mouse/keyboard via pyautogui
+8. VERIFICATION →  Optional VLM screenshots verify interactive sessions
 ```
+
+The Windows 24/7 catalog lane disables model verification, passes the local provider, selects the seeded `normal` human behavior profile, and strips inherited credential-like environment variables before spawning each app. Each workflow supplies `catalog.variation_seed` through orchestrator inference, so pointer paths, typing cadence, corrected typos, scrolling, and distractions are reproducible without a runtime model call.
+
+Generated apps also force UTF-8 for orchestrator child I/O on Windows. Select playback is native and succeeds only after exact renderer ground-truth confirmation; scroll-to-find uses content-pane bounds rather than the persistent sidebar.
 
 ## Key Technologies
 
@@ -58,8 +63,7 @@ Text prompts       ──┘      (webapp/)          (screens,          (with or
 | [App Generator](architecture/generator.md) | Electron app generation, UI styles, orchestrator bundling |
 | [Orchestrator](architecture/orchestrator.md) | OS playback, VLM verification, distractions, pause/resume |
 | [Session Generator](architecture/session-generator.md) | LLM agent workflow creation, templates, error screens |
-| [Variation Catalog](architecture/variation-catalog.md) | Seeded catalogs, manifest integrity, Windows 24/7 worker |
-| [Catalog Enrichment](architecture/catalog-enrichment.md) | Offline structured LLM enrichment, cache, safety, and cost bounds |
+| [Catalog Realism Enrichment](architecture/catalog-enrichment.md) | Offline slot rewriting, cache, cost bounds, fallback, accounting |
 | [Workflow Schema](architecture/workflow-schema.md) | JSON schema, screens, elements, actions |
 | [Deployment](architecture/deployment.md) | Packaging, Windows/macOS, AWS, bundling |
 
@@ -77,6 +81,8 @@ synth-endpoint/
 │   ├── analyzer/
 │   │   ├── cli.py             # CLI (click-based)
 │   │   ├── generator.py       # Electron app generator + orchestrator template
+│   │   ├── variation_catalog.py # Seeded batch catalog generation
+│   │   ├── catalog_enrichment.py # Optional bounded offline realism pass
 │   │   ├── session_generator.py # LLM agent workflow creation
 │   │   ├── pipeline.py        # Video analysis pipeline
 │   │   ├── vlm/               # VLM client (Gemini, OpenAI, Ollama)
@@ -84,7 +90,7 @@ synth-endpoint/
 │   │   ├── extractors/        # Frame extraction
 │   │   ├── detectors/         # UI element detection
 │   │   ├── mappers/           # Workflow mapping
-│   │   └── playback/          # OS controller, players, orchestrator
+│   │   └── orchestrator/      # Human behavior, OS controller, players, bundler
 │   └── scripts/               # visualize_bboxes.py
 ├── scripts/                    # run-synth.sh, generate-app.sh
 ├── schemas/                    # workflow.schema.json

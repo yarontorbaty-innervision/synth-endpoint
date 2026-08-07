@@ -968,6 +968,7 @@ try {
                         '--auto-run',
                         '--playback-mode', 'deterministic',
                         '--provider', 'local',
+                        '--behavior-profile', 'normal',
                         '--loop',
                         '--speed', $PlaybackSpeed.ToString(
                             [System.Globalization.CultureInfo]::InvariantCulture
@@ -992,6 +993,7 @@ try {
                             processId = $currentSynthProcess.Id
                             restart = $restartCount
                             playbackMode = 'deterministic'
+                            behaviorProfile = 'normal'
                             distractionFrequency = $DistractionFrequency
                         }
                     } catch {

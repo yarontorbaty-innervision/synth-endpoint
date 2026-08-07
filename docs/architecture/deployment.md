@@ -82,18 +82,69 @@ The consistent `appId` means macOS accessibility permissions only need to be gra
 ### Requirements
 - Python 3.11+ (system-wide, for orchestrator)
 - `pip install pyautogui pynput httpx pillow` (system-wide)
+- One shared Electron runtime for source-app catalogs
+- A persistent interactive user session and a healthy 1920×1080 display
 - No special permissions needed (unlike macOS Accessibility)
 
 ### VNC vs RDP
 - **VNC recommended** for production automation (real console display)
-- **RDP** causes negative window coordinates in virtual sessions
+- **RDP** changes the display/session geometry and can invalidate pointer calibration
+- Use a signed indirect-display driver on headless VMs and pin it to 1920×1080
 - TightVNC installation: `choco install tightvnc -y`
+- TightVNC traffic is not encrypted; expose it only through a private tunnel or a source-IP `/32` firewall rule
 
 ### Known Windows Issues
 - `.cmd` files need `shell: true` in Node.js `spawn()`
 - `cp1252` encoding can't handle emojis → all files use `encoding='utf-8'`
 - `SIGSTOP`/`SIGCONT` don't exist → uses flag-file pause mechanism
 - AWS deploy script is bash-only (not supported on Windows)
+
+## Windows 24/7 Catalog Worker
+
+Catalog enrichment happens once, before deployment. The running endpoint uses
+finalized JSON, local Electron, and the Python orchestrator; it makes no LLM
+calls.
+
+```powershell
+# Generate on a trusted build host. GEMINI_API_KEY is read from the environment,
+# never from command-line arguments.
+python scripts/generate-variation-catalog.py `
+  --count 300 `
+  --seed 20260806 `
+  --apps `
+  --enrich `
+  --enrichment-model gemini-3.5-flash-lite `
+  --enrichment-batch-size 20 `
+  --enrichment-max-usd 10 `
+  --enrichment-max-requests 2500 `
+  --enrichment-max-slots 50000 `
+  --output C:\qa\synth-catalog
+
+# Run in the logged-in interactive user's session.
+powershell -ExecutionPolicy Bypass -File scripts\windows-synth-24x7.ps1 `
+  -CatalogRoot C:\qa\synth-catalog `
+  -DesktopExe "$env:LOCALAPPDATA\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe" `
+  -MinRotationMinutes 5 `
+  -MaxRotationMinutes 10
+```
+
+The worker validates manifest and source hashes before launch, avoids recently
+used variants, supervises the Electron/orchestrator process tree, and restarts
+Innervision Desktop 0.3.5 if needed. It uses the workflow's catalog seed for
+reproducible human-like mouse paths, typing cadence, pauses, and distraction
+choices.
+
+Runtime metadata is stored under `rotator-output/`:
+
+- `heartbeat.jsonl` — liveness, variant, process IDs, and deadline
+- `state.jsonl` — catalog load, rotation, restart, and fatal-error events
+- `runs/` — bounded per-rotation logs and orchestrator artifacts
+- `STOP` — operator-created marker for a graceful stop
+
+Run the worker from Task Scheduler with an `At log on` trigger, interactive
+token logon type, restart-on-failure, and no execution time limit. A Windows
+service or Azure Run Command runs in Session 0 and cannot truthfully drive the
+interactive desktop.
 
 ## AWS Deployment
 
@@ -124,6 +175,7 @@ pip install pyautogui pynput httpx pillow
 
 # For VNC automation
 choco install tightvnc -y
-# Open firewall: port 5900
-netsh advfirewall firewall add rule name="VNC" dir=in action=allow protocol=tcp localport=5900
+# Restrict any temporary VNC rule to the operator's current IP.
+New-NetFirewallRule -DisplayName "Synth VNC" -Direction Inbound `
+  -Action Allow -Protocol TCP -LocalPort 5900 -RemoteAddress "<operator-ip>/32"
 ```
