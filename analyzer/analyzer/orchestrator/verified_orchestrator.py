@@ -146,15 +146,20 @@ class VerifiedOrchestrator:
 
     async def _defocus(self):
         """Defocus at a renderer-reported point inside the content pane."""
-        anchor_x, anchor_y = _content_scroll_anchor(
+        anchor = _content_scroll_anchor(
             self.window_offset,
             self.title_bar_height,
             self.viewport_width,
             self.control_panel_top,
             self.content_bounds,
         )
+        if anchor is None:
+            print("   ⚠️  Cannot scroll: live content-pane bounds are unavailable")
+            return False
+        anchor_x, anchor_y = anchor
         self.os.click(anchor_x, anchor_y)
         await asyncio.sleep(0.1)
+        return True
 
     def _scroll_amount(self, direction: str, magnitude: int = 3) -> int:
         """Return the pyautogui.scroll() argument for the given direction."""
@@ -178,9 +183,10 @@ class VerifiedOrchestrator:
             cy = elem['centerY']
             if 0 <= cy <= safe_bottom:
                 return elements
-            # Click header to defocus, then scroll from there (don't move mouse
-            # back over form elements — wheel events go to element under cursor)
-            await self._defocus()
+            # Anchor inside content padding before wheel input; never leave the
+            # pointer over sidebar chrome or form controls.
+            if not await self._defocus():
+                return elements
             direction = 'down' if cy > safe_bottom else 'up'
             scroll_before = await self._get_scroll_info()
             sy_before = scroll_before.get('scrollY', 0)
@@ -325,7 +331,8 @@ class VerifiedOrchestrator:
                       f"scrollY={scroll_info.get('scrollY', '?')} scrollable={scroll_info.get('scrollable', '?')} "
                       f"scrollH={scroll_info.get('scrollHeight', '?')} clientH={scroll_info.get('clientHeight', '?')}")
                 for scroll_try in range(5):
-                    await self._defocus()
+                    if not await self._defocus():
+                        break
                     sy_before = (await self._get_scroll_info()).get('scrollY', 0)
                     self.os.scroll(self._scroll_amount('down'))
                     await asyncio.sleep(0.2)
@@ -390,6 +397,17 @@ class VerifiedOrchestrator:
 
             # Handle explicit wheel actions without requiring coordinates
             if action_type == 'scroll':
+                if not await self._defocus():
+                    ts = datetime.now().isoformat()
+                    gt = await self.get_screen_text()
+                    self.stats["failed"] += 1
+                    events = [{
+                        "timestamp": ts,
+                        "ground_truth_text": gt,
+                        "action_type": "scroll",
+                        "target": target or "",
+                    }]
+                    return (False, events)
                 ticks = self.behavior.normalize_scroll_amount(action)
                 print(f"   📜 Scrolling {ticks:+d} wheel tick(s)")
                 self.os.scroll(ticks)
