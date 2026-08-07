@@ -38,6 +38,56 @@ MAX_BATCH_SIZE = 50
 MAX_PROMPT_BYTES = 128 * 1024
 MAX_REPLACEMENT_CHARS = 240
 MAX_OUTPUT_TOKENS = 4_096
+ALLOWED_FILE_TECH_EXTENSIONS = frozenset(
+    {
+        "avro",
+        "c",
+        "cc",
+        "conf",
+        "cpp",
+        "csv",
+        "css",
+        "doc",
+        "docx",
+        "gif",
+        "go",
+        "gz",
+        "h",
+        "hpp",
+        "html",
+        "ini",
+        "jpeg",
+        "jpg",
+        "js",
+        "jsx",
+        "json",
+        "java",
+        "log",
+        "md",
+        "parquet",
+        "pdf",
+        "php",
+        "png",
+        "ppt",
+        "pptx",
+        "py",
+        "rb",
+        "sql",
+        "svg",
+        "tar",
+        "toml",
+        "ts",
+        "tsx",
+        "txt",
+        "webp",
+        "xls",
+        "xlsx",
+        "xml",
+        "yaml",
+        "yml",
+        "zip",
+    }
+)
 
 # Conservative full-price estimates. Cached input is intentionally charged at
 # the full input rate so a configured budget can never rely on a cache discount.
@@ -610,7 +660,7 @@ def _contains_non_internal_domain(value: str) -> bool:
         flags=re.IGNORECASE,
     )
     return any(
-        match.group("tld").lower() != "internal"
+        match.group("tld").lower() not in ALLOWED_FILE_TECH_EXTENSIONS | {"internal"}
         for match in _DOMAIN_RE.finditer(without_emails_and_urls)
     )
 
@@ -1532,6 +1582,7 @@ class CatalogEnricher:
             return enriched, report
 
         replacements: dict[str, str] = {}
+        pending_cache_writes: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
         batches = [
             primary[index : index + self.config.batch_size]
             for index in range(0, len(primary), self.config.batch_size)
@@ -1670,9 +1721,8 @@ class CatalogEnricher:
                     model_success_batches += 1
                     replacements.update(batch_replacements)
                     batch_sources.append("model")
-                    cache_status = "success"
-                    try:
-                        self._cache.put(
+                    pending_cache_writes.append(
+                        (
                             key,
                             {
                                 "replacements": [
@@ -1680,21 +1730,17 @@ class CatalogEnricher:
                                     for slot_id, value in sorted(batch_replacements.items())
                                 ]
                             },
+                            {
+                                "attempts": generation.attempts,
+                                "batch": batch_index,
+                                "cache_hit": False,
+                                "cost_usd": round(request_cost, 8),
+                                "reserved_max_usd": round(request_max_usd, 8),
+                                "slot_count": len(batch),
+                                "tokens": generation.usage.to_dict(),
+                                "workflow_id": workflow.get("id"),
+                            },
                         )
-                    except OSError:
-                        cache_status = "success_cache_write_error"
-                    self._record(
-                        {
-                            "attempts": generation.attempts,
-                            "batch": batch_index,
-                            "cache_hit": False,
-                            "cost_usd": round(request_cost, 8),
-                            "reserved_max_usd": round(request_max_usd, 8),
-                            "slot_count": len(batch),
-                            "status": cache_status,
-                            "tokens": generation.usage.to_dict(),
-                            "workflow_id": workflow.get("id"),
-                        }
                     )
                     continue
 
@@ -1716,6 +1762,7 @@ class CatalogEnricher:
                 }
             )
 
+        transaction_valid = True
         try:
             enriched = apply_enrichment_replacements(
                 workflow,
@@ -1725,6 +1772,7 @@ class CatalogEnricher:
                 known_brands=self.config.known_brands,
             )
         except (EnrichmentError, ValueError):
+            transaction_valid = False
             fallback_batches = len(batches)
             batch_sources = ["transaction_fallback"] * len(batches)
             enriched = apply_enrichment_replacements(
@@ -1734,6 +1782,16 @@ class CatalogEnricher:
                 max_chars=self.config.max_replacement_chars,
                 known_brands=self.config.known_brands,
             )
+
+        for key, payload, usage_record in pending_cache_writes:
+            cache_status = "transaction_invalidated"
+            if transaction_valid:
+                cache_status = "success"
+                try:
+                    self._cache.put(key, payload)
+                except OSError:
+                    cache_status = "success_cache_write_error"
+            self._record({**usage_record, "status": cache_status})
 
         successful_sources = {"model", "cache"}.intersection(batch_sources)
         fallback_sources = set(batch_sources) - {"model", "cache"}

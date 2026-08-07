@@ -118,7 +118,7 @@ Gemini receives a JSON-schema-constrained request requiring exactly one `{slot_i
 
 Visible output may not contain the words `demo`, `test`, `sample`, `synthetic`, `example`, or `fictional`. The default known-brand blocklist is enforced and can be extended through `EnrichmentConfig.additional_known_brands`; it is a curated denylist, not exhaustive real-entity detection. Email addresses, hosts, and URLs must use plausible non-routable `.internal` domains.
 
-Responses with extra fields, unknown or duplicate IDs, missing slots, markup, control characters, public domains, routable public IP addresses, credential-like secrets, forbidden words, or configured known-brand names are rejected. Reserved non-routable documentation IP addresses are allowed as plain text, but URLs and email addresses still require `.internal` hosts.
+Responses with extra fields, unknown or duplicate IDs, missing slots, markup, control characters, public domains, routable public IP addresses, credential-like secrets, forbidden words, or configured known-brand names are rejected. Reserved non-routable documentation IP addresses are allowed as plain text, but URLs and email addresses still require `.internal` hosts. Bare tokens ending in the explicit file/technology extension allowlist—such as `invoice.pdf`, `report.csv`, `Node.js`, and `data.json`—are treated as filenames or technology names rather than hostnames. The exception applies only to bare tokens: URLs and emails using those suffixes remain invalid.
 
 ## Bounds and Failure Behavior
 
@@ -154,7 +154,7 @@ Each cache key hashes:
 - Cache format version
 - Ordered slot IDs, paths, kinds, hints, current values, and link metadata
 
-Cache writes use a temporary file followed by atomic replacement. Entries contain only generated replacement payloads and cache metadata.
+Cache writes use a temporary file followed by atomic replacement. Model batches remain pending in memory until every replacement for the workflow has been transactionally applied and passed select-reference, typed-value, structural-integrity, and safety validation. A workflow-level transaction fallback discards all pending model cache writes, so an individually valid batch cannot poison later runs through a cross-batch failure. Existing independently validated cache hits remain available and retain normal hit/accounting behavior. Entries contain only generated replacement payloads and cache metadata.
 
 ## Accounting and Manifest
 

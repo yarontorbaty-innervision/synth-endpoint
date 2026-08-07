@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from analyzer.catalog_enrichment import (
+    ALLOWED_FILE_TECH_EXTENSIONS,
     CatalogEnricher,
     EnrichmentClientError,
     EnrichmentConfig,
@@ -151,11 +152,13 @@ class MockStructuredClient:
         usage: GeminiUsage | None = None,
         forbidden: bool = False,
         first_value: str | None = None,
+        replacement_values: dict[str, str] | None = None,
     ) -> None:
         self.calls = 0
         self.usage = usage or GeminiUsage()
         self.forbidden = forbidden
         self.first_value = first_value
+        self.replacement_values = replacement_values or {}
 
     def generate(
         self,
@@ -172,12 +175,16 @@ class MockStructuredClient:
         replacements = []
         for index, slot_id in enumerate(slot_ids):
             value = (
-                self.first_value
-                if self.first_value is not None and index == 0
+                self.replacement_values[slot_id]
+                if slot_id in self.replacement_values
                 else (
-                    "Demo Record"
-                    if self.forbidden and index == 0
-                    else f"Operations Value {slot_id}"
+                    self.first_value
+                    if self.first_value is not None and index == 0
+                    else (
+                        "Demo Record"
+                        if self.forbidden and index == 0
+                        else f"Operations Value {slot_id}"
+                    )
                 )
             )
             replacements.append({"slot_id": slot_id, "value": value})
@@ -291,6 +298,70 @@ def test_disk_cache_avoids_repeat_model_calls(tmp_path: Path) -> None:
     assert second_result == first_result
 
 
+def test_transaction_invalid_select_batches_are_not_cached_and_recover(
+    tmp_path: Path,
+) -> None:
+    workflow = _workflow()
+    slots = detect_enrichment_slots(workflow)
+    option_slot_ids = [
+        slot.slot_id for slot in slots if slot.kind == "element_option" and slot.is_primary
+    ]
+    assert len(option_slot_ids) == 2
+    config = _config(tmp_path, batch_size=1)
+    invalid_client = MockStructuredClient(
+        replacement_values={slot_id: "Unified Queue" for slot_id in option_slot_ids}
+    )
+
+    invalid_result, invalid_report = CatalogEnricher(
+        config,
+        client=invalid_client,
+    ).enrich_workflow(workflow, fallback_seed=4)
+
+    assert invalid_report.status == "fallback"
+    assert invalid_report.model_success_batches == invalid_client.calls
+    assert invalid_result["screens"][0]["elements"][1]["options"] != [
+        "Unified Queue",
+        "Unified Queue",
+    ]
+    assert not config.cache_dir.exists()
+
+    valid_client = MockStructuredClient()
+    valid_result, valid_report = CatalogEnricher(
+        config,
+        client=valid_client,
+    ).enrich_workflow(workflow, fallback_seed=4)
+    assert valid_report.status == "complete"
+    assert valid_client.calls == invalid_client.calls
+
+    cached_client = MockStructuredClient()
+    cached_result, cached_report = CatalogEnricher(
+        config,
+        client=cached_client,
+    ).enrich_workflow(workflow, fallback_seed=4)
+    assert cached_client.calls == 0
+    assert cached_report.status == "cache_hit"
+    assert cached_result == valid_result
+
+
+def test_transaction_invalid_typed_batch_is_not_cached(tmp_path: Path) -> None:
+    workflow = _workflow()
+    typed_slot = next(
+        slot for slot in detect_enrichment_slots(workflow) if slot.path == ("actions", 0, "value")
+    )
+    config = _config(tmp_path)
+    client = MockStructuredClient(
+        replacement_values={typed_slot.slot_id: "Zoë Rivera"},
+    )
+
+    _, report = CatalogEnricher(config, client=client).enrich_workflow(
+        workflow,
+        fallback_seed=4,
+    )
+
+    assert report.status == "fallback"
+    assert not config.cache_dir.exists()
+
+
 def test_deterministic_fallback_is_safe_and_repeatable() -> None:
     workflow = _workflow()
     slots = detect_enrichment_slots(workflow)
@@ -360,6 +431,48 @@ def test_safety_rejection_falls_back_without_partial_mutation(tmp_path: Path) ->
 
     assert validate_visible_value("Connect to 192.0.2.25") == "Connect to 192.0.2.25"
     assert validate_visible_value("Amelia Hart") == "Amelia Hart"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "invoice.pdf",
+        "report.csv",
+        "Node.js",
+        "data.json",
+        "schema.xml",
+        "archive.tar",
+        "settings.yaml",
+        "processor.py",
+    ],
+)
+def test_file_and_technology_extensions_are_not_treated_as_domains(value: str) -> None:
+    extension = value.rsplit(".", 1)[1].lower()
+    assert extension in ALLOWED_FILE_TECH_EXTENSIONS
+    assert validate_visible_value(value) == value
+
+
+@pytest.mark.parametrize("value", ["portal.com", "service.io", "company.co.uk"])
+def test_genuine_bare_public_domains_remain_rejected(value: str) -> None:
+    with pytest.raises(EnrichmentError, match=r"\.internal"):
+        validate_visible_value(value)
+
+
+def test_bare_internal_domain_remains_allowed() -> None:
+    assert validate_visible_value("portal.operations.internal") == "portal.operations.internal"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://invoice.pdf",
+        "owner@report.csv",
+        "Connect to 8.8.8.8",
+    ],
+)
+def test_extension_allowlist_does_not_weaken_network_checks(value: str) -> None:
+    with pytest.raises(EnrichmentError):
+        validate_visible_value(value)
 
 
 def test_known_brand_blocklist_supports_configured_extensions(tmp_path: Path) -> None:
