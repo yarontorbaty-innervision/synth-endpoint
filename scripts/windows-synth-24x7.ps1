@@ -447,7 +447,9 @@ function Get-TreeSha256 {
     }
 
     [string[]]$relativePaths = @($filesByRelativePath.Keys)
-    [array]::Sort($relativePaths, [System.StringComparer]::Ordinal)
+    # Python's WindowsPath ordering is case-insensitive. Match it so catalogs
+    # generated on Windows or a case-sensitive build host verify identically.
+    [array]::Sort($relativePaths, [System.StringComparer]::OrdinalIgnoreCase)
     $stream = New-Object System.IO.MemoryStream
     try {
         foreach ($relative in $relativePaths) {
