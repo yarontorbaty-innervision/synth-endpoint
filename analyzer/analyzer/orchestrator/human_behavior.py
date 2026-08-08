@@ -269,10 +269,14 @@ class HumanBehavior:
     def tuning(self) -> dict[str, Any]:
         return self._TUNING.get(self.profile, {})
 
+    def scale_delay(self, seconds: Any) -> float:
+        """Scale a delay by playback speed without applying a hard cap."""
+        value = max(0.0, self._finite_float(seconds, 0.0))
+        return value / self.speed
+
     def bounded_delay(self, seconds: Any, cap: float) -> float:
         """Scale a delay by playback speed and clamp it to a hard cap."""
-        value = max(0.0, self._finite_float(seconds, 0.0))
-        return min(max(0.0, cap), value / self.speed)
+        return min(max(0.0, cap), self.scale_delay(seconds))
 
     def normalize_delay_before(self, value: Any) -> float:
         """Normalize action delay_before; values above 10 are milliseconds."""

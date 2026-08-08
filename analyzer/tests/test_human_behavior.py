@@ -201,6 +201,13 @@ def test_delay_before_normalization_scaling_caps_and_retry_skip() -> None:
     assert 0.0 < behavior.hover_delay(retry=True) <= HumanBehavior.MAX_HOVER_SECONDS
 
 
+def test_declared_waits_scale_without_short_humanization_cap() -> None:
+    behavior = HumanBehavior("normal", seed=7, speed=2.0)
+
+    assert behavior.scale_delay(12.0) == 6.0
+    assert behavior.bounded_delay(12.0, 5.0) == 5.0
+
+
 def test_punctuation_and_word_boundaries_add_typing_pauses() -> None:
     letter = HumanBehavior("deterministic", seed=44).character_delay("a", 60)
     punctuation = HumanBehavior("deterministic", seed=44).character_delay(".", 60)

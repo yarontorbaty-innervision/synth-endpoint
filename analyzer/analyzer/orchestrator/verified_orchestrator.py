@@ -368,7 +368,9 @@ class VerifiedOrchestrator:
                 duration_ms = action.get('duration') or 1000
                 wait_seconds = duration_ms / 1000.0
                 if self.behavior.enabled:
-                    wait_seconds = self.behavior.bounded_delay(wait_seconds, 5.0)
+                    # Declared waits keep their full duration (speed-scaled only).
+                    # Do not apply the short humanization cap used for micro-pauses.
+                    wait_seconds = self.behavior.scale_delay(wait_seconds)
                 await asyncio.sleep(wait_seconds)
                 print(f"   ⏳ Waiting {duration_ms}ms")
                 ts = datetime.now().isoformat()

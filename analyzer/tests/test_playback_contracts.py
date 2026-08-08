@@ -397,6 +397,10 @@ def test_explicit_scroll_anchors_in_content_or_fails_without_bounds(
             return -3
 
         @staticmethod
+        def scale_delay(_delay: float) -> float:
+            return 0.0
+
+        @staticmethod
         def bounded_delay(_delay: float, _cap: float) -> float:
             return 0.0
 
