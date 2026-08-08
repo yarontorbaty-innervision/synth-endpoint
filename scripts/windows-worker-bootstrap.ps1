@@ -211,6 +211,23 @@ function Assert-Administrator {
     }
 }
 
+function ConvertTo-SafeFailureReason {
+    param([Parameter(Mandatory = $true)][string]$Message)
+
+    $sanitized = $Message
+    $sanitized = $sanitized -replace '(?i)\bhttps?://[^\s''"<>]+', '[REDACTED_URI]'
+    $sanitized = $sanitized -replace (
+        '(?i)\b(api.?key|token|password|secret|authorization|credential)' +
+        '\s*[:=]\s*[^\s,;]+'
+    ), '$1=[REDACTED]'
+    $sanitized = $sanitized -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', ''
+    $sanitized = ($sanitized -replace '[\r\n]+', ' ').Trim()
+    if ([string]::IsNullOrWhiteSpace($sanitized)) {
+        return 'Operation failed without a diagnostic message.'
+    }
+    return $sanitized.Substring(0, [math]::Min(512, $sanitized.Length))
+}
+
 function Resolve-LocalTargetUser {
     param([Parameter(Mandatory = $true)][string]$UserName)
 
@@ -1245,6 +1262,7 @@ try {
         -Record $record
     Write-Output $setupOutput
 } catch {
+    $failureReason = ConvertTo-SafeFailureReason -Message $_.Exception.Message
     $failedPhase = $phase
     $rollbackComplete = $true
     $newTaskQuiesced = $true
@@ -1329,6 +1347,7 @@ try {
                 completed_at_utc = [DateTime]::UtcNow.ToString('o')
                 deployment_id = $deploymentId
                 failure_phase = $failedPhase
+                failure_reason = $failureReason
                 install_root = $installRoot
                 source_archive_sha256 = $sourceHash
                 catalog_archive_sha256 = $catalogHash
@@ -1351,9 +1370,15 @@ try {
     }
 
     if ($rollbackComplete) {
-        throw "Windows worker bootstrap failed during '$failedPhase'; rollback completed."
+        throw (
+            "Windows worker bootstrap failed during '$failedPhase': " +
+            "$failureReason; rollback completed."
+        )
     }
-    throw "Windows worker bootstrap failed during '$failedPhase'; rollback may be incomplete."
+    throw (
+        "Windows worker bootstrap failed during '$failedPhase': " +
+        "$failureReason; rollback may be incomplete."
+    )
 } finally {
     if ($mutexAcquired -and $null -ne $mutex) {
         $mutex.ReleaseMutex()
