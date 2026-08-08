@@ -349,7 +349,10 @@ function Get-QualifiedTask {
     if (
         $task.TaskPath -cne '\' -or
         $task.TaskName -cne $Setup.task_name -or
-        $task.Principal.UserId -cne $Setup.target_user -or
+        -not $task.Principal.UserId.Equals(
+            $Setup.target_user,
+            [System.StringComparison]::OrdinalIgnoreCase
+        ) -or
         [string]$task.Principal.LogonType -cne 'Interactive' -or
         [string]$task.Principal.RunLevel -cne 'Limited'
     ) {
@@ -361,7 +364,10 @@ function Get-QualifiedTask {
         [string]$triggers[0].CimClass.CimClassName -cne (
             'MSFT_TaskLogonTrigger'
         ) -or
-        [string]$triggers[0].UserId -cne $Setup.target_user -or
+        -not ([string]$triggers[0].UserId).Equals(
+            $Setup.target_user,
+            [System.StringComparison]::OrdinalIgnoreCase
+        ) -or
         [string]$triggers[0].Delay -cne $workerTriggerDelayIso8601
     ) {
         throw 'qualified_task_trigger_mismatch'
@@ -401,7 +407,10 @@ function Get-QualifiedDisplayRecoveryTask {
     if (
         $task.TaskPath -cne '\' -or
         $task.TaskName -cne $Setup.display_recovery_task_name -or
-        $task.Principal.UserId -cne $Setup.target_user -or
+        -not $task.Principal.UserId.Equals(
+            $Setup.target_user,
+            [System.StringComparison]::OrdinalIgnoreCase
+        ) -or
         [string]$task.Principal.LogonType -cne 'Interactive' -or
         [string]$task.Principal.RunLevel -cne 'Limited'
     ) {
@@ -413,7 +422,10 @@ function Get-QualifiedDisplayRecoveryTask {
         [string]$triggers[0].CimClass.CimClassName -cne (
             'MSFT_TaskLogonTrigger'
         ) -or
-        [string]$triggers[0].UserId -cne $Setup.target_user -or
+        -not ([string]$triggers[0].UserId).Equals(
+            $Setup.target_user,
+            [System.StringComparison]::OrdinalIgnoreCase
+        ) -or
         -not [string]::IsNullOrEmpty([string]$triggers[0].Delay)
     ) {
         throw 'display_recovery_task_trigger_mismatch'
