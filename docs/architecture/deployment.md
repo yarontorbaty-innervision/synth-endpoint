@@ -211,6 +211,63 @@ Register the worker from the intended logged-in account. The registration script
 
 The resulting current-user task has an `At log on` trigger, the ScheduledTasks `Interactive` logon type (`TASK_LOGON_INTERACTIVE_TOKEN`), limited run level, restart-on-failure, and no execution time limit. It has no password, credential, or opaque argument parameter. Required credentials must be provisioned in the user's inherited environment before logon; they are never stored in the task action. A Windows service or Azure Run Command runs in Session 0 and cannot truthfully drive the interactive desktop.
 
+### Azure Custom Script Extension cutover
+
+Use `scripts/windows-worker-bootstrap.ps1` to deploy the committed Phase 0 worker from immutable archives. The VM prerequisites are Python 3.12 at `C:\Python312\python.exe`, working Electron and Innervision Desktop installations, the target local account (default `COMPUTERNAME\qaadmin`) logged into its desktop session, and the retained `InnervisionSynth24x7` task. The script requires explicit paths for Electron and Desktop because Custom Script Extension runs as LocalSystem and its `LOCALAPPDATA` does not belong to the interactive user.
+
+Package the repository revision as one ZIP and the materialized algorithm-v3 catalog as a second ZIP. Distribute each SHA-256 independently through the deployment configuration or release metadata. A hash calculated from an archive after it is downloaded to the endpoint is not a trust check.
+
+Configure Custom Script Extension to download `windows-worker-bootstrap.ps1`, the source ZIP, and the catalog ZIP. Put any private `fileUris` and `commandToExecute` in protected settings, or use the extension's managed identity support; the command itself contains only local paths and public configuration. Do not pass an API key, SAS, bearer token, package-index credential, or other secret to the script.
+
+The extension command and an elevated local-archive deployment use the same invocation:
+
+```powershell
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
+  -File .\windows-worker-bootstrap.ps1 `
+  -SourceArchivePath .\synth-endpoint.zip `
+  -SourceArchiveSha256 '<trusted-64-hex-source-sha256>' `
+  -CatalogArchivePath .\phase0-catalog.zip `
+  -CatalogArchiveSha256 '<trusted-64-hex-catalog-sha256>' `
+  -Root C:\qa\phase0-v3 `
+  -PythonExecutable C:\Python312\python.exe `
+  -ElectronExecutable C:\qa\electron\electron.exe `
+  -DesktopExecutable 'C:\Users\qaadmin\AppData\Local\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe' `
+  -TargetUser "$env:COMPUTERNAME\qaadmin" `
+  -TaskName 'Innervision Synth Worker' `
+  -TargetEnvironment stage
+```
+
+The bootstrap verifies both ZIP hashes before extracting either one, rejects traversal, link, duplicate-path, oversized, and reserved-device entries, and normalizes the archive roots. It creates a staged venv, uses isolated pip against `https://pypi.org/simple` to install the local analyzer plus the minimal worker runtime, imports the CLI, and validates the staged catalog through `analyzer.worker.load_catalog_entries`. No package-index credential is consumed.
+
+The active layout is:
+
+```text
+C:\qa\phase0-v3\
+  current\
+    source\
+    catalog\
+    venv\
+    scripts\
+  output\
+  .rollback\
+  .failed\
+  setup.json
+```
+
+`source`, `catalog`, `venv`, and `scripts` are promoted together by one same-volume directory rename. The output root is stable across releases. Before promotion, the script verifies that `output\STOP` is absent. It then stops and disables—but does not delete—`InnervisionSynth24x7`, promotes the bundle, repeats import and catalog validation from the promoted paths, and registers `Innervision Synth Worker` for the target user's interactive token. The action pins deterministic playback, contains no secret, runs without a duration limit, and restarts after failures at one-minute intervals. Because an interactive token must already exist, inability to reach the task's running state is a failed deployment, not a deferred Session 0 launch.
+
+`setup.json` is written atomically and contains only non-secret deployment metadata; the bootstrap also emits the same record as compact JSON on standard output for extension status collection. It does not record archive download locations, an argv transcript, process environment values, or extension settings. Any failure after cutover begins stops and disables the new task, restores the prior `current` bundle if one existed, and re-enables and starts the retained legacy task.
+
+For an explicit rollback after a successful cutover:
+
+```powershell
+C:\qa\phase0-v3\current\scripts\windows-worker-rollback.ps1 `
+  -TaskName 'Innervision Synth Worker' `
+  -OldTaskName InnervisionSynth24x7
+```
+
+The rollback script retains both task definitions and all deployment artifacts. It stops and disables the new task before enabling and starting `InnervisionSynth24x7`, preventing both workers from being launched at the next logon.
+
 `scripts/windows-synth-24x7.ps1` remains a compatibility path for already-deployed scheduled tasks until their CLI cutover. The current artifact deliberately reads algorithm-v3 manifests only, including their explicit entry environment allowlists, finite positive duration/weight fields, and bound catalog identity. An old-catalog rollback must restore its matching old script artifact. Do not use the compatibility path for new deployments; migrate each task to the launcher, verify its checkpoint and JSONL output, then retire the old action.
 
 ## AWS Deployment

@@ -73,6 +73,43 @@ Register the persistent task from the intended logged-in account:
 
 The task runs at that user's logon with the ScheduledTasks `Interactive` logon type (`TASK_LOGON_INTERACTIVE_TOKEN`), limited privileges, one-minute restart intervals, and no execution time limit. It never accepts or stores a task password. Provision any required user-scoped environment credentials before the target logon.
 
+### Azure or local archive deployment
+
+`windows-worker-bootstrap.ps1` is the production cutover path for a Windows VM that already has Python 3.12, Electron, Innervision Desktop, the local interactive user, and the legacy `InnervisionSynth24x7` task. It accepts only local source and catalog ZIP paths. Azure Custom Script Extension should download the two archives and the bootstrap script first, then invoke the script with those local filenames. Keep private download URLs in the extension's protected settings or use managed identity; never put a SAS value in `commandToExecute`.
+
+Publish the expected SHA-256 values through a trusted channel. Do not calculate the "expected" values from the files after they arrive on the VM. The source ZIP must contain this repository revision, including `analyzer/` and the four `scripts/windows-worker-*.ps1` runtime files. The catalog ZIP must contain exactly one materialized algorithm-v3 catalog root.
+
+Run locally from an elevated Windows PowerShell prompt, or use the same command as the Custom Script Extension `commandToExecute`:
+
+```powershell
+.\windows-worker-bootstrap.ps1 `
+  -SourceArchivePath .\synth-endpoint.zip `
+  -SourceArchiveSha256 '<trusted-64-hex-source-sha256>' `
+  -CatalogArchivePath .\phase0-catalog.zip `
+  -CatalogArchiveSha256 '<trusted-64-hex-catalog-sha256>' `
+  -ElectronExecutable C:\qa\electron\electron.exe `
+  -DesktopExecutable 'C:\Users\qaadmin\AppData\Local\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe' `
+  -TargetUser "$env:COMPUTERNAME\qaadmin" `
+  -TaskName 'Innervision Synth Worker' `
+  -TargetEnvironment stage
+```
+
+Custom Script Extension runs as LocalSystem in Session 0. The bootstrap does not run the worker there: it registers the task for the specified local account with an interactive-token, at-logon principal, then asks Task Scheduler to start it in that user's existing desktop session. The target user must therefore be logged on during deployment. No password is accepted or stored.
+
+Both archive hashes are checked before extraction. The script uses traversal-safe extraction, creates a venv with `C:\Python312\python.exe`, installs the analyzer and the minimal Windows worker runtime from the public credential-free PyPI index, validates the catalog through `analyzer.worker.load_catalog_entries`, and stages `source`, `catalog`, `venv`, and `scripts` under `C:\qa\phase0-v3`. A single same-volume rename promotes the complete bundle to `current`; `output` remains outside the bundle so checkpoints and JSONL state survive upgrades.
+
+Only after staging succeeds does the bootstrap stop and disable `InnervisionSynth24x7`. The legacy task is retained. The new task is deterministic-only, has an unlimited execution duration and one-minute restart policy, and contains no API key, SAS, bearer token, or other credential in its action. `C:\qa\phase0-v3\setup.json` records non-secret deployment paths, archive hashes, package requirements, target identity, catalog count, and task names; the same compact JSON record is emitted to standard output for extension status collection. A cutover failure stops the new task, restores the previous `current` bundle when present, and re-enables and starts the legacy task.
+
+To roll back an otherwise successful deployment, run:
+
+```powershell
+C:\qa\phase0-v3\current\scripts\windows-worker-rollback.ps1 `
+  -TaskName 'Innervision Synth Worker' `
+  -OldTaskName InnervisionSynth24x7
+```
+
+Rollback stops and disables the new task, then re-enables and starts the retained legacy task. It intentionally keeps both task definitions and all Phase 0 v3 artifacts for diagnosis or roll-forward.
+
 `windows-synth-24x7.ps1` remains only for existing legacy actions, but this branch's artifact intentionally accepts algorithm-v3 manifests only. Rolling back to an older catalog requires rolling back to its matching older script artifact; do not pair an old catalog with the v3 reader.
 
 Parser and static contract checks are standalone:
