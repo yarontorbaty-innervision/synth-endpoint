@@ -1083,6 +1083,34 @@ def test_worker_restart_restores_recent_ids_and_rotation_counter(tmp_path: Path)
     assert checkpoint.recent_ids == (first[0].scenario_id, second[0].scenario_id)
 
 
+def test_every_worker_heartbeat_includes_current_process_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _build_catalog(tmp_path, count=2)
+    config = _worker_config(
+        tmp_path,
+        root,
+        cooldown_min_seconds=1.0,
+        cooldown_max_seconds=1.0,
+    )
+    clock = FakeClock()
+    launcher = FakeLauncher(config.desktop_executable, ["success", "success"])
+    monkeypatch.setattr(worker_module.os, "getpid", lambda: 4242)
+
+    Worker(
+        config,
+        dependencies=_dependencies(clock, launcher, []),
+    ).run(max_rotations=2)
+
+    heartbeats = _jsonl(config.output_root / "heartbeat.jsonl")
+    assert heartbeats
+    assert all(record["worker_process_id"] == 4242 for record in heartbeats)
+    assert {"attempt_running", "cooldown"} <= {
+        record["phase"] for record in heartbeats
+    }
+
+
 def test_worker_reuses_desktop_and_launches_without_loop(tmp_path: Path) -> None:
     root = _build_catalog(tmp_path, count=3)
     config = _worker_config(tmp_path, root)

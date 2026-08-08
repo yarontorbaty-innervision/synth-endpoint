@@ -617,8 +617,32 @@ Assert-True ($qualifierSource.Contains(
     '-ExpectedSid $Setup.target_user_sid'
 )) 'qualification uses the setup-record SID for task identity checks'
 Assert-True ($qualifierSource.Contains(
-    'function Test-ProcessRole'
-)) 'qualification validates exact executable and command-line roles'
+    'function Get-LatestValidHeartbeat'
+)) 'qualification reads only structurally valid worker heartbeats'
+Assert-True ($qualifierSource.Contains(
+    'function Get-HeartbeatRoleProcess'
+)) 'qualification resolves every role from worker-authored PID telemetry'
+Assert-True ($qualifierSource.Contains(
+    'function Get-ExactPathProcess'
+)) 'qualification has one exact-path and session validator'
+Assert-True ($qualifierSource.Contains(
+    'Get-Process -Id $ProcessId'
+)) 'qualification performs bounded exact-PID process lookup'
+Assert-True ($qualifierSource.Contains(
+    '$executablePath = [string]$process.Path'
+)) 'qualification reads the kernel-backed executable path'
+Assert-True ($qualifierSource.Contains(
+    '[string]::IsNullOrWhiteSpace($executablePath)'
+)) 'qualification filters inaccessible protected processes'
+Assert-True (-not ($qualifierSource -match '(?i)\bGet-CimInstance\b')) (
+    'qualification never invokes WMI process discovery'
+)
+Assert-True (-not ($qualifierSource -match '(?i)\bWin32_Process\b')) (
+    'qualification never queries the Win32 process provider'
+)
+Assert-True (-not ($qualifierSource -match '(?i)\bCommandLine\b')) (
+    'qualification never trusts process command lines'
+)
 Assert-True (-not ($qualifierSource -match '(?i)Get-Process\s+-(Name|ProcessName)')) (
     'qualification never kills a process by broad image name'
 )
@@ -629,8 +653,38 @@ Assert-True ($qualifierSource.Contains(
     '$recoveryTimeoutSeconds = 119'
 )) 'crash recovery deadline is strictly below two minutes'
 Assert-True ($qualifierSource.Contains(
+    '$faultTargetTimeoutSeconds = 119'
+)) 'fault targeting waits through a bounded worker cooldown'
+foreach ($propertyName in @(
+    'worker_process_id',
+    'synth_process_id',
+    'desktop_process_id'
+)) {
+    Assert-True ($qualifierSource.Contains("'$propertyName'")) (
+        "qualification consumes heartbeat PID field $propertyName"
+    )
+}
+Assert-True ($qualifierSource.Contains(
+    "'attempt_running'"
+)) 'Synth targeting waits for a fresh active attempt'
+Assert-True ($qualifierSource.Contains(
     'Stop-Process -Id $ProcessId -Force'
 )) 'fault injection kills only a revalidated exact PID'
+foreach ($failureStage in @(
+    'setup_record_validation_failed',
+    'worker_task_validation_failed',
+    'display_task_validation_failed',
+    'interactive_session_validation_failed',
+    'worker_task_snapshot_failed',
+    'display_task_snapshot_failed',
+    'process_snapshot_failed',
+    'display_session_snapshot_failed',
+    'upload_snapshot_failed'
+)) {
+    Assert-True ($qualifierSource.Contains("'$failureStage'")) (
+        "qualification preserves failure stage $failureStage"
+    )
+}
 Assert-True ($qualifierSource.Contains(
     "System32\tscon.exe"
 )) 'RDP qualification transfers the target session to the console'

@@ -25,6 +25,9 @@ $setupSchema = 'innervision-phase0-windows-setup/v1'
 $qualificationSchema = 'innervision-phase0-windows-qualification/v1'
 $recoveryTimeoutSeconds = 119
 $continuityTimeoutSeconds = 119
+$heartbeatFreshnessSeconds = 45
+$heartbeatFutureToleranceSeconds = 5
+$faultTargetTimeoutSeconds = 119
 $displayRecoveryTimeoutSeconds = 30
 $workerTriggerDelaySeconds = 30
 $workerTriggerDelayIso8601 = 'PT30S'
@@ -74,8 +77,7 @@ $internalFailureDetails = @(
     'stale_firewall_cleanup_failed',
     'stale_firewall_rule_mismatch',
     'target_interactive_session_required',
-    'windows_required',
-    'worker_process_ambiguous'
+    'windows_required'
 )
 
 function Test-OrdinalPathEqual {
@@ -612,100 +614,7 @@ function Get-DisplayRecoveryTaskSnapshot {
     }
 }
 
-function Test-CommandLineLiteral {
-    param(
-        [AllowNull()]
-        [string]$CommandLine,
-        [Parameter(Mandatory = $true)]
-        [string[]]$Values
-    )
-
-    if ([string]::IsNullOrWhiteSpace($CommandLine)) {
-        return $false
-    }
-    $normalized = $CommandLine.Replace('"', '')
-    foreach ($value in $Values) {
-        if (
-            $normalized.IndexOf(
-                $value,
-                [System.StringComparison]::OrdinalIgnoreCase
-            ) -lt 0
-        ) {
-            return $false
-        }
-    }
-    return $true
-}
-
-function Test-ProcessRole {
-    param(
-        [Parameter(Mandatory = $true)]
-        [object]$Process,
-        [Parameter(Mandatory = $true)]
-        [ValidateSet('Worker', 'Synth', 'Desktop')]
-        [string]$Role,
-        [Parameter(Mandatory = $true)]
-        [object]$Setup
-    )
-
-    $executablePath = [string]$Process.ExecutablePath
-    $commandLine = [string]$Process.CommandLine
-    $currentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
-    if ([int]$Process.SessionId -ne $currentSessionId) {
-        return $false
-    }
-    if ($Role -eq 'Worker') {
-        return (
-            (Test-OrdinalPathEqual `
-                -Left $executablePath `
-                -Right $Setup.venv_python) -and
-            (Test-CommandLineLiteral -CommandLine $commandLine -Values @(
-                '-m',
-                'analyzer.cli',
-                'worker',
-                'run',
-                '--catalog-root',
-                $Setup.catalog_root,
-                '--output-root',
-                $Setup.output_root,
-                '--manifest',
-                (Join-Path $Setup.catalog_root 'manifest.json'),
-                '--stop-marker',
-                (Join-Path $Setup.output_root 'STOP'),
-                '--electron-executable',
-                $Setup.electron_executable,
-                '--desktop-executable',
-                $Setup.desktop_executable,
-                '--target-environment',
-                $Setup.target_environment,
-                '--playback-mode',
-                'deterministic',
-                '--random-seed',
-                '1',
-                '--recent-history-count',
-                '12'
-            ))
-        )
-    }
-    if ($Role -eq 'Synth') {
-        return (
-            (Test-OrdinalPathEqual `
-                -Left $executablePath `
-                -Right $Setup.electron_executable) -and
-            (Test-CommandLineLiteral -CommandLine $commandLine -Values @(
-                '--synth-worker',
-                '--auto-run',
-                $Setup.catalog_root + '\',
-                $Setup.output_root + '\runs\'
-            ))
-        )
-    }
-    return Test-OrdinalPathEqual `
-        -Left $executablePath `
-        -Right $Setup.desktop_executable
-}
-
-function Get-RoleProcesses {
+function Get-ExpectedRoleExecutable {
     param(
         [Parameter(Mandatory = $true)]
         [ValidateSet('Worker', 'Synth', 'Desktop')]
@@ -714,15 +623,48 @@ function Get-RoleProcesses {
         [object]$Setup
     )
 
-    $matches = @()
-    foreach ($process in @(
-        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
-    )) {
-        if (Test-ProcessRole -Process $process -Role $Role -Setup $Setup) {
-            $matches += $process
-        }
+    $executable = switch ($Role) {
+        'Worker' { [string]$Setup.venv_python }
+        'Synth' { [string]$Setup.electron_executable }
+        'Desktop' { [string]$Setup.desktop_executable }
     }
-    return @($matches)
+    return [string]$executable
+}
+
+function Get-ExactPathProcess {
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$ProcessId,
+        [Parameter(Mandatory = $true)]
+        [string]$ExpectedExecutable,
+        [Parameter(Mandatory = $true)]
+        [int]$SessionId
+    )
+
+    if ($ProcessId -le 0 -or [string]::IsNullOrWhiteSpace($ExpectedExecutable)) {
+        return $null
+    }
+    $processes = @(Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)
+    if ($processes.Count -ne 1) {
+        return $null
+    }
+    $process = $processes[0]
+    try {
+        $executablePath = [string]$process.Path
+        $processSessionId = [int]$process.SessionId
+    } catch {
+        return $null
+    }
+    if (
+        [string]::IsNullOrWhiteSpace($executablePath) -or
+        $processSessionId -ne $SessionId -or
+        -not (Test-OrdinalPathEqual `
+            -Left $executablePath `
+            -Right $ExpectedExecutable)
+    ) {
+        return $null
+    }
+    return $process
 }
 
 function Get-ExactRoleProcess {
@@ -736,29 +678,96 @@ function Get-ExactRoleProcess {
         [object]$Setup
     )
 
-    $process = Get-CimInstance `
-        -ClassName Win32_Process `
-        -Filter "ProcessId = $ProcessId" `
-        -ErrorAction SilentlyContinue
-    if (
-        $null -eq $process -or
-        -not (Test-ProcessRole -Process $process -Role $Role -Setup $Setup)
-    ) {
+    $expectedExecutable = Get-ExpectedRoleExecutable -Role $Role -Setup $Setup
+    return Get-ExactPathProcess `
+        -ProcessId $ProcessId `
+        -ExpectedExecutable $expectedExecutable `
+        -SessionId ([System.Diagnostics.Process]::GetCurrentProcess().SessionId)
+}
+
+function Get-HeartbeatProcessId {
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Heartbeat,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Worker', 'Synth', 'Desktop')]
+        [string]$Role
+    )
+
+    $propertyName = switch ($Role) {
+        'Worker' { 'worker_process_id' }
+        'Synth' { 'synth_process_id' }
+        'Desktop' { 'desktop_process_id' }
+    }
+    $candidate = Get-OptionalProperty -Object $Heartbeat -Name $propertyName
+    if (-not (Test-PositiveProcessId -Value $candidate)) {
         return $null
     }
-    return $process
+    return [int]$candidate
+}
+
+function Get-HeartbeatRoleProcess {
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Heartbeat,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Worker', 'Synth', 'Desktop')]
+        [string]$Role,
+        [Parameter(Mandatory = $true)]
+        [object]$Setup
+    )
+
+    if (-not (Test-HeartbeatRecord -Record $Heartbeat)) {
+        return $null
+    }
+    if ($Role -eq 'Synth') {
+        if (
+            (Get-OptionalProperty -Object $Heartbeat -Name 'synth_alive') -ne $true
+        ) {
+            return $null
+        }
+    } elseif ($Role -eq 'Desktop') {
+        if (
+            (Get-OptionalProperty -Object $Heartbeat -Name 'desktop_alive') -ne $true
+        ) {
+            return $null
+        }
+    }
+    $processId = Get-HeartbeatProcessId -Heartbeat $Heartbeat -Role $Role
+    if ($null -eq $processId) {
+        return $null
+    }
+    return Get-ExactRoleProcess `
+        -ProcessId $processId `
+        -Role $Role `
+        -Setup $Setup
 }
 
 function Get-ProcessSnapshot {
     param([Parameter(Mandatory = $true)][object]$Setup)
 
-    $snapshot = [ordered]@{}
+    $snapshot = [ordered]@{
+        worker = @()
+        synth = @()
+        desktop = @()
+    }
+    $heartbeat = Get-LatestValidHeartbeat -Path (
+        Join-Path $Setup.output_root 'heartbeat.jsonl'
+    )
+    if (
+        $null -eq $heartbeat -or
+        -not (Test-HeartbeatFresh -Heartbeat $heartbeat)
+    ) {
+        return $snapshot
+    }
     foreach ($role in @('Worker', 'Synth', 'Desktop')) {
-        $snapshot[$role.ToLowerInvariant()] = @(
-            Get-RoleProcesses -Role $role -Setup $Setup |
-                ForEach-Object { [int]$_.ProcessId } |
-                Sort-Object -Unique
-        )
+        $process = Get-HeartbeatRoleProcess `
+            -Heartbeat $heartbeat `
+            -Role $role `
+            -Setup $Setup
+        if ($null -ne $process) {
+            $snapshot[$role.ToLowerInvariant()] = @([int]$process.Id)
+        }
     }
     return $snapshot
 }
@@ -791,22 +800,6 @@ function ConvertFrom-JsonLine {
     }
 }
 
-function Get-LatestJsonRecord {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        return $null
-    }
-    $lines = @(Get-Content -LiteralPath $Path -Tail 256 -Encoding UTF8)
-    for ($index = $lines.Count - 1; $index -ge 0; $index -= 1) {
-        $record = ConvertFrom-JsonLine -Line $lines[$index]
-        if ($null -ne $record) {
-            return $record
-        }
-    }
-    return $null
-}
-
 function Get-RecordTimestampUtc {
     param([AllowNull()][object]$Record)
 
@@ -827,6 +820,106 @@ function Get-RecordTimestampUtc {
     } catch {
         return $null
     }
+}
+
+function Test-PositiveProcessId {
+    param([AllowNull()][object]$Value)
+
+    return (
+        ($Value -is [int] -or $Value -is [long]) -and
+        [int64]$Value -gt 0 -and
+        [int64]$Value -le [int]::MaxValue
+    )
+}
+
+function Test-HeartbeatRecord {
+    param([AllowNull()][object]$Record)
+
+    if ($null -eq $Record -or $null -eq (Get-RecordTimestampUtc -Record $Record)) {
+        return $false
+    }
+    $phaseProperty = $Record.PSObject.Properties['phase']
+    if (
+        $null -eq $phaseProperty -or
+        $phaseProperty.Value -isnot [string] -or
+        [string]::IsNullOrWhiteSpace([string]$phaseProperty.Value)
+    ) {
+        return $false
+    }
+    $workerProperty = $Record.PSObject.Properties['worker_process_id']
+    if (
+        $null -eq $workerProperty -or
+        -not (Test-PositiveProcessId -Value $workerProperty.Value)
+    ) {
+        return $false
+    }
+    foreach ($propertyName in @('synth_process_id', 'desktop_process_id')) {
+        $property = $Record.PSObject.Properties[$propertyName]
+        if (
+            $null -eq $property -or
+            (
+                $null -ne $property.Value -and
+                -not (Test-PositiveProcessId -Value $property.Value)
+            )
+        ) {
+            return $false
+        }
+    }
+    foreach ($propertyName in @('synth_alive', 'desktop_alive')) {
+        $property = $Record.PSObject.Properties[$propertyName]
+        if ($null -eq $property -or $property.Value -isnot [bool]) {
+            return $false
+        }
+    }
+    $synthProcessId = Get-OptionalProperty `
+        -Object $Record `
+        -Name 'synth_process_id'
+    if (
+        (Get-OptionalProperty -Object $Record -Name 'synth_alive') -eq $true -and
+        -not (Test-PositiveProcessId -Value $synthProcessId)
+    ) {
+        return $false
+    }
+    $desktopProcessId = Get-OptionalProperty `
+        -Object $Record `
+        -Name 'desktop_process_id'
+    if (
+        (Get-OptionalProperty -Object $Record -Name 'desktop_alive') -eq $true -and
+        -not (Test-PositiveProcessId -Value $desktopProcessId)
+    ) {
+        return $false
+    }
+    return $true
+}
+
+function Get-LatestValidHeartbeat {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    $lines = @(Get-Content -LiteralPath $Path -Tail 256 -Encoding UTF8)
+    for ($index = $lines.Count - 1; $index -ge 0; $index -= 1) {
+        $record = ConvertFrom-JsonLine -Line $lines[$index]
+        if ($null -ne $record -and (Test-HeartbeatRecord -Record $record)) {
+            return $record
+        }
+    }
+    return $null
+}
+
+function Test-HeartbeatFresh {
+    param([Parameter(Mandatory = $true)][object]$Heartbeat)
+
+    if (-not (Test-HeartbeatRecord -Record $Heartbeat)) {
+        return $false
+    }
+    $timestamp = Get-RecordTimestampUtc -Record $Heartbeat
+    $now = [DateTime]::UtcNow
+    return (
+        $timestamp -ge $now.AddSeconds(-$heartbeatFreshnessSeconds) -and
+        $timestamp -le $now.AddSeconds($heartbeatFutureToleranceSeconds)
+    )
 }
 
 function Get-FileCursor {
@@ -910,6 +1003,15 @@ public static class InnervisionQualificationDisplay {
     private static extern bool CloseDesktop(IntPtr desktop);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(
+        IntPtr window,
+        out uint processId
+    );
+
+    [DllImport("user32.dll")]
     private static extern uint GetDpiForSystem();
 
     [DllImport("kernel32.dll")]
@@ -921,6 +1023,15 @@ public static class InnervisionQualificationDisplay {
     public static uint Dpi() { return GetDpiForSystem(); }
     public static uint ActiveConsoleSessionId() {
         return WTSGetActiveConsoleSessionId();
+    }
+    public static uint ShellProcessId() {
+        IntPtr shellWindow = GetShellWindow();
+        if (shellWindow == IntPtr.Zero) {
+            return 0;
+        }
+        uint processId;
+        GetWindowThreadProcessId(shellWindow, out processId);
+        return processId;
     }
     public static bool InputDesktopAvailable() {
         const uint DESKTOP_READOBJECTS = 0x0001;
@@ -964,15 +1075,19 @@ function Get-DisplaySessionSnapshot {
     Initialize-DisplayReader
     $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
     $monitorCount = [InnervisionQualificationDisplay]::MonitorCount()
-    $explorerPids = @(
-        Get-CimInstance `
-            -ClassName Win32_Process `
-            -Filter "Name = 'explorer.exe'" `
-            -ErrorAction SilentlyContinue |
-            Where-Object { [int]$_.SessionId -eq $sessionId } |
-            ForEach-Object { [int]$_.ProcessId } |
-            Sort-Object -Unique
+    $explorerPids = @()
+    $shellProcessId = [int64](
+        [InnervisionQualificationDisplay]::ShellProcessId()
     )
+    if ($shellProcessId -gt 0 -and $shellProcessId -le [int]::MaxValue) {
+        $explorerProcess = Get-ExactPathProcess `
+            -ProcessId ([int]$shellProcessId) `
+            -ExpectedExecutable (Join-Path $env:SystemRoot 'explorer.exe') `
+            -SessionId $sessionId
+        if ($null -ne $explorerProcess) {
+            $explorerPids = @([int]$explorerProcess.Id)
+        }
+    }
     return [ordered]@{
         session_id = $sessionId
         session_name = [string]$env:SESSIONNAME
@@ -1263,38 +1378,31 @@ function Wait-ForFaultTarget {
         [object]$Setup
     )
 
-    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    $deadline = [DateTime]::UtcNow.AddSeconds($faultTargetTimeoutSeconds)
     do {
-        if ($Role -eq 'Worker') {
-            $workers = @(Get-RoleProcesses -Role Worker -Setup $Setup)
-            if ($workers.Count -eq 1) {
-                return $workers[0]
-            }
-            if ($workers.Count -gt 1) {
-                throw 'worker_process_ambiguous'
-            }
-        } else {
-            $heartbeat = Get-LatestJsonRecord -Path (
-                Join-Path $Setup.output_root 'heartbeat.jsonl'
-            )
-            if ($null -ne $heartbeat) {
-                $propertyName = if ($Role -eq 'Synth') {
-                    'synth_process_id'
-                } else {
-                    'desktop_process_id'
-                }
-                $candidate = Get-OptionalProperty `
+        $heartbeat = Get-LatestValidHeartbeat -Path (
+            Join-Path $Setup.output_root 'heartbeat.jsonl'
+        )
+        $fresh = (
+            $null -ne $heartbeat -and
+            (Test-HeartbeatFresh -Heartbeat $heartbeat)
+        )
+        $activeSynthAttempt = (
+            $Role -cne 'Synth' -or
+            (
+                $fresh -and
+                [string](Get-OptionalProperty `
                     -Object $heartbeat `
-                    -Name $propertyName
-                if ($candidate -is [int] -or $candidate -is [long]) {
-                    $process = Get-ExactRoleProcess `
-                        -ProcessId ([int]$candidate) `
-                        -Role $Role `
-                        -Setup $Setup
-                    if ($null -ne $process) {
-                        return $process
-                    }
-                }
+                    -Name 'phase') -ceq 'attempt_running'
+            )
+        )
+        if ($fresh -and $activeSynthAttempt) {
+            $process = Get-HeartbeatRoleProcess `
+                -Heartbeat $heartbeat `
+                -Role $Role `
+                -Setup $Setup
+            if ($null -ne $process) {
+                return $process
             }
         }
         Start-Sleep -Milliseconds 500
@@ -1313,11 +1421,37 @@ function Stop-ExactRoleProcess {
         [object]$Setup
     )
 
-    $process = Get-ExactRoleProcess `
-        -ProcessId $ProcessId `
+    $heartbeat = Get-LatestValidHeartbeat -Path (
+        Join-Path $Setup.output_root 'heartbeat.jsonl'
+    )
+    $publishedProcessId = if ($null -ne $heartbeat) {
+        Get-HeartbeatProcessId -Heartbeat $heartbeat -Role $Role
+    } else {
+        $null
+    }
+    $activeSynthAttempt = (
+        $Role -cne 'Synth' -or
+        (
+            $null -ne $heartbeat -and
+            [string](Get-OptionalProperty `
+                -Object $heartbeat `
+                -Name 'phase') -ceq 'attempt_running'
+        )
+    )
+    if (
+        $null -eq $heartbeat -or
+        -not (Test-HeartbeatFresh -Heartbeat $heartbeat) -or
+        -not $activeSynthAttempt -or
+        $null -eq $publishedProcessId -or
+        [int]$publishedProcessId -ne $ProcessId
+    ) {
+        throw 'fault_target_changed'
+    }
+    $process = Get-HeartbeatRoleProcess `
+        -Heartbeat $heartbeat `
         -Role $Role `
         -Setup $Setup
-    if ($null -eq $process) {
+    if ($null -eq $process -or [int]$process.Id -ne $ProcessId) {
         throw 'fault_target_changed'
     }
     Stop-Process -Id $ProcessId -Force -ErrorAction Stop
@@ -1327,7 +1461,18 @@ function Start-QualifiedWorkerTaskIfNeeded {
     param([Parameter(Mandatory = $true)][object]$Setup)
 
     [void](Get-QualifiedTask -Setup $Setup)
-    if (@(Get-RoleProcesses -Role Worker -Setup $Setup).Count -eq 0) {
+    $heartbeat = Get-LatestValidHeartbeat -Path (
+        Join-Path $Setup.output_root 'heartbeat.jsonl'
+    )
+    $workerProcess = if ($null -ne $heartbeat) {
+        Get-HeartbeatRoleProcess `
+            -Heartbeat $heartbeat `
+            -Role Worker `
+            -Setup $Setup
+    } else {
+        $null
+    }
+    if ($null -eq $workerProcess) {
         Start-ScheduledTask -TaskPath '\' -TaskName $Setup.task_name
     }
 }
@@ -1348,56 +1493,48 @@ function Wait-ForCrashRecovery {
     $deadline = $FaultAtUtc.AddSeconds($recoveryTimeoutSeconds)
     $lastTaskStartAttempt = [DateTime]::MinValue
     do {
-        $workers = @(Get-RoleProcesses -Role Worker -Setup $Setup)
-        if ($workers.Count -gt 1) {
-            throw 'worker_process_ambiguous'
+        $heartbeat = Get-LatestValidHeartbeat -Path (
+            Join-Path $Setup.output_root 'heartbeat.jsonl'
+        )
+        $workerProcess = if ($null -ne $heartbeat) {
+            Get-HeartbeatRoleProcess `
+                -Heartbeat $heartbeat `
+                -Role Worker `
+                -Setup $Setup
+        } else {
+            $null
         }
         if (
-            $workers.Count -eq 0 -and
+            $null -eq $workerProcess -and
             ([DateTime]::UtcNow - $lastTaskStartAttempt).TotalSeconds -ge 5
         ) {
             Start-QualifiedWorkerTaskIfNeeded -Setup $Setup
             $lastTaskStartAttempt = [DateTime]::UtcNow
         }
-        $heartbeat = Get-LatestJsonRecord -Path (
-            Join-Path $Setup.output_root 'heartbeat.jsonl'
-        )
         $heartbeatAt = Get-RecordTimestampUtc -Record $heartbeat
         $heartbeatIsNew = (
             $null -ne $heartbeatAt -and
-            $heartbeatAt -gt $FaultAtUtc
+            $heartbeatAt -gt $FaultAtUtc -and
+            (Test-HeartbeatFresh -Heartbeat $heartbeat)
         )
         $recovered = $false
         if ($heartbeatIsNew) {
-            if ($Role -eq 'Worker') {
-                $workers = @(Get-RoleProcesses -Role Worker -Setup $Setup)
-                $recovered = @(
-                    $workers |
-                        Where-Object { [int]$_.ProcessId -ne $KilledProcessId }
-                ).Count -eq 1
-            } else {
-                $idName = if ($Role -eq 'Synth') {
-                    'synth_process_id'
-                } else {
-                    'desktop_process_id'
-                }
-                $aliveName = if ($Role -eq 'Synth') {
-                    'synth_alive'
-                } else {
-                    'desktop_alive'
-                }
-                $newId = Get-OptionalProperty -Object $heartbeat -Name $idName
-                $alive = Get-OptionalProperty -Object $heartbeat -Name $aliveName
-                if (
-                    ($newId -is [int] -or $newId -is [long]) -and
-                    [int]$newId -ne $KilledProcessId -and
-                    $alive -eq $true
-                ) {
-                    $recovered = $null -ne (Get-ExactRoleProcess `
-                        -ProcessId ([int]$newId) `
-                        -Role $Role `
-                        -Setup $Setup)
-                }
+            $newId = Get-HeartbeatProcessId -Heartbeat $heartbeat -Role $Role
+            $activeSynthAttempt = (
+                $Role -cne 'Synth' -or
+                [string](Get-OptionalProperty `
+                    -Object $heartbeat `
+                    -Name 'phase') -ceq 'attempt_running'
+            )
+            if (
+                $null -ne $newId -and
+                [int]$newId -ne $KilledProcessId -and
+                $activeSynthAttempt
+            ) {
+                $recovered = $null -ne (Get-HeartbeatRoleProcess `
+                    -Heartbeat $heartbeat `
+                    -Role $Role `
+                    -Setup $Setup)
             }
         }
         if ($recovered) {
@@ -1492,31 +1629,21 @@ function Wait-ForContinuity {
         $DeadlineUtc
     }
     do {
-        $heartbeat = Get-LatestJsonRecord -Path (
+        $heartbeat = Get-LatestValidHeartbeat -Path (
             Join-Path $Setup.output_root 'heartbeat.jsonl'
         )
         $heartbeatAt = Get-RecordTimestampUtc -Record $heartbeat
         $heartbeatContinued = (
             $null -ne $heartbeatAt -and
-            $heartbeatAt -gt $AfterUtc
+            $heartbeatAt -gt $AfterUtc -and
+            (Test-HeartbeatFresh -Heartbeat $heartbeat)
         )
         $desktopContinued = -not $RequireDesktop
         if ($RequireDesktop -and $heartbeatContinued) {
-            $desktopId = Get-OptionalProperty `
-                -Object $heartbeat `
-                -Name 'desktop_process_id'
-            $desktopAlive = Get-OptionalProperty `
-                -Object $heartbeat `
-                -Name 'desktop_alive'
-            if (
-                ($desktopId -is [int] -or $desktopId -is [long]) -and
-                $desktopAlive -eq $true
-            ) {
-                $desktopContinued = $null -ne (Get-ExactRoleProcess `
-                    -ProcessId ([int]$desktopId) `
-                    -Role Desktop `
-                    -Setup $Setup)
-            }
+            $desktopContinued = $null -ne (Get-HeartbeatRoleProcess `
+                -Heartbeat $heartbeat `
+                -Role Desktop `
+                -Setup $Setup)
         }
         $captureContinued = -not $RequireCapture
         if ($RequireCapture) {
@@ -1934,10 +2061,13 @@ try {
         throw 'deployment_or_qualification_running'
     }
 
-    $failureReason = 'setup_validation_failed'
+    $failureReason = 'setup_record_validation_failed'
     $setup = Get-QualifiedSetup -Root $installRoot
+    $failureReason = 'worker_task_validation_failed'
     [void](Get-QualifiedTask -Setup $setup)
+    $failureReason = 'display_task_validation_failed'
     [void](Get-QualifiedDisplayRecoveryTask -Setup $setup)
+    $failureReason = 'interactive_session_validation_failed'
     Assert-TargetUserSession -Setup $setup
 
     $heartbeatPath = Join-Path $setup.output_root 'heartbeat.jsonl'
@@ -1948,7 +2078,24 @@ try {
         outcomes = Get-FileCursor -Path $outcomesPath
         state = Get-FileCursor -Path $statePath
     }
-    $before = Get-HostSnapshot -Setup $setup
+    $failureReason = 'worker_task_snapshot_failed'
+    $beforeTask = Get-TaskSnapshot -Setup $setup
+    $failureReason = 'display_task_snapshot_failed'
+    $beforeDisplayTask = Get-DisplayRecoveryTaskSnapshot -Setup $setup
+    $failureReason = 'process_snapshot_failed'
+    $beforeProcesses = Get-ProcessSnapshot -Setup $setup
+    $failureReason = 'display_session_snapshot_failed'
+    $beforeDisplaySession = Get-DisplaySessionSnapshot
+    $failureReason = 'upload_snapshot_failed'
+    $beforeFailedUploads = Get-FailedUploadSnapshot
+    $before = [ordered]@{
+        timestamp = [DateTime]::UtcNow.ToString('o')
+        task = $beforeTask
+        display_recovery_task = $beforeDisplayTask
+        pids = $beforeProcesses
+        display_session = $beforeDisplaySession
+        failed_uploads = $beforeFailedUploads
+    }
 
     switch ($Mode) {
         'Snapshot' {
@@ -1958,7 +2105,7 @@ try {
             $role = $Mode.Substring(0, $Mode.Length - 'Crash'.Length)
             $failureReason = 'fault_target_unavailable'
             $target = Wait-ForFaultTarget -Role $role -Setup $setup
-            $targetPid = [int]$target.ProcessId
+            $targetPid = [int]$target.Id
             $faultAtUtc = [DateTime]::UtcNow
             $fault.target_role = $role.ToLowerInvariant()
             $fault.target_pid = $targetPid
@@ -2064,7 +2211,7 @@ try {
             $ruleName = $firewallRulePrefix + $qualificationId
             $ruleCreated = $false
             $fault.target_role = 'desktop_network'
-            $fault.target_pid = [int]$desktopTarget.ProcessId
+            $fault.target_pid = [int]$desktopTarget.Id
             $fault.bounded_seconds = $NetworkOutageSeconds
             try {
                 New-NetFirewallRule `

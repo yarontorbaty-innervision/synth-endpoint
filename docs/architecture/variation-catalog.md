@@ -105,7 +105,7 @@ The worker:
 
 Omit `--max-rotations` for continuous operation. Runtime state streams under `rotator-output/`; a bounded `--max-rotations N` run additionally prints a concise human summary, or one JSON summary with `--json`:
 
-- `heartbeat.jsonl` contains current variant, process IDs, liveness, and deadline;
+- `heartbeat.jsonl` contains the current variant, worker/Synth/Desktop process IDs, liveness, and deadline;
 - `state.jsonl` records preflight, catalog load, rotations, retries, quarantine, retention, restarts, and controlled fatal errors;
 - `outcomes.jsonl` records every attempt result;
 - `cost.jsonl` records validated per-attempt model-usage rollups;

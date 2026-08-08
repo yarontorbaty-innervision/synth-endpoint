@@ -124,7 +124,7 @@ Omit `--max-rotations` for the persistent mode used by Task Scheduler. It emits 
 Worker state lives under the configured output root:
 
 - `state.jsonl` records lifecycle, preflight, selection, retry, quarantine, retention, and controlled fatal events.
-- `heartbeat.jsonl` records current phase, process liveness, attempt deadline, and STOP state.
+- `heartbeat.jsonl` records current phase, the worker/Synth/Desktop process IDs and liveness, attempt deadline, and STOP state. Every record includes the Python worker's current process ID, including idle and cooldown heartbeats.
 - `outcomes.jsonl` records every validated, failed, timed-out, or stopped attempt.
 - `cost.jsonl` stores per-attempt model-usage rollups without credentials.
 - `checkpoint.json` atomically preserves the rotation counter, recent selections, failure counts, and quarantine deadlines across restarts.

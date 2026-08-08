@@ -137,12 +137,98 @@ def test_faults_resolve_only_qualified_setup_task_and_process_contracts() -> Non
     assert "function Get-QualifiedSetup" in SCRIPT
     assert "function Get-ExpectedTaskArguments" in SCRIPT
     assert "function Get-QualifiedTask" in SCRIPT
-    assert "function Test-ProcessRole" in SCRIPT
+    assert "function Get-LatestValidHeartbeat" in SCRIPT
+    assert "function Get-HeartbeatRoleProcess" in SCRIPT
+    assert "function Get-ExactPathProcess" in SCRIPT
     assert "Get-ExactRoleProcess" in SCRIPT
+    assert "Get-Process -Id $ProcessId" in SCRIPT
+    assert "$executablePath = [string]$process.Path" in SCRIPT
+    assert "$processSessionId = [int]$process.SessionId" in SCRIPT
+    assert "[string]::IsNullOrWhiteSpace($executablePath)" in SCRIPT
+    assert "'Worker' { [string]$Setup.venv_python }" in SCRIPT
+    assert "'Synth' { [string]$Setup.electron_executable }" in SCRIPT
+    assert "'Desktop' { [string]$Setup.desktop_executable }" in SCRIPT
     assert "Stop-Process -Id $ProcessId -Force" in SCRIPT
     assert "Stop-ScheduledTask" not in SCRIPT
     assert "taskkill" not in SCRIPT.lower()
+    assert "Get-CimInstance" not in SCRIPT
+    assert "Win32_Process" not in SCRIPT
+    assert "CommandLine" not in SCRIPT
     assert not re.search(r"(?i)Get-Process\s+-(Name|ProcessName)", SCRIPT)
+
+
+def test_process_snapshots_and_faults_use_fresh_worker_heartbeat_pids() -> None:
+    snapshot = SCRIPT[
+        SCRIPT.index("function Get-ProcessSnapshot") :
+        SCRIPT.index("function Get-OptionalProperty")
+    ]
+    assert "Get-LatestValidHeartbeat" in snapshot
+    assert "Test-HeartbeatFresh" in snapshot
+    assert "Get-HeartbeatRoleProcess" in snapshot
+    for role in ("Worker", "Synth", "Desktop"):
+        assert f"'{role}'" in snapshot
+
+    heartbeat_ids = SCRIPT[
+        SCRIPT.index("function Get-HeartbeatProcessId") :
+        SCRIPT.index("function Get-ProcessSnapshot")
+    ]
+    for property_name in (
+        "worker_process_id",
+        "synth_process_id",
+        "desktop_process_id",
+    ):
+        assert f"'{property_name}'" in heartbeat_ids
+
+    target = SCRIPT[
+        SCRIPT.index("function Wait-ForFaultTarget") :
+        SCRIPT.index("function Stop-ExactRoleProcess")
+    ]
+    assert "$faultTargetTimeoutSeconds = 119" in SCRIPT
+    assert "Get-LatestValidHeartbeat" in target
+    assert "Test-HeartbeatFresh" in target
+    assert "'attempt_running'" in target
+    assert "Start-Sleep -Milliseconds 500" in target
+
+    stop = SCRIPT[
+        SCRIPT.index("function Stop-ExactRoleProcess") :
+        SCRIPT.index("function Start-QualifiedWorkerTaskIfNeeded")
+    ]
+    assert stop.index("Get-LatestValidHeartbeat") < stop.index("Stop-Process")
+    assert "Test-HeartbeatFresh" in stop
+    assert "[int]$publishedProcessId -ne $ProcessId" in stop
+    assert "Get-HeartbeatRoleProcess" in stop
+
+
+def test_crash_recovery_requires_post_fault_pid_change_and_exact_role() -> None:
+    recovery = SCRIPT[
+        SCRIPT.index("function Wait-ForCrashRecovery") :
+        SCRIPT.index("function Test-NewDesktopCaptureEvidence")
+    ]
+    assert "$heartbeatAt -gt $FaultAtUtc" in recovery
+    assert "[int]$newId -ne $KilledProcessId" in recovery
+    assert "Get-HeartbeatRoleProcess" in recovery
+    assert "'attempt_running'" in recovery
+    assert "if ($seconds -ge 120)" in recovery
+
+
+def test_pre_snapshot_failure_stages_remain_granular() -> None:
+    pre_snapshot = SCRIPT[
+        SCRIPT.index("$failureReason = 'setup_record_validation_failed'") :
+        SCRIPT.index("switch ($Mode)")
+    ]
+    stages = (
+        "setup_record_validation_failed",
+        "worker_task_validation_failed",
+        "display_task_validation_failed",
+        "interactive_session_validation_failed",
+        "worker_task_snapshot_failed",
+        "display_task_snapshot_failed",
+        "process_snapshot_failed",
+        "display_session_snapshot_failed",
+        "upload_snapshot_failed",
+    )
+    positions = [pre_snapshot.index(f"'{stage}'") for stage in stages]
+    assert positions == sorted(positions)
 
 
 def test_crash_recovery_is_strictly_below_two_minutes_and_runs_in_finally() -> None:

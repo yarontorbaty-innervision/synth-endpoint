@@ -2656,6 +2656,7 @@ class Worker:
             {
                 "timestamp": _format_timestamp(self._now()),
                 "phase": phase,
+                "worker_process_id": os.getpid(),
                 "rotation": rotation,
                 "scenario_id": entry.id if entry is not None else None,
                 "attempt": attempt,

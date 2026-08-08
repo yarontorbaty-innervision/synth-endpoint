@@ -191,7 +191,7 @@ innervision-analyze worker run `
 
 Runtime metadata is stored under `rotator-output/`:
 
-- `heartbeat.jsonl` — phase, liveness, scenario, process IDs, deadline, and STOP state
+- `heartbeat.jsonl` — phase, liveness, scenario, worker/Synth/Desktop process IDs, deadline, and STOP state
 - `state.jsonl` — preflight, catalog load, selection, retry, quarantine, retention, and controlled fatal events
 - `outcomes.jsonl` — one safe terminal record per attempt
 - `cost.jsonl` — validated per-attempt LLM usage and estimated-cost rollups
@@ -288,7 +288,7 @@ $qualify = 'C:\qa\phase0-v3\current\scripts\windows-worker-qualify-launch.ps1'
 & $qualify -Mode AuthExpiry
 ```
 
-The wrapper and harness have no root, task-name, PID, executable, URL, credential-value, password, token, or opaque-argument input. They accept only the same closed mode set and a 1–60 second network duration. Before any fault the harness validates the installed setup schema, exact `C:\qa\phase0-v3\current` paths, qualified Desktop 0.3.5 executable, scheduled-task principal, and complete task action. Task Scheduler can return `user` after registration with `MACHINE\user`, so principal and trigger identities are translated and compared to `setup.json`'s validated `target_user_sid`; task names, paths, action text, trigger shape and delay, logon type, and run level remain exact. Worker and Synth processes must additionally match exact executable and command-line path contracts; Desktop termination uses only the PID published by the worker heartbeat after exact executable/session revalidation.
+The wrapper and harness have no root, task-name, PID, executable, URL, credential-value, password, token, or opaque-argument input. They accept only the same closed mode set and a 1–60 second network duration. Before any fault the harness validates the installed setup schema, exact `C:\qa\phase0-v3\current` paths, qualified Desktop 0.3.5 executable, scheduled-task principal, and complete task action. Task Scheduler can return `user` after registration with `MACHINE\user`, so principal and trigger identities are translated and compared to `setup.json`'s validated `target_user_sid`; task names, paths, action text, trigger shape and delay, logon type, and run level remain exact. A structurally valid heartbeat no more than 45 seconds old is the only source of Worker, Synth, and Desktop PIDs. Each candidate is resolved with exact-PID `Get-Process`, filtered if its path is inaccessible, and accepted only when its executable path matches the role-specific setup path and its session matches the current interactive qualification session. The harness rereads and revalidates that heartbeat immediately before termination; it never enumerates WMI processes or trusts process command lines. Synth targeting waits within a 119-second bound when a cooldown heartbeat correctly publishes a null Synth PID, and accepts only a fresh `attempt_running` heartbeat.
 
 Each mode is bounded and repeatable:
 
