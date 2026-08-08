@@ -423,6 +423,9 @@ Assert-True ($bootstrapSource.Contains(
     '$legacyProcessTreesStopped = Stop-LegacySynthProcesses'
 )) 'bootstrap stops legacy synth process trees before worker cutover'
 Assert-True ($bootstrapSource.Contains(
+    '$canonicalWorkerTreesStopped = Stop-CanonicalWorkerProcesses'
+)) 'bootstrap stops prior canonical worker trees before replacing source'
+Assert-True ($bootstrapSource.Contains(
     'Enable-OldTask -Name $OldTaskName'
 )) 'bootstrap re-enables the legacy task after any cutover failure'
 Assert-True ($bootstrapSource.Contains(
@@ -451,7 +454,7 @@ Assert-True (-not ($bootstrapSource -match (
 ))) 'setup JSON excludes local archive paths'
 
 $rollbackSource = $rollback.Source
-foreach ($name in @('TaskName', 'OldTaskName')) {
+foreach ($name in @('TaskName', 'OldTaskName', 'Root')) {
     Assert-True ($rollback.ParameterNames -contains $name) (
         "rollback parameter $name exists"
     )
@@ -459,6 +462,9 @@ foreach ($name in @('TaskName', 'OldTaskName')) {
 Assert-True ($rollbackSource.Contains(
     'Stop-AndDisableNewTask -Name $TaskName'
 )) 'rollback stops and disables the new worker task'
+Assert-True ($rollbackSource.Contains(
+    'Stop-CanonicalWorkerProcesses -InstallRoot $Root'
+)) 'rollback stops the canonical Python worker process tree'
 Assert-True ($rollbackSource.Contains(
     'Enable-ScheduledTask `'
 )) 'rollback re-enables the retained legacy task'

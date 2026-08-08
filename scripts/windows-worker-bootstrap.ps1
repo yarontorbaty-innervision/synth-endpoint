@@ -785,6 +785,51 @@ function Stop-LegacySynthProcesses {
     return $stopped
 }
 
+function Stop-CanonicalWorkerProcesses {
+    param([Parameter(Mandatory = $true)][string]$InstallRoot)
+
+    $rootText = [System.IO.Path]::GetFullPath($InstallRoot)
+    $stopped = 0
+    $workerProcesses = @(
+        Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.ExecutablePath -and
+                $_.ExecutablePath.StartsWith(
+                    $rootText + '\',
+                    [System.StringComparison]::OrdinalIgnoreCase
+                ) -and
+                $_.CommandLine -and
+                $_.CommandLine.IndexOf(
+                    'analyzer.cli',
+                    [System.StringComparison]::OrdinalIgnoreCase
+                ) -ge 0 -and
+                $_.CommandLine.IndexOf(
+                    'worker',
+                    [System.StringComparison]::OrdinalIgnoreCase
+                ) -ge 0 -and
+                $_.CommandLine.IndexOf(
+                    'run',
+                    [System.StringComparison]::OrdinalIgnoreCase
+                ) -ge 0
+            }
+    )
+    foreach ($workerProcess in $workerProcesses) {
+        & taskkill.exe `
+            '/PID' `
+            ([string]$workerProcess.ProcessId) `
+            '/T' `
+            '/F' `
+            1>$null `
+            2>$null
+        if ($LASTEXITCODE -notin @(0, 128)) {
+            throw 'A canonical worker process tree could not be stopped.'
+        }
+        $stopped += 1
+    }
+    return $stopped
+}
+
 function Register-WorkerTask {
     param(
         [Parameter(Mandatory = $true)]
@@ -964,6 +1009,7 @@ $cutoverStarted = $false
 $currentBackedUp = $false
 $promoted = $false
 $legacyProcessTreesStopped = 0
+$canonicalWorkerTreesStopped = 0
 
 try {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
@@ -1170,6 +1216,8 @@ try {
     $phase = 'atomic promotion'
     $cutoverStarted = $true
     Stop-AndDisableTask -Name $TaskName
+    $canonicalWorkerTreesStopped = Stop-CanonicalWorkerProcesses `
+        -InstallRoot $installRoot
     Stop-AndDisableTask -Name $OldTaskName -Required
     $legacyProcessTreesStopped = Stop-LegacySynthProcesses
     if (Test-Path -LiteralPath $currentPath) {
@@ -1258,6 +1306,7 @@ try {
         old_task_retained = $true
         old_task_enabled = $false
         legacy_process_trees_stopped = $legacyProcessTreesStopped
+        canonical_worker_trees_stopped = $canonicalWorkerTreesStopped
         previous_bundle = if ($currentBackedUp) {
             $backupCurrentPath
         } else {

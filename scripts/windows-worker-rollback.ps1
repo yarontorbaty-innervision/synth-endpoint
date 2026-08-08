@@ -4,7 +4,9 @@ param(
     [string]$TaskName = 'Innervision Synth Worker',
 
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$')]
-    [string]$OldTaskName = 'InnervisionSynth24x7'
+    [string]$OldTaskName = 'InnervisionSynth24x7',
+
+    [string]$Root = 'C:\qa\phase0-v3'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,6 +64,44 @@ function Stop-AndDisableNewTask {
     }
 }
 
+function Stop-CanonicalWorkerProcesses {
+    param([Parameter(Mandatory = $true)][string]$InstallRoot)
+
+    $rootText = [System.IO.Path]::GetFullPath($InstallRoot)
+    $workerProcesses = @(
+        Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.ExecutablePath -and
+                $_.ExecutablePath.StartsWith(
+                    $rootText + '\',
+                    [System.StringComparison]::OrdinalIgnoreCase
+                ) -and
+                $_.CommandLine -and
+                $_.CommandLine.IndexOf(
+                    'analyzer.cli',
+                    [System.StringComparison]::OrdinalIgnoreCase
+                ) -ge 0 -and
+                $_.CommandLine.IndexOf(
+                    'worker',
+                    [System.StringComparison]::OrdinalIgnoreCase
+                ) -ge 0
+            }
+    )
+    foreach ($workerProcess in $workerProcesses) {
+        & taskkill.exe `
+            '/PID' `
+            ([string]$workerProcess.ProcessId) `
+            '/T' `
+            '/F' `
+            1>$null `
+            2>$null
+        if ($LASTEXITCODE -notin @(0, 128)) {
+            throw 'A canonical worker process tree could not be stopped.'
+        }
+    }
+}
+
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'Windows is required.'
 }
@@ -96,6 +136,7 @@ try {
 
     [void](Get-RootTask -Name $OldTaskName -Required)
     Stop-AndDisableNewTask -Name $TaskName
+    Stop-CanonicalWorkerProcesses -InstallRoot $Root
     Enable-ScheduledTask `
         -TaskPath '\' `
         -TaskName $OldTaskName |
