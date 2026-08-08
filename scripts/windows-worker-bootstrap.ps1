@@ -580,7 +580,7 @@ function Assert-Python312 {
         & $FilePath `
             '-I' `
             '-c' `
-            'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' `
+            'import sys; print(sys.version_info[0], sys.version_info[1], sep=chr(46))' `
             2>$null
     )
     if ($LASTEXITCODE -ne 0 -or ($version -join '').Trim() -ne '3.12') {
