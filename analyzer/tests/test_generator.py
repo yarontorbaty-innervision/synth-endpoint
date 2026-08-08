@@ -731,7 +731,7 @@ def test_tabs_only_map_to_reliable_navigation_targets(tmp_path: Path) -> None:
     assert navigation["action-tab"] == "orders"
     assert navigation["declared-tab"] == "orders"
     assert navigation["matched-tab"] == "orders"
-    assert navigation["continue-button"] == "orders"
+    assert "continue-button" not in navigation
 
     ambiguous_workflow = _tab_navigation_workflow()
     ambiguous_workflow["screens"].append(

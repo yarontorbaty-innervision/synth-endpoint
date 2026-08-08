@@ -1657,12 +1657,9 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
                 if normalized:
                     normalized_screens.setdefault(normalized, set()).add(screen_id)
 
-        for index, screen in enumerate(screens):
+        for screen in screens:
             elements = screen.get("elements") or self._default_elements(screen)
             screen_id = _screen_id(screen)
-            next_screen_id = (
-                _screen_id(screens[index + 1]) if index + 1 < len(screens) else ""
-            )
             menu_index = 0
             for element_index, element in enumerate(elements):
                 element_type = self._map_type(_element_type(element))
@@ -1700,8 +1697,6 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
                     screen_navigation[element_id] = navigable_screen_ids[
                         menu_index % len(navigable_screen_ids)
                     ]
-                elif element_type == "button" and next_screen_id:
-                    screen_navigation[element_id] = next_screen_id
                 if element_type == "menu_item":
                     menu_index += 1
         return nav
