@@ -787,6 +787,16 @@ function Assert-OwnedTemporaryTask {
         [string]$Arguments
     )
 
+    $effectiveTriggers = @(
+        $Task.Triggers |
+            Where-Object {
+                $null -ne $_ -and
+                $null -ne $_.CimClass -and
+                -not [string]::IsNullOrWhiteSpace(
+                    [string]$_.CimClass.CimClassName
+                )
+            }
+    )
     if (
         $Task.TaskPath -cne '\' -or
         $Task.TaskName -cne $TaskName -or
@@ -796,7 +806,7 @@ function Assert-OwnedTemporaryTask {
             -ExpectedSid $Setup.target_user_sid) -or
         [string]$Task.Principal.LogonType -cne 'Interactive' -or
         [string]$Task.Principal.RunLevel -cne 'Highest' -or
-        @($Task.Triggers).Count -ne 0
+        $effectiveTriggers.Count -ne 0
     ) {
         throw 'temporary_task_contract_mismatch'
     }
