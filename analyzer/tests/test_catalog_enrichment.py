@@ -16,8 +16,10 @@ from analyzer.catalog_enrichment import (
     EnrichmentConfig,
     EnrichmentError,
     EnrichmentNetworkError,
+    EnrichmentSlot,
     GeminiUsage,
     StructuredGeneration,
+    _fallback_value,
     apply_enrichment_replacements,
     assert_safe_visible_content,
     detect_enrichment_slots,
@@ -375,6 +377,38 @@ def test_deterministic_fallback_is_safe_and_repeatable() -> None:
     assert_safe_visible_content(first_workflow)
     visible = " ".join(iter_user_visible_strings(first_workflow)).lower()
     assert ".internal" in visible
+
+
+def test_fallback_hint_matching_uses_word_boundaries() -> None:
+    description = EnrichmentSlot(
+        slot_id="description",
+        path=("screens", 0, "description"),
+        kind="element_value",
+        current="x",
+        hint="description",
+    )
+    coordinator = EnrichmentSlot(
+        slot_id="coordinator",
+        path=("screens", 0, "elements", 0, "value"),
+        kind="element_value",
+        current="x",
+        hint="coordinator",
+    )
+    hourly = EnrichmentSlot(
+        slot_id="hourly",
+        path=("screens", 0, "elements", 1, "value"),
+        kind="element_value",
+        current="x",
+        hint="hourly",
+    )
+
+    description_value = _fallback_value(description, seed=11, known_brands=())
+    coordinator_value = _fallback_value(coordinator, seed=11, known_brands=())
+    hourly_value = _fallback_value(hourly, seed=11, known_brands=())
+
+    assert not description_value.startswith("2031-")
+    assert not coordinator_value.startswith("PO-")
+    assert not hourly_value.startswith("https://")
 
 
 def test_fallback_rewrites_forbidden_source_content() -> None:

@@ -991,6 +991,12 @@ def _numeric_token(slot: EnrichmentSlot, seed: int, digits: int = 5) -> int:
     return lower + _stable_index(slot, seed, "number", width)
 
 
+def _hint_has_token(hint: str, *tokens: str) -> bool:
+    """Match whole hint tokens so 'date' does not hit 'description'."""
+
+    return any(re.search(rf"\b{re.escape(token)}\b", hint) for token in tokens)
+
+
 def _fallback_value(
     slot: EnrichmentSlot,
     seed: int,
@@ -1032,9 +1038,9 @@ def _fallback_value(
         start = _stable_index(slot, seed, "option-set", len(_OPTION_VALUES))
         return _OPTION_VALUES[(start + option_index) % len(_OPTION_VALUES)]
 
-    if "password" in hint:
+    if _hint_has_token(hint, "password"):
         return f"Cedar!{_numeric_token(slot, seed, 4)}"
-    if "email" in hint or "contact" in hint or "owner" in hint:
+    if _hint_has_token(hint, "email", "contact", "owner"):
         person = _pick(_PEOPLE, slot, seed, "person").lower().replace(" ", ".")
         domain = _pick(
             ("alderridge", "blueheron", "cedarvale", "copperfinch", "graniteharbor"),
@@ -1043,7 +1049,7 @@ def _fallback_value(
             "domain",
         )
         return f"{person}@{domain}.internal"
-    if "url" in hint or "website" in hint:
+    if _hint_has_token(hint, "url", "website"):
         domain = _pick(
             ("accounts", "operations", "procurement", "records", "service"),
             slot,
@@ -1051,29 +1057,29 @@ def _fallback_value(
             "url",
         )
         return f"https://portal.{domain}.internal"
-    if "address" in hint or "location" in hint:
+    if _hint_has_token(hint, "address", "location"):
         return _pick(_ADDRESSES, slot, seed, "address")
-    if "invoice" in hint:
+    if _hint_has_token(hint, "invoice"):
         return f"INV-2031-{_numeric_token(slot, seed, 5)}"
-    if "order" in hint or "purchase" in hint:
+    if _hint_has_token(hint, "order", "purchase"):
         return f"PO-31-{_numeric_token(slot, seed, 5)}"
-    if "product" in hint or "item" in hint:
+    if _hint_has_token(hint, "product", "item"):
         return _pick(_PRODUCTS, slot, seed, "product")
-    if "person" in hint or "contact name" in hint or hint.endswith(" name"):
+    if _hint_has_token(hint, "person") or "contact name" in hint or hint.endswith(" name"):
         return _pick(_PEOPLE, slot, seed, "person")
-    if any(word in hint for word in ("company", "organization", "supplier", "vendor")):
+    if _hint_has_token(hint, "company", "organization", "supplier", "vendor"):
         return _pick(_COMPANIES, slot, seed, "company")
-    if "date" in hint:
+    if _hint_has_token(hint, "date"):
         month = 1 + _stable_index(slot, seed, "month", 12)
         day = 10 + _stable_index(slot, seed, "day", 19)
         return f"2031-{month:02}-{day:02}"
-    if "time" in hint:
+    if _hint_has_token(hint, "time"):
         hour = 8 + _stable_index(slot, seed, "hour", 9)
         minute = (0, 15, 30, 45)[_stable_index(slot, seed, "minute", 4)]
         return f"{hour:02}:{minute:02}"
-    if any(word in hint for word in ("quantity", "amount", "number of")):
+    if _hint_has_token(hint, "quantity", "amount") or "number of" in hint:
         return str(1 + _stable_index(slot, seed, "quantity", 250))
-    if any(word in hint for word in ("reference", "code", "account")):
+    if _hint_has_token(hint, "reference", "code", "account"):
         return f"REF-{_numeric_token(slot, seed, 6)}"
     if slot.kind in {"element_value", "action_value"}:
         return _pick(_TEXT_VALUES, slot, seed, "value")
@@ -1546,6 +1552,14 @@ class CatalogEnricher:
         )
         self.total_slots += len(slots)
         if slot_limit_hit:
+            if primary:
+                limited_batches = [
+                    primary[index : index + self.config.batch_size]
+                    for index in range(0, len(primary), self.config.batch_size)
+                ]
+            else:
+                limited_batches = [[]]
+            batch_count = len(limited_batches)
             enriched = apply_enrichment_replacements(
                 workflow,
                 slots,
@@ -1558,12 +1572,12 @@ class CatalogEnricher:
                 enrichment_sha256=_workflow_enrichment_hash(enriched, slots),
                 slots=len(slots),
                 primary_slots=len(primary),
-                batches=1,
+                batches=batch_count,
                 cache_hits=0,
                 calls=0,
                 tokens=GeminiUsage(),
                 cost_usd=0.0,
-                fallback_batches=1,
+                fallback_batches=batch_count,
                 model_success_batches=0,
                 budget_exhausted=False,
             )

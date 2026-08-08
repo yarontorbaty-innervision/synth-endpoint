@@ -1048,6 +1048,12 @@ def _install_staged_catalog(
         temporary_manifest = output_dir / f".manifest-{token}.json"
         shutil.copy2(staging_dir / "manifest.json", temporary_manifest)
         os.replace(temporary_manifest, output_dir / "manifest.json")
+        # Drop a prior enrichment ledger when this publish did not include one,
+        # so disabled/unenriched installs do not keep stale usage accounting.
+        if "enrichment-usage.jsonl" not in targets:
+            stale_usage = output_dir / "enrichment-usage.jsonl"
+            if stale_usage.exists() or stale_usage.is_symlink():
+                remove_path(stale_usage)
     except Exception:
         for target in reversed(installed):
             if target.exists():
