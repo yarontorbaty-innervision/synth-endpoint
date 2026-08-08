@@ -132,7 +132,7 @@ innervision-analyze catalog build `
   -TargetEnvironment stage
 ```
 
-The launcher validates its catalog, manifest, output, STOP, Electron, Desktop, and analyzer paths before invoking the CLI. It resolves an installed `innervision-analyze` executable by default; source deployments pass `-PythonExecutable` and `-AnalyzerSourceRoot` together to run `python -m analyzer.cli worker run`. The worker then fails closed before reading the catalog manifest or starting a rotation. Required viability gates cover free disk on the output volume, an interactive primary display, and the configured Desktop executable. Optional target-auth and verified-model probes are enabled only by their corresponding non-secret options. A successful gate appends `preflight_passed` to `state.jsonl`; failures become controlled `ClickException` reasons without exposing probe response bodies or exception text.
+The launcher validates its catalog, manifest, output, STOP, Electron, Desktop, analyzer, and launcher-record paths before invoking the CLI. It resolves an installed `innervision-analyze` executable by default; source deployments pass `-PythonExecutable` and `-AnalyzerSourceRoot` together to run `python -m analyzer.cli worker run`. These values are snapshotted once: invalid pre-launch configuration terminates the launcher, while a Python exit with STOP absent appends a fsynced non-secret `launcher.jsonl` record and relaunches the same snapshot after STOP-interruptible exponential backoff of 5 seconds through a 60-second cap. The worker then fails closed before reading the catalog manifest or starting a rotation. Required viability gates cover free disk on the output volume, an interactive primary display, and the configured Desktop executable. Optional target-auth and verified-model probes are enabled only by their corresponding non-secret options. A successful gate appends `preflight_passed` to `state.jsonl`; failures become controlled `ClickException` reasons without exposing probe response bodies or exception text.
 
 Important runtime options and defaults are:
 
@@ -176,7 +176,7 @@ The target credential is sent only as `Authorization: Bearer ...`; the Gemini cr
 
 After the gates pass, the worker validates the manifest and source hashes, restores its crash-safe checkpoint, avoids recently used variants, supervises and tears down the Electron/orchestrator process tree, retries bounded failures, quarantines repeatedly failing scenarios, and keeps Innervision Desktop healthy. Completion deadlines derive from each catalog duration estimate and remain capped by `--max-completion-seconds`.
 
-Omit `--max-rotations` for the persistent Task Scheduler mode. It streams lifecycle and results to JSONL until the STOP marker appears. Use a bounded smoke test during deployment to get a concise human or JSON terminal summary:
+Omit `--max-rotations` for the persistent Task Scheduler mode. The Python process streams lifecycle and results to JSONL until STOP; the canonical launcher stays resident across unexpected Python exits and itself exits cleanly when STOP appears. Use a bounded smoke test during deployment to get a concise human or JSON terminal summary:
 
 ```powershell
 innervision-analyze worker run `
@@ -195,6 +195,7 @@ Runtime metadata is stored under `rotator-output/`:
 - `state.jsonl` — preflight, catalog load, selection, retry, quarantine, retention, and controlled fatal events
 - `outcomes.jsonl` — one safe terminal record per attempt
 - `cost.jsonl` — validated per-attempt LLM usage and estimated-cost rollups
+- `launcher.jsonl` — versioned timestamp, Python exit code, restart count, and bounded backoff only
 - `checkpoint.json` — atomic rotation, recent-selection, failure-count, and quarantine state
 - `runs/` — age/size-bounded per-attempt logs and orchestrator artifacts
 - `STOP` — default operator-created marker for a graceful stop
@@ -210,7 +211,7 @@ Register the worker from the intended logged-in account. The registration script
   -TargetEnvironment stage
 ```
 
-The resulting current-user task has an `At log on` trigger, the ScheduledTasks `Interactive` logon type (`TASK_LOGON_INTERACTIVE_TOKEN`), limited run level, restart-on-failure, and no execution time limit. It has no password, credential, or opaque argument parameter. Required credentials must be provisioned in the user's inherited environment before logon; they are never stored in the task action. A Windows service or Azure Run Command runs in Session 0 and cannot truthfully drive the interactive desktop.
+The resulting current-user task has an `At log on` trigger, the ScheduledTasks `Interactive` logon type (`TASK_LOGON_INTERACTIVE_TOKEN`), limited run level, `IgnoreNew` multiple-instance behavior, restart-on-failure, and no execution time limit. The launcher is the inner Python recovery layer; Task Scheduler remains the outer recovery layer if PowerShell itself exits. Python's crash-released `.worker.lock` prevents a second worker from running. The task has no password, credential, or opaque argument parameter. Required credentials must be provisioned in the user's inherited environment before logon; they are never stored in the task action. A Windows service or Azure Run Command runs in Session 0 and cannot truthfully drive the interactive desktop.
 
 ### Azure Custom Script Extension cutover
 
@@ -256,7 +257,7 @@ C:\qa\phase0-v3\
   setup.json
 ```
 
-`source`, `catalog`, `venv`, and `scripts` are promoted together by one same-volume directory rename. The output root is stable across releases. Before promotion, the script verifies that `output\STOP` is absent. It then stops and disables—but does not delete—`InnervisionSynth24x7`, promotes the bundle, repeats import and catalog validation from the promoted paths, and registers `Innervision Display Recovery` for the target user's interactive token. That at-logon task runs the exact action `%SystemRoot%\System32\DisplaySwitch.exe /external`. After running and verifying display recovery, bootstrap registers `Innervision Synth Worker` for the same user with a 30-second at-logon trigger delay (`PT30S`) and waits the same 30 seconds before its immediate cutover start. The delay lets display selection settle before the worker's fail-closed GUI preflight. The worker action pins deterministic playback, contains no secret, runs without a duration limit, and restarts after failures at one-minute intervals. Because an interactive token must already exist, inability to run display recovery or reach the worker task's running state is a failed deployment, not a deferred Session 0 launch.
+`source`, `catalog`, `venv`, and `scripts` are promoted together by one same-volume directory rename. The output root is stable across releases. Before promotion, the script verifies that `output\STOP` is absent. It then stops and disables—but does not delete—`InnervisionSynth24x7`, promotes the bundle, repeats import and catalog validation from the promoted paths, and registers `Innervision Display Recovery` for the target user's interactive token. That at-logon task runs the exact action `%SystemRoot%\System32\DisplaySwitch.exe /external`. After running and verifying display recovery, bootstrap registers `Innervision Synth Worker` for the same user with a 30-second at-logon trigger delay (`PT30S`) and waits the same 30 seconds before its immediate cutover start. The delay lets display selection settle before the worker's fail-closed GUI preflight. The worker action pins deterministic playback, contains no secret, runs without a duration limit, uses the canonical launcher's 5-to-60-second inner Python recovery loop, and retains one-minute Task Scheduler recovery for launcher failure. Because an interactive token must already exist, inability to run display recovery or reach the worker task's running state is a failed deployment, not a deferred Session 0 launch.
 
 `setup.json` is written atomically and contains only non-secret deployment metadata, including `display_recovery_task_name` and `worker_trigger_delay_seconds`; the bootstrap also emits the same record as compact JSON on standard output for extension status collection. It does not record archive download locations, an argv transcript, process environment values, or extension settings. Any failure after cutover begins stops and disables the new worker, restores the prior `current` bundle if one existed, and re-enables and starts the retained legacy task. The display-recovery task remains registered because it also protects legacy playback after reboot.
 
@@ -293,7 +294,7 @@ The wrapper and harness have no root, task-name, PID, executable, URL, credentia
 Each mode is bounded and repeatable:
 
 - `Snapshot` records state without injecting a fault.
-- `WorkerCrash`, `SynthCrash`, and `DesktopCrash` terminate one exact PID and require a new exact-role process plus a post-fault heartbeat in less than 120 seconds. Worker task restart is attempted from the already-validated task definition.
+- `WorkerCrash`, `SynthCrash`, and `DesktopCrash` terminate one exact PID and require a new exact-role process plus a post-fault heartbeat in less than 120 seconds. `WorkerCrash` never starts or restarts the scheduled task; it specifically qualifies recovery by the still-running canonical launcher.
 - `RdpDisconnect` must run elevated in the qaadmin RDP session. It invokes `tscon <session-id> /dest:console`, verifies that the same still-live session owns the active console, starts the exact retained display-recovery task, and then requires the production GUI probe, input desktop, Explorer, one active monitor, and exact 1920×1080 dimensions. Only heartbeat, exact Desktop-process, and capture artifacts newer than that preflight count toward continuity, all within the original 119-second bound. No session is logged off.
 - `NetworkOutage` creates one temporary persistent-policy outbound block for only the qualified Desktop executable, verifies that it reached ActiveStore, waits at most 60 seconds, and removes it from both effective and persistent policy in `finally`.
 - `DiskPressure` creates only 4 KiB under a unique `qualification-tmp` tree, invokes `analyzer.worker.prune_output_retention` with a 1 KiB limit, and removes the tree in `finally`. It never consumes free space to simulate a full drive.

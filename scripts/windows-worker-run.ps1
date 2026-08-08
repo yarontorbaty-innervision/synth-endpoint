@@ -32,6 +32,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+$launcherRecordSchema = 'innervision-phase0-windows-launcher/v1'
+$initialRestartBackoffSeconds = 5
+$maximumRestartBackoffSeconds = 60
+$restartPollMilliseconds = 250
+
 function Resolve-RequiredDirectory {
     param(
         [string]$Path,
@@ -201,6 +206,104 @@ function Test-FiniteUnitInterval {
     )
 }
 
+function Test-StopRequested {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    return (Test-Path -LiteralPath $Path)
+}
+
+function Assert-LauncherRecordPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (Test-Path -LiteralPath $Path) {
+        $item = Get-Item -LiteralPath $Path -Force
+        if (
+            $item.PSIsContainer -or
+            ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+        ) {
+            throw 'Launcher record path must be a regular file.'
+        }
+    }
+    return [System.IO.Path]::GetFullPath($Path)
+}
+
+function Write-LauncherRestartRecord {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [Parameter(Mandatory = $true)]
+        [int]$ExitCode,
+        [Parameter(Mandatory = $true)]
+        [int]$RestartCount,
+        [Parameter(Mandatory = $true)]
+        [int]$BackoffSeconds
+    )
+
+    [void](Assert-LauncherRecordPath -Path $Path)
+    $record = [ordered]@{
+        schema = $launcherRecordSchema
+        timestamp = [DateTime]::UtcNow.ToString('o')
+        event = 'worker_restart_scheduled'
+        exit_code = $ExitCode
+        restart_count = $RestartCount
+        backoff_seconds = $BackoffSeconds
+    }
+    $line = $record | ConvertTo-Json -Depth 3 -Compress
+    $stream = $null
+    $writer = $null
+    try {
+        $stream = New-Object System.IO.FileStream(
+            $Path,
+            [System.IO.FileMode]::Append,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::Read
+        )
+        $writer = New-Object System.IO.StreamWriter(
+            $stream,
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+        $writer.WriteLine($line)
+        $writer.Flush()
+        $stream.Flush($true)
+    } finally {
+        if ($null -ne $writer) {
+            $writer.Dispose()
+        } elseif ($null -ne $stream) {
+            $stream.Dispose()
+        }
+    }
+}
+
+function Wait-RestartBackoff {
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateRange(1, 60)]
+        [int]$Seconds,
+        [Parameter(Mandatory = $true)]
+        [string]$StopPath
+    )
+
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        while ($stopwatch.Elapsed.TotalSeconds -lt $Seconds) {
+            if (Test-StopRequested -Path $StopPath) {
+                return $false
+            }
+            $remainingMilliseconds = [Math]::Ceiling(
+                ($Seconds - $stopwatch.Elapsed.TotalSeconds) * 1000
+            )
+            $sleepMilliseconds = [Math]::Min(
+                $restartPollMilliseconds,
+                [Math]::Max(1, [int]$remainingMilliseconds)
+            )
+            Start-Sleep -Milliseconds $sleepMilliseconds
+        }
+        return -not (Test-StopRequested -Path $StopPath)
+    } finally {
+        $stopwatch.Stop()
+    }
+}
+
 if (-not (Test-FiniteUnitInterval -Value $VerifySampleRate)) {
     throw '-VerifySampleRate must be finite and between zero and one.'
 }
@@ -301,6 +404,9 @@ $stopParent = Split-Path -Parent $resolvedStopMarker
 if (-not (Test-Path -LiteralPath $stopParent -PathType Container)) {
     throw 'STOP marker parent directory does not exist.'
 }
+$launcherRecordPath = Assert-LauncherRecordPath -Path (
+    Join-Path $resolvedOutputRoot 'launcher.jsonl'
+)
 
 $resolvedElectronExecutable = Resolve-RequiredFile `
     -Path $ElectronExecutable `
@@ -365,19 +471,58 @@ if (-not [string]::IsNullOrWhiteSpace($TargetAuthUrl)) {
     )
 }
 
-# Deliberately do not print or persist the command line. The child inherits
-# credentials from this process environment; no credential value is in argv.
-$exitCode = 1
-Push-Location -LiteralPath $workingDirectory
+# Everything above this point is validated once. Every restart reuses this
+# command snapshot; argv and inherited credential values are never serialized.
+$validatedCommand = $resolvedCommand
+$validatedWorkingDirectory = $workingDirectory
+$validatedArguments = [string[]]$arguments.Clone()
+$restartCount = 0
+$restartBackoffSeconds = $initialRestartBackoffSeconds
+
+if (Test-StopRequested -Path $resolvedStopMarker) {
+    exit 0
+}
+
+Push-Location -LiteralPath $validatedWorkingDirectory
 try {
-    & $resolvedCommand @arguments
-    if ($null -ne $LASTEXITCODE) {
+    while ($true) {
+        if (Test-StopRequested -Path $resolvedStopMarker) {
+            break
+        }
+
+        try {
+            $LASTEXITCODE = $null
+            & $validatedCommand @validatedArguments
+        } catch {
+            throw 'Windows worker launcher failed before the worker process started.'
+        }
+        if ($null -eq $LASTEXITCODE) {
+            throw 'Windows worker process did not report an exit code.'
+        }
         $exitCode = [int]$LASTEXITCODE
+
+        if (Test-StopRequested -Path $resolvedStopMarker) {
+            break
+        }
+
+        $restartCount += 1
+        Write-LauncherRestartRecord `
+            -Path $launcherRecordPath `
+            -ExitCode $exitCode `
+            -RestartCount $restartCount `
+            -BackoffSeconds $restartBackoffSeconds
+        $backoffCompleted = Wait-RestartBackoff `
+            -Seconds $restartBackoffSeconds `
+            -StopPath $resolvedStopMarker
+        if (-not $backoffCompleted) {
+            break
+        }
+        $restartBackoffSeconds = [Math]::Min(
+            $maximumRestartBackoffSeconds,
+            $restartBackoffSeconds * 2
+        )
     }
-} catch {
-    [Console]::Error.WriteLine('Windows worker launcher failed to start the worker.')
-    $exitCode = 1
 } finally {
     Pop-Location
 }
-exit $exitCode
+exit 0

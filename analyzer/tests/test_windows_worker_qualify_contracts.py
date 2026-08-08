@@ -12,6 +12,7 @@ BOOTSTRAP = (SCRIPTS / "windows-worker-bootstrap.ps1").read_text(encoding="utf-8
 ROLLBACK = (SCRIPTS / "windows-worker-rollback.ps1").read_text(encoding="utf-8")
 REGISTER = (SCRIPTS / "windows-worker-register.ps1").read_text(encoding="utf-8")
 RUN = (SCRIPTS / "windows-worker-run.ps1").read_text(encoding="utf-8")
+WORKER = (Path(__file__).parents[1] / "analyzer" / "worker.py").read_text(encoding="utf-8")
 
 
 def test_modes_are_an_explicit_closed_validate_set() -> None:
@@ -130,6 +131,84 @@ def test_operator_launcher_returns_one_new_record_and_checks_task_result() -> No
     assert "Write-Host" not in LAUNCHER
 
 
+def test_worker_launcher_restarts_one_validated_command_with_bounded_backoff() -> None:
+    assert "$initialRestartBackoffSeconds = 5" in RUN
+    assert "$maximumRestartBackoffSeconds = 60" in RUN
+    assert "$restartPollMilliseconds = 250" in RUN
+    loop_start = RUN.index("while ($true)")
+    for validation in (
+        "$resolvedCatalogRoot = Resolve-RequiredDirectory",
+        "$launcherRecordPath = Assert-LauncherRecordPath",
+        "$resolvedElectronExecutable = Resolve-RequiredFile",
+        "$validatedCommand = $resolvedCommand",
+        "$validatedWorkingDirectory = $workingDirectory",
+        "$validatedArguments = [string[]]$arguments.Clone()",
+    ):
+        assert RUN.index(validation) < loop_start
+    loop = RUN[loop_start:]
+    assert "& $validatedCommand @validatedArguments" in loop
+    assert "Write-LauncherRestartRecord `" in loop
+    assert "Wait-RestartBackoff `" in loop
+    assert "$restartBackoffSeconds * 2" in loop
+    assert "$maximumRestartBackoffSeconds" in loop
+    assert "Test-StopRequested -Path $resolvedStopMarker" in loop
+    assert (
+        "throw 'Windows worker launcher failed before the worker process started.'"
+        in loop
+    )
+    assert "$exitCode = 1" not in loop
+    assert "exit $exitCode" not in RUN
+    assert "exit 0" in RUN
+    assert "Start-ScheduledTask" not in RUN
+
+
+def test_worker_launcher_restart_record_is_fsynced_versioned_and_non_secret() -> None:
+    assert "$launcherRecordSchema = 'innervision-phase0-windows-launcher/v1'" in RUN
+    assert "'launcher.jsonl'" in RUN
+    record_writer = RUN[
+        RUN.index("function Write-LauncherRestartRecord") :
+        RUN.index("function Wait-RestartBackoff")
+    ]
+    for field in (
+        "schema = $launcherRecordSchema",
+        "event = 'worker_restart_scheduled'",
+        "exit_code = $ExitCode",
+        "restart_count = $RestartCount",
+        "backoff_seconds = $BackoffSeconds",
+    ):
+        assert field in record_writer
+    assert "[System.IO.FileMode]::Append" in record_writer
+    assert "$writer.Flush()" in record_writer
+    assert "$stream.Flush($true)" in record_writer
+    assert "$arguments" not in record_writer
+    assert "$validatedArguments" not in record_writer
+    assert "$env:" not in record_writer
+    assert "GetEnvironmentVariable" not in record_writer
+    assert "Exception" not in record_writer
+
+
+def test_worker_launcher_backoff_sleep_is_stop_interruptible() -> None:
+    wait = RUN[
+        RUN.index("function Wait-RestartBackoff") :
+        RUN.index("if (-not (Test-FiniteUnitInterval")
+    ]
+    assert "[ValidateRange(1, 60)]" in wait
+    assert "Test-StopRequested -Path $StopPath" in wait
+    assert "Start-Sleep -Milliseconds $sleepMilliseconds" in wait
+    assert "$restartPollMilliseconds" in wait
+    assert "Start-Sleep -Seconds" not in wait
+
+
+def test_worker_single_instance_remains_owned_by_python_lock() -> None:
+    assert 'self.lock_path = self.output_root / ".worker.lock"' in WORKER
+    assert "instance_lock = self.dependencies.acquire_instance_lock(self.lock_path)" in WORKER
+    assert 'raise WorkerError("worker_already_running")' in WORKER
+    assert "instance_lock.release()" in WORKER
+    assert "System.Threading.Mutex" not in RUN
+    assert "-MultipleInstances IgnoreNew" in REGISTER
+    assert "-MultipleInstances IgnoreNew" in BOOTSTRAP
+
+
 def test_faults_resolve_only_qualified_setup_task_and_process_contracts() -> None:
     assert "$installRoot = 'C:\\qa\\phase0-v3'" in SCRIPT
     assert "$setupSchema = 'innervision-phase0-windows-setup/v1'" in SCRIPT
@@ -191,7 +270,7 @@ def test_process_snapshots_and_faults_use_fresh_worker_heartbeat_pids() -> None:
 
     stop = SCRIPT[
         SCRIPT.index("function Stop-ExactRoleProcess") :
-        SCRIPT.index("function Start-QualifiedWorkerTaskIfNeeded")
+        SCRIPT.index("function Wait-ForCrashRecovery")
     ]
     assert stop.index("Get-LatestValidHeartbeat") < stop.index("Stop-Process")
     assert "Test-HeartbeatFresh" in stop
@@ -209,6 +288,8 @@ def test_crash_recovery_requires_post_fault_pid_change_and_exact_role() -> None:
     assert "Get-HeartbeatRoleProcess" in recovery
     assert "'attempt_running'" in recovery
     assert "if ($seconds -ge 120)" in recovery
+    assert "Start-ScheduledTask" not in recovery
+    assert "Start-QualifiedWorkerTaskIfNeeded" not in SCRIPT
 
 
 def test_pre_snapshot_failure_stages_remain_granular() -> None:
@@ -231,13 +312,17 @@ def test_pre_snapshot_failure_stages_remain_granular() -> None:
     assert positions == sorted(positions)
 
 
-def test_crash_recovery_is_strictly_below_two_minutes_and_runs_in_finally() -> None:
+def test_crash_recovery_is_strictly_below_two_minutes_and_wrapper_owned() -> None:
     assert "$recoveryTimeoutSeconds = 119" in SCRIPT
     assert "if ($seconds -ge 120)" in SCRIPT
     assert "Wait-ForCrashRecovery" in SCRIPT
-    crash_dispatch = SCRIPT[SCRIPT.index("'WorkerCrash'") :]
+    crash_dispatch = SCRIPT[
+        SCRIPT.index("{ $_ -in @('WorkerCrash'") : SCRIPT.index("'RdpDisconnect' {")
+    ]
     assert "finally {" in crash_dispatch
-    assert "Start-QualifiedWorkerTaskIfNeeded" in crash_dispatch
+    assert "Wait-ForCrashRecovery" in crash_dispatch
+    assert "Start-ScheduledTask" not in crash_dispatch
+    assert "Start-QualifiedWorkerTaskIfNeeded" not in crash_dispatch
 
 
 def test_bootstrap_registers_display_before_delayed_worker_and_records_contract() -> None:

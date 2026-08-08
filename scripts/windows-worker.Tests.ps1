@@ -170,14 +170,71 @@ Assert-True (-not ($launcherSource -match (
 Assert-True (-not ($launcherSource -match (
     '(?i)(Write-Host|Write-Output|Out-File|Set-Content|Start-Transcript).*arguments'
 ))) 'launcher never logs or persists its argv'
-Assert-True ($launcherSource.Contains('& $resolvedCommand @arguments')) (
-    'launcher invokes the validated command with an argument array'
+Assert-True ($launcherSource.Contains('& $validatedCommand @validatedArguments')) (
+    'launcher invokes only the validated command snapshot'
 )
 Assert-True ($launcherSource.Contains('$LASTEXITCODE')) (
     'launcher captures the worker process exit status'
 )
-Assert-True ($launcherSource.Contains('exit $exitCode')) (
-    'launcher propagates the worker process exit status'
+Assert-True ($launcherSource.Contains(
+    "`$launcherRecordSchema = 'innervision-phase0-windows-launcher/v1'"
+)) 'launcher restart telemetry uses a versioned schema'
+Assert-True ($launcherSource.Contains("'launcher.jsonl'")) (
+    'launcher restart telemetry stays under the validated output root'
+)
+foreach ($field in @(
+    'exit_code = $ExitCode',
+    'restart_count = $RestartCount',
+    'backoff_seconds = $BackoffSeconds'
+)) {
+    Assert-True ($launcherSource.Contains($field)) (
+        "launcher restart telemetry includes $field"
+    )
+}
+Assert-True ($launcherSource.Contains('[System.IO.FileMode]::Append')) (
+    'launcher restart telemetry is append-only'
+)
+Assert-True ($launcherSource.Contains('$stream.Flush($true)')) (
+    'launcher restart telemetry is flushed through stable storage'
+)
+Assert-True ($launcherSource.Contains(
+    '$initialRestartBackoffSeconds = 5'
+)) 'launcher restart backoff begins at five seconds'
+Assert-True ($launcherSource.Contains(
+    '$maximumRestartBackoffSeconds = 60'
+)) 'launcher restart backoff is capped at sixty seconds'
+Assert-True ($launcherSource.Contains(
+    'Start-Sleep -Milliseconds $sleepMilliseconds'
+)) 'launcher restart sleep is interruptible at a subsecond cadence'
+Assert-True ($launcherSource.Contains(
+    'Test-StopRequested -Path $resolvedStopMarker'
+)) 'launcher checks STOP before launch and after every child exit'
+Assert-True ($launcherSource.Contains(
+    '$restartBackoffSeconds * 2'
+)) 'launcher uses exponential restart backoff'
+$launcherLoopStart = $launcherSource.IndexOf('while ($true)')
+$launcherSnapshot = $launcherSource.IndexOf(
+    '$validatedArguments = [string[]]$arguments.Clone()'
+)
+$launcherInvocation = $launcherSource.IndexOf(
+    '& $validatedCommand @validatedArguments'
+)
+Assert-True (
+    $launcherSnapshot -ge 0 -and
+    $launcherLoopStart -gt $launcherSnapshot -and
+    $launcherInvocation -gt $launcherLoopStart
+) 'launcher completes validation and snapshots config before retrying'
+Assert-True ($launcherSource.Contains(
+    "throw 'Windows worker launcher failed before the worker process started.'"
+)) 'launcher does not retry a process that failed to start'
+Assert-True (-not $launcherSource.Contains('exit $exitCode')) (
+    'worker exits do not terminate the supervising launcher'
+)
+Assert-True ($launcherSource.Contains('exit 0')) (
+    'STOP terminates the supervising launcher cleanly'
+)
+Assert-True (-not $launcherSource.Contains('System.Threading.Mutex')) (
+    'launcher leaves single-worker exclusion to the Python worker lock'
 )
 
 $registerSource = $register.Source
@@ -224,6 +281,9 @@ Assert-True ($registerSource.Contains('-RestartCount 999')) (
 Assert-True ($registerSource.Contains(
     '-RestartInterval (New-TimeSpan -Minutes 1)'
 )) 'task restart policy has a bounded interval'
+Assert-True ($registerSource.Contains('-MultipleInstances IgnoreNew')) (
+    'task scheduler prevents overlapping canonical launcher instances'
+)
 Assert-True ($registerSource.Contains(
     "Join-Path `$PSScriptRoot 'windows-worker-run.ps1'"
 )) 'task action targets the canonical launcher'
@@ -465,6 +525,9 @@ Assert-True ($bootstrapRegistrationSource.Contains(
     '-RestartInterval (New-TimeSpan -Minutes 1)'
 )) 'bootstrap task restart policy uses a bounded interval'
 Assert-True ($bootstrapRegistrationSource.Contains(
+    '-MultipleInstances IgnoreNew'
+)) 'bootstrap prevents overlapping canonical launcher instances'
+Assert-True ($bootstrapRegistrationSource.Contains(
     "'-PlaybackMode', 'deterministic'"
 )) 'bootstrap task is pinned to deterministic playback'
 Assert-True (-not ($bootstrapRegistrationSource -match (
@@ -670,6 +733,23 @@ Assert-True ($qualifierSource.Contains(
 Assert-True ($qualifierSource.Contains(
     'Stop-Process -Id $ProcessId -Force'
 )) 'fault injection kills only a revalidated exact PID'
+$crashRecoveryStart = $qualifierSource.IndexOf(
+    'function Wait-ForCrashRecovery'
+)
+$crashRecoveryEnd = $qualifierSource.IndexOf(
+    'function Test-NewDesktopCaptureEvidence',
+    $crashRecoveryStart
+)
+$crashRecoverySource = $qualifierSource.Substring(
+    $crashRecoveryStart,
+    $crashRecoveryEnd - $crashRecoveryStart
+)
+Assert-True (-not $crashRecoverySource.Contains('Start-ScheduledTask')) (
+    'crash recovery observes the canonical wrapper without restarting its task'
+)
+Assert-True (-not $qualifierSource.Contains(
+    'Start-QualifiedWorkerTaskIfNeeded'
+)) 'qualification has no manual worker-task recovery helper'
 foreach ($failureStage in @(
     'setup_record_validation_failed',
     'worker_task_validation_failed',

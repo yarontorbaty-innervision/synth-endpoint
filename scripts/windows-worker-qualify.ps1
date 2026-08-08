@@ -309,8 +309,12 @@ function Get-QualifiedSetup {
     $desktop = [string](Get-RequiredProperty `
         -Object $setup `
         -Name 'desktop_executable')
+    $basePython = [string](Get-RequiredProperty `
+        -Object $setup `
+        -Name 'base_python')
     $electron = Assert-RequiredPath -Path $electron -PathType Leaf
     $desktop = Assert-RequiredPath -Path $desktop -PathType Leaf
+    $basePython = Assert-RequiredPath -Path $basePython -PathType Leaf
     if (
         [System.IO.Path]::GetExtension($electron) -cne '.exe' -or
         [System.IO.Path]::GetExtension($desktop) -cne '.exe'
@@ -379,6 +383,7 @@ function Get-QualifiedSetup {
         catalog_root = $expected.catalog_root
         scripts_root = $expected.scripts_root
         venv_python = $expected.venv_python
+        base_python = $basePython
         output_root = $expected.output_root
         launcher = $launcher
         analyzer_source_root = (Join-Path $expected.source_root 'analyzer')
@@ -678,6 +683,23 @@ function Get-ExactRoleProcess {
         [object]$Setup
     )
 
+    if ($Role -eq 'Worker') {
+        foreach ($workerExecutable in @(
+            [string]$Setup.venv_python,
+            [string]$Setup.base_python
+        )) {
+            $workerProcess = Get-ExactPathProcess `
+                -ProcessId $ProcessId `
+                -ExpectedExecutable $workerExecutable `
+                -SessionId (
+                    [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+                )
+            if ($null -ne $workerProcess) {
+                return $workerProcess
+            }
+        }
+        return $null
+    }
     $expectedExecutable = Get-ExpectedRoleExecutable -Role $Role -Setup $Setup
     return Get-ExactPathProcess `
         -ProcessId $ProcessId `
@@ -1457,26 +1479,6 @@ function Stop-ExactRoleProcess {
     Stop-Process -Id $ProcessId -Force -ErrorAction Stop
 }
 
-function Start-QualifiedWorkerTaskIfNeeded {
-    param([Parameter(Mandatory = $true)][object]$Setup)
-
-    [void](Get-QualifiedTask -Setup $Setup)
-    $heartbeat = Get-LatestValidHeartbeat -Path (
-        Join-Path $Setup.output_root 'heartbeat.jsonl'
-    )
-    $workerProcess = if ($null -ne $heartbeat) {
-        Get-HeartbeatRoleProcess `
-            -Heartbeat $heartbeat `
-            -Role Worker `
-            -Setup $Setup
-    } else {
-        $null
-    }
-    if ($null -eq $workerProcess) {
-        Start-ScheduledTask -TaskPath '\' -TaskName $Setup.task_name
-    }
-}
-
 function Wait-ForCrashRecovery {
     param(
         [Parameter(Mandatory = $true)]
@@ -1491,26 +1493,10 @@ function Wait-ForCrashRecovery {
     )
 
     $deadline = $FaultAtUtc.AddSeconds($recoveryTimeoutSeconds)
-    $lastTaskStartAttempt = [DateTime]::MinValue
     do {
         $heartbeat = Get-LatestValidHeartbeat -Path (
             Join-Path $Setup.output_root 'heartbeat.jsonl'
         )
-        $workerProcess = if ($null -ne $heartbeat) {
-            Get-HeartbeatRoleProcess `
-                -Heartbeat $heartbeat `
-                -Role Worker `
-                -Setup $Setup
-        } else {
-            $null
-        }
-        if (
-            $null -eq $workerProcess -and
-            ([DateTime]::UtcNow - $lastTaskStartAttempt).TotalSeconds -ge 5
-        ) {
-            Start-QualifiedWorkerTaskIfNeeded -Setup $Setup
-            $lastTaskStartAttempt = [DateTime]::UtcNow
-        }
         $heartbeatAt = Get-RecordTimestampUtc -Record $heartbeat
         $heartbeatIsNew = (
             $null -ne $heartbeatAt -and
@@ -2122,10 +2108,6 @@ try {
             } finally {
                 if ($fault.injected) {
                     $failureReason = 'crash_recovery_failed'
-                    if ($role -eq 'Worker') {
-                        Start-Sleep -Seconds 1
-                    }
-                    Start-QualifiedWorkerTaskIfNeeded -Setup $setup
                     $fault.recovery_seconds = Wait-ForCrashRecovery `
                         -Role $role `
                         -KilledProcessId $targetPid `

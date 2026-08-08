@@ -80,7 +80,7 @@ rendered surface required by mouse/keyboard automation.
   -TargetEnvironment stage
 ```
 
-`innervision-analyze worker run` is the canonical Python runtime entry point, and `windows-worker-run.ps1` is its canonical Windows launcher. The launcher validates all configured paths, pins an explicit `stage` target, deterministic playback, seed `1`, recent-history `12`, and the output-root STOP marker, then propagates the Python process exit status. It can resolve the installed console command or run the source module when `-PythonExecutable` and `-AnalyzerSourceRoot` are supplied together. Before the worker reads the manifest, spends on a provider, or starts a rotation, it runs fail-closed viability gates:
+`innervision-analyze worker run` is the canonical Python runtime entry point, and `windows-worker-run.ps1` is its canonical Windows supervising launcher. The launcher validates all configured paths once, pins an explicit `stage` target, deterministic playback, seed `1`, recent-history `12`, and the output-root STOP marker, then reuses the same command snapshot after Python exits. With STOP absent, it appends a fsynced non-secret `launcher.jsonl` restart record and waits with STOP-interruptible exponential backoff from 5 seconds through a 60-second cap. STOP exits cleanly. It can resolve the installed console command or run the source module when `-PythonExecutable` and `-AnalyzerSourceRoot` are supplied together. Before the worker reads the manifest, spends on a provider, or starts a rotation, it runs fail-closed viability gates:
 
 - `--min-free-gb 10` checks the `--output-root` volume.
 - The worker must run in an interactive GUI session whose primary display meets `--min-display-width 1920` and `--min-display-height 1080`.
@@ -109,11 +109,12 @@ Omit `--max-rotations` for continuous operation. Runtime state streams under `ro
 - `state.jsonl` records preflight, catalog load, rotations, retries, quarantine, retention, restarts, and controlled fatal errors;
 - `outcomes.jsonl` records every attempt result;
 - `cost.jsonl` records validated per-attempt model-usage rollups;
+- `launcher.jsonl` records only version, timestamp, Python exit code, restart count, and bounded backoff;
 - `checkpoint.json` atomically preserves rotation, recent-selection, failure-count, and quarantine state across restarts;
 - `runs/` contains age/size-bounded per-attempt logs and evidence;
 - `STOP` requests a graceful stop, or `--stop-marker` selects another marker path.
 
-`windows-worker-register.ps1` registers the launcher for the invoking Windows user with an `At log on` trigger and the ScheduledTasks `Interactive` logon type (`TASK_LOGON_INTERACTIVE_TOKEN`), limited run level, one-minute restart policy, and no execution time limit:
+`windows-worker-register.ps1` registers the launcher for the invoking Windows user with an `At log on` trigger and the ScheduledTasks `Interactive` logon type (`TASK_LOGON_INTERACTIVE_TOKEN`), limited run level, `IgnoreNew` multiple-instance behavior, a one-minute outer restart policy, and no execution time limit. Python's crash-released output-root lock remains the single-worker guard:
 
 ```powershell
 .\scripts\windows-worker-register.ps1 `
