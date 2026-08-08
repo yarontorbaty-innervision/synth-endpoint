@@ -7,6 +7,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).parents[2] / "scripts"
 SCRIPT = (SCRIPTS / "windows-worker-qualify.ps1").read_text(encoding="utf-8")
+LAUNCHER = (SCRIPTS / "windows-worker-qualify-launch.ps1").read_text(encoding="utf-8")
 BOOTSTRAP = (SCRIPTS / "windows-worker-bootstrap.ps1").read_text(encoding="utf-8")
 ROLLBACK = (SCRIPTS / "windows-worker-rollback.ps1").read_text(encoding="utf-8")
 REGISTER = (SCRIPTS / "windows-worker-register.ps1").read_text(encoding="utf-8")
@@ -32,6 +33,101 @@ def test_modes_are_an_explicit_closed_validate_set() -> None:
     assert "[string]$Root" not in parameter_block
     assert "[string]$TaskName" not in parameter_block
     assert "[string]$DesktopExecutable" not in parameter_block
+
+
+def test_operator_launcher_has_the_same_closed_non_secret_parameter_contract() -> None:
+    parameter_block = LAUNCHER[: LAUNCHER.index("$ErrorActionPreference")]
+    for mode in (
+        "Snapshot",
+        "WorkerCrash",
+        "SynthCrash",
+        "DesktopCrash",
+        "RdpDisconnect",
+        "NetworkOutage",
+        "DiskPressure",
+        "AuthExpiry",
+    ):
+        assert f"'{mode}'" in parameter_block
+    assert "[ValidateSet(" in parameter_block
+    assert "[string]$Mode" in parameter_block
+    assert "[ValidateRange(1, 60)]" in parameter_block
+    assert "[int]$NetworkOutageSeconds = 30" in parameter_block
+    assert not re.search(
+        r"(?i)\[(?:string|securestring|object)\]\$(?:"
+        r"argument|argv|credential|password|secret|token)",
+        parameter_block,
+    )
+
+
+def test_operator_launcher_validates_setup_paths_identity_and_concurrency() -> None:
+    assert "$installRoot = 'C:\\qa\\phase0-v3'" in LAUNCHER
+    assert "$setupSchema = 'innervision-phase0-windows-setup/v1'" in LAUNCHER
+    assert "function Get-ValidatedSetup" in LAUNCHER
+    assert "function Assert-RequiredPath" in LAUNCHER
+    assert "function Test-PathContained" in LAUNCHER
+    assert "[System.IO.FileAttributes]::ReparsePoint" in LAUNCHER
+    assert "'target_user_sid'" in LAUNCHER
+    assert "function Get-TranslatedSidValue" in LAUNCHER
+    assert "System.Security.Principal.NTAccount" in LAUNCHER
+    assert "[System.Security.Principal.SecurityIdentifier]" in LAUNCHER
+    assert "Assert-NoSecretPropertyNames -Value $setup" in LAUNCHER
+    assert "Global\\InnervisionPhase0QualificationLaunch" in LAUNCHER
+    assert "System.Security.Principal.WindowsBuiltInRole]::Administrator" in LAUNCHER
+    assert "$identity.User.Value -ceq 'S-1-5-18'" in LAUNCHER
+
+
+def test_operator_launcher_uses_one_owned_elevated_interactive_task() -> None:
+    assert "$launchId = [Guid]::NewGuid().ToString('N')" in LAUNCHER
+    assert "$temporaryTaskName = $temporaryTaskPrefix + $launchId" in LAUNCHER
+    registration = LAUNCHER[
+        LAUNCHER.index("function Register-QualificationTask") :
+        LAUNCHER.index("function Remove-OwnedTemporaryTask")
+    ]
+    assert "New-ScheduledTaskAction" in registration
+    assert "-File', $Setup.qualifier" in LAUNCHER
+    assert "-Mode', $QualificationMode" in LAUNCHER
+    assert "-UserId $Setup.target_user" in registration
+    assert "-LogonType Interactive" in registration
+    assert "-RunLevel Highest" in registration
+    assert "New-ScheduledTaskTrigger" not in registration
+    assert "-Force" not in registration
+    assert not re.search(r"(?i)-(Password|Credential)\b", registration)
+    assert "function Assert-OwnedTemporaryTask" in LAUNCHER
+    assert "[string]$Task.Description -cne $Description" in LAUNCHER
+    cleanup = LAUNCHER[LAUNCHER.index("function Remove-OwnedTemporaryTask") :]
+    assert "Stop-ScheduledTask" in cleanup
+    assert "Unregister-ScheduledTask" in cleanup
+    assert "-TaskName $TaskName" in cleanup
+    assert "-Confirm:$false" in cleanup
+    finally_block = LAUNCHER[LAUNCHER.rindex("} finally {") :]
+    assert "Remove-OwnedTemporaryTask" in finally_block
+
+
+def test_operator_launcher_returns_one_new_record_and_checks_task_result() -> None:
+    assert "$modeTimeoutSeconds = @{" in LAUNCHER
+    for mode in (
+        "Snapshot",
+        "WorkerCrash",
+        "SynthCrash",
+        "DesktopCrash",
+        "RdpDisconnect",
+        "NetworkOutage",
+        "DiskPressure",
+        "AuthExpiry",
+    ):
+        assert re.search(rf"(?m)^\s*{mode}\s*=\s*[1-9][0-9]*$", LAUNCHER)
+    cursor = LAUNCHER.index("$qualificationOffset = Get-QualificationFileCursor")
+    task_start = LAUNCHER.index("Start-ScheduledTask", cursor)
+    assert cursor < task_start
+    assert "function Get-AppendedQualificationRecordLine" in LAUNCHER
+    assert "throw 'qualification_record_count_mismatch'" in LAUNCHER
+    assert "$taskResult = [int64]$taskInfo.LastTaskResult" in LAUNCHER
+    assert "qualification_record_task_result_mismatch" in LAUNCHER
+    assert "$recordValidated = $true" in LAUNCHER
+    assert "if ($recordValidated -and $null -ne $recordLine)" in LAUNCHER
+    assert "Write-Output $recordLine" in LAUNCHER
+    assert LAUNCHER.count("Write-Output $recordLine") == 1
+    assert "Write-Host" not in LAUNCHER
 
 
 def test_faults_resolve_only_qualified_setup_task_and_process_contracts() -> None:
@@ -88,6 +184,11 @@ def test_bootstrap_registers_display_before_delayed_worker_and_records_contract(
     ]
     assert "display_recovery_task_name = $DisplayRecoveryTaskName" in BOOTSTRAP
     assert "worker_trigger_delay_seconds = $workerTriggerDelaySeconds" in BOOTSTRAP
+    assert "'windows-worker-qualify-launch.ps1'" in BOOTSTRAP
+    assert (
+        "(Join-Path $repositoryRoot 'scripts\\windows-worker-qualify-launch.ps1')"
+        in BOOTSTRAP
+    )
 
 
 def test_qualification_validates_exact_worker_and_display_tasks() -> None:
@@ -95,15 +196,22 @@ def test_qualification_validates_exact_worker_and_display_tasks() -> None:
     assert "$workerTriggerDelayIso8601 = 'PT30S'" in SCRIPT
     assert "-Name 'display_recovery_task_name'" in SCRIPT
     assert "-Name 'worker_trigger_delay_seconds'" in SCRIPT
+    assert "-Name 'target_user_sid'" in SCRIPT
+    assert "function Get-TranslatedSidValue" in SCRIPT
+    assert "function Test-IdentitySidEqual" in SCRIPT
     worker_task = SCRIPT[
         SCRIPT.index("function Get-QualifiedTask") :
         SCRIPT.index("function Get-QualifiedDisplayRecoveryTask")
     ]
+    assert "-ExpectedSid $Setup.target_user_sid" in worker_task
+    assert "$Setup.target_user," not in worker_task
     assert "[string]$triggers[0].Delay -cne $workerTriggerDelayIso8601" in worker_task
     display_task = SCRIPT[
         SCRIPT.index("function Get-QualifiedDisplayRecoveryTask") :
         SCRIPT.index("function ConvertTo-UtcString")
     ]
+    assert "-ExpectedSid $Setup.target_user_sid" in display_task
+    assert "$Setup.target_user," not in display_task
     assert "System32\\DisplaySwitch.exe" in display_task
     assert "[string]$actions[0].Arguments -cne '/external'" in display_task
     assert "[string]$task.Principal.LogonType -cne 'Interactive'" in display_task
@@ -200,6 +308,10 @@ def test_qualification_record_is_versioned_non_secret_and_append_only() -> None:
     assert "before = $before" in SCRIPT
     assert "after = $after" in SCRIPT
     assert "deltas = $deltas" in SCRIPT
+    assert "failure_detail = $failureDetail" in SCRIPT
+    assert "function ConvertTo-SanitizedInternalFailureDetail" in SCRIPT
+    assert "return 'external_operation_failed'" in SCRIPT
+    assert '"Qualification failed: $failureReason ($failureDetail)"' in SCRIPT
     assert "failed_uploads = Get-FailedUploadSnapshot" in SCRIPT
     assert "CommandLine =" not in SCRIPT
     assert "GetEnvironmentVariables" not in SCRIPT

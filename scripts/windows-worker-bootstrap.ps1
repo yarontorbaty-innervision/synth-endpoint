@@ -63,7 +63,8 @@ $runtimeScriptNames = @(
     'windows-worker-register.ps1',
     'windows-worker-bootstrap.ps1',
     'windows-worker-rollback.ps1',
-    'windows-worker-qualify.ps1'
+    'windows-worker-qualify.ps1',
+    'windows-worker-qualify-launch.ps1'
 )
 $setupSchema = 'innervision-phase0-windows-setup/v1'
 $oldTaskPath = '\'
@@ -458,6 +459,7 @@ function Get-SourceRepositoryRoot {
             (Join-Path $repositoryRoot 'scripts\windows-worker-bootstrap.ps1'),
             (Join-Path $repositoryRoot 'scripts\windows-worker-rollback.ps1'),
             (Join-Path $repositoryRoot 'scripts\windows-worker-qualify.ps1'),
+            (Join-Path $repositoryRoot 'scripts\windows-worker-qualify-launch.ps1'),
             (Join-Path $repositoryRoot 'scripts\summarize-worker-soak.py')
         )
         $complete = $true

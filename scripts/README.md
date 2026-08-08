@@ -77,7 +77,7 @@ The task runs at that user's logon with the ScheduledTasks `Interactive` logon t
 
 `windows-worker-bootstrap.ps1` is the production cutover path for a Windows VM that already has Python 3.12, Electron, Innervision Desktop, the local interactive user, and the legacy `InnervisionSynth24x7` task. It accepts only local source and catalog ZIP paths. Azure Custom Script Extension should download the two archives and the bootstrap script first, then invoke the script with those local filenames. Keep private download URLs in the extension's protected settings or use managed identity; never put a SAS value in `commandToExecute`.
 
-Publish the expected SHA-256 values through a trusted channel. Do not calculate the "expected" values from the files after they arrive on the VM. The source ZIP must contain this repository revision, including `analyzer/` and the five `scripts/windows-worker-*.ps1` runtime files. The catalog ZIP must contain exactly one materialized algorithm-v3 catalog root.
+Publish the expected SHA-256 values through a trusted channel. Do not calculate the "expected" values from the files after they arrive on the VM. The source ZIP must contain this repository revision, including `analyzer/` and the six `scripts/windows-worker-*.ps1` runtime files. The catalog ZIP must contain exactly one materialized algorithm-v3 catalog root.
 
 Run locally from an elevated Windows PowerShell prompt, or use the same command as the Custom Script Extension `commandToExecute`:
 
@@ -113,12 +113,12 @@ Rollback stops and disables the new worker, then re-enables and starts the retai
 
 ### Windows qualification and soak summary
 
-Run the deployed qualification harness only from the target user's interactive session. It reads `C:\qa\phase0-v3\setup.json`, reconstructs and verifies the exact committed scheduled-task action, and refuses arbitrary root, task, process, or executable parameters.
+Operators invoke the deployed `windows-worker-qualify-launch.ps1` wrapper from an elevated Windows PowerShell process or LocalSystem automation while the configured target user is logged on. The wrapper validates the fixed non-secret `C:\qa\phase0-v3\setup.json` record and link-free installed paths, then creates one unique triggerless temporary task for that target user's existing `Interactive` token at `Highest` run level. The task invokes the internal `windows-worker-qualify.ps1` harness with only the closed mode and bounded network duration. No password, token, credential object, arbitrary path, or opaque argument string is accepted or stored.
 
 Before qualification, use `Snapshot` or Windows Display Settings to verify that exactly one 1920×1080 display is active. When extra displays are known to be usbmmidd virtual monitors, an administrator can run `.\deviceinstaller64.exe enableidd 0` manually once per known extra monitor, checking after each invocation and stopping when one remains. If no usbmmidd display remains, run `.\deviceinstaller64.exe enableidd 1` once. Never disable an unknown or physical display, and never place `enableidd 0` in a normal startup, bootstrap, worker, or display-recovery task; the qualification harness reports this recommendation but does not execute it.
 
 ```powershell
-$qualify = 'C:\qa\phase0-v3\current\scripts\windows-worker-qualify.ps1'
+$qualify = 'C:\qa\phase0-v3\current\scripts\windows-worker-qualify-launch.ps1'
 & $qualify -Mode Snapshot
 & $qualify -Mode WorkerCrash
 & $qualify -Mode SynthCrash
@@ -129,9 +129,11 @@ $qualify = 'C:\qa\phase0-v3\current\scripts\windows-worker-qualify.ps1'
 & $qualify -Mode AuthExpiry
 ```
 
-Crash recovery is required in less than 120 seconds. Run `RdpDisconnect` from an elevated qaadmin RDP session. It uses `tscon <session-id> /dest:console` to transfer that still-live session to the console, starts the validated display-recovery task, and requires the production GUI probe plus console ownership, input desktop, Explorer, exactly one active monitor, and exact 1920×1080 dimensions before it starts judging new heartbeat, exact Desktop-process, and capture-artifact evidence. It never logs off the session. The outbound firewall fault is scoped to the qualified Desktop executable for at most 60 seconds and is removed in `finally`. Disk qualification runs production retention against 4 KiB in a unique tree under the install root. Auth expiry passes an explicitly empty environment to the production target-auth probe and cannot contact a live endpoint.
+Crash recovery is required in less than 120 seconds. For `RdpDisconnect`, the configured qaadmin user must have an active RDP desktop; the elevated temporary task uses `tscon <session-id> /dest:console` to transfer that still-live session to the console, starts the validated display-recovery task, and requires the production GUI probe plus console ownership, input desktop, Explorer, exactly one active monitor, and exact 1920×1080 dimensions before it starts judging new heartbeat, exact Desktop-process, and capture-artifact evidence. It never logs off the session. The outbound firewall fault is scoped to the qualified Desktop executable for at most 60 seconds and is removed in `finally`. Disk qualification runs production retention against 4 KiB in a unique tree under the install root. Auth expiry passes an explicitly empty environment to the production target-auth probe and cannot contact a live endpoint.
 
-Every invocation appends `output\qualification.jsonl` using schema `innervision-phase0-windows-qualification/v1`. Records contain task results, exact-role PIDs, display/session measurements, telemetry deltas, recovery time, cleanup state, and a best-effort failed-upload count; they exclude command lines, environment values, credentials, URLs, and response bodies.
+The wrapper serializes concurrent launches, records the original end-of-file cursor, and waits under a mode-specific 120–300 second deadline for exactly one new `output\qualification.jsonl` record and completion of its task. It verifies that the task result agrees with the record status, emits that exact JSON line as its only standard output, and in `finally` stops if necessary and unregisters only the task matching its unique name, description, principal SID, and action. Task Scheduler principal and trigger names are compared through their translated SID because Windows can normalize `MACHINE\user` to `user`.
+
+Every invocation appends `output\qualification.jsonl` using schema `innervision-phase0-windows-qualification/v1`. Records contain task results, exact-role PIDs, display/session measurements, telemetry deltas, recovery time, cleanup state, a best-effort failed-upload count, and a closed sanitized internal `failure_detail` on failure; they exclude command lines, environment values, credentials, URLs, response bodies, and external exception text. Terminal errors contain only the failure category and sanitized internal detail.
 
 Summarize an explicit window with the deployed source artifact:
 

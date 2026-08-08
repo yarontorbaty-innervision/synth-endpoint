@@ -32,6 +32,51 @@ $qualifiedDisplayWidth = 1920
 $qualifiedDisplayHeight = 1080
 $firewallRulePrefix = 'InnervisionPhase0Qualification-'
 $firewallPolicyStore = 'PersistentStore'
+$internalFailureDetails = @(
+    'administrator_required',
+    'auth_expiry_qualification_failed',
+    'console_session_transfer_timeout',
+    'crash_recovery_timeout',
+    'crash_recovery_too_slow',
+    'deployment_or_qualification_running',
+    'display_recovery_task_action_mismatch',
+    'display_recovery_task_failed',
+    'display_recovery_task_missing',
+    'display_recovery_task_principal_mismatch',
+    'display_recovery_task_timeout',
+    'display_recovery_task_trigger_mismatch',
+    'fault_target_changed',
+    'fault_target_unavailable',
+    'heartbeat_capture_continuity_failed',
+    'heartbeat_continuity_failed',
+    'install_root_invalid',
+    'interactive_1920x1080_preflight_failed',
+    'network_fault_cleanup_failed',
+    'network_fault_rule_mismatch',
+    'qualification_output_invalid',
+    'qualification_temp_root_invalid',
+    'qualified_desktop_path_invalid',
+    'qualified_executable_invalid',
+    'qualified_path_invalid',
+    'qualified_path_reparse_point',
+    'qualified_task_action_mismatch',
+    'qualified_task_missing',
+    'qualified_task_principal_mismatch',
+    'qualified_task_trigger_mismatch',
+    'rdp_capture_not_active',
+    'rdp_disconnect_failed',
+    'rdp_recovery_too_slow',
+    'rdp_session_required',
+    'retention_qualification_failed',
+    'setup_identity_contract_invalid',
+    'setup_path_contract_mismatch',
+    'setup_record_invalid',
+    'stale_firewall_cleanup_failed',
+    'stale_firewall_rule_mismatch',
+    'target_interactive_session_required',
+    'windows_required',
+    'worker_process_ambiguous'
+)
 
 function Test-OrdinalPathEqual {
     param(
@@ -77,6 +122,69 @@ function Test-PathContained {
             [System.StringComparison]::OrdinalIgnoreCase
         )
     )
+}
+
+function Get-TranslatedSidValue {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Identity
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Identity)) {
+        return $null
+    }
+    if ($Identity -cmatch '^S-[0-9]+(?:-[0-9]+)+$') {
+        try {
+            $sid = New-Object System.Security.Principal.SecurityIdentifier(
+                $Identity
+            )
+            return $sid.Value
+        } catch {
+            return $null
+        }
+    }
+    try {
+        $account = New-Object System.Security.Principal.NTAccount(
+            $Identity
+        )
+        $sid = $account.Translate(
+            [System.Security.Principal.SecurityIdentifier]
+        )
+        return $sid.Value
+    } catch {
+        return $null
+    }
+}
+
+function Test-IdentitySidEqual {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Identity,
+        [Parameter(Mandatory = $true)]
+        [string]$ExpectedSid
+    )
+
+    $actualSid = Get-TranslatedSidValue -Identity $Identity
+    return (
+        $null -ne $actualSid -and
+        $actualSid.Equals(
+            $ExpectedSid,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )
+    )
+}
+
+function ConvertTo-SanitizedInternalFailureDetail {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.ErrorRecord]$ErrorRecord
+    )
+
+    $message = [string]$ErrorRecord.Exception.Message
+    if ($internalFailureDetails -ccontains $message) {
+        return $message
+    }
+    return 'external_operation_failed'
 }
 
 function Get-RequiredProperty {
@@ -215,6 +323,10 @@ function Get-QualifiedSetup {
     }
 
     $targetUser = [string](Get-RequiredProperty -Object $setup -Name 'target_user')
+    $targetUserSid = [string](Get-RequiredProperty `
+        -Object $setup `
+        -Name 'target_user_sid')
+    $translatedTargetUserSid = Get-TranslatedSidValue -Identity $targetUser
     $taskName = [string](Get-RequiredProperty -Object $setup -Name 'task_name')
     $displayRecoveryTaskName = [string](Get-RequiredProperty `
         -Object $setup `
@@ -228,6 +340,14 @@ function Get-QualifiedSetup {
     if (
         $targetUser -cnotmatch (
             '^[A-Za-z0-9._-]{1,64}\\[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$'
+        ) -or
+        $targetUserSid -cnotmatch (
+            '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$'
+        ) -or
+        $null -eq $translatedTargetUserSid -or
+        -not $translatedTargetUserSid.Equals(
+            $targetUserSid,
+            [System.StringComparison]::OrdinalIgnoreCase
         ) -or
         $taskName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$' -or
         $displayRecoveryTaskName -cnotmatch (
@@ -263,6 +383,7 @@ function Get-QualifiedSetup {
         electron_executable = $electron
         desktop_executable = $desktop
         target_user = $targetUser
+        target_user_sid = $targetUserSid
         task_name = $taskName
         display_recovery_task_name = $displayRecoveryTaskName
         worker_trigger_delay_seconds = [int]$triggerDelay
@@ -349,10 +470,9 @@ function Get-QualifiedTask {
     if (
         $task.TaskPath -cne '\' -or
         $task.TaskName -cne $Setup.task_name -or
-        -not $task.Principal.UserId.Equals(
-            $Setup.target_user,
-            [System.StringComparison]::OrdinalIgnoreCase
-        ) -or
+        -not (Test-IdentitySidEqual `
+            -Identity ([string]$task.Principal.UserId) `
+            -ExpectedSid $Setup.target_user_sid) -or
         [string]$task.Principal.LogonType -cne 'Interactive' -or
         [string]$task.Principal.RunLevel -cne 'Limited'
     ) {
@@ -364,10 +484,9 @@ function Get-QualifiedTask {
         [string]$triggers[0].CimClass.CimClassName -cne (
             'MSFT_TaskLogonTrigger'
         ) -or
-        -not ([string]$triggers[0].UserId).Equals(
-            $Setup.target_user,
-            [System.StringComparison]::OrdinalIgnoreCase
-        ) -or
+        -not (Test-IdentitySidEqual `
+            -Identity ([string]$triggers[0].UserId) `
+            -ExpectedSid $Setup.target_user_sid) -or
         [string]$triggers[0].Delay -cne $workerTriggerDelayIso8601
     ) {
         throw 'qualified_task_trigger_mismatch'
@@ -407,10 +526,9 @@ function Get-QualifiedDisplayRecoveryTask {
     if (
         $task.TaskPath -cne '\' -or
         $task.TaskName -cne $Setup.display_recovery_task_name -or
-        -not $task.Principal.UserId.Equals(
-            $Setup.target_user,
-            [System.StringComparison]::OrdinalIgnoreCase
-        ) -or
+        -not (Test-IdentitySidEqual `
+            -Identity ([string]$task.Principal.UserId) `
+            -ExpectedSid $Setup.target_user_sid) -or
         [string]$task.Principal.LogonType -cne 'Interactive' -or
         [string]$task.Principal.RunLevel -cne 'Limited'
     ) {
@@ -422,10 +540,9 @@ function Get-QualifiedDisplayRecoveryTask {
         [string]$triggers[0].CimClass.CimClassName -cne (
             'MSFT_TaskLogonTrigger'
         ) -or
-        -not ([string]$triggers[0].UserId).Equals(
-            $Setup.target_user,
-            [System.StringComparison]::OrdinalIgnoreCase
-        ) -or
+        -not (Test-IdentitySidEqual `
+            -Identity ([string]$triggers[0].UserId) `
+            -ExpectedSid $Setup.target_user_sid) -or
         -not [string]::IsNullOrEmpty([string]$triggers[0].Delay)
     ) {
         throw 'display_recovery_task_trigger_mismatch'
@@ -1798,6 +1915,7 @@ $fault = [ordered]@{
 }
 $status = 'failed'
 $failureReason = 'qualification_failed'
+$failureDetail = $null
 $recordJson = $null
 $mutex = $null
 $mutexAcquired = $false
@@ -2011,6 +2129,7 @@ try {
     $status = 'passed'
     $failureReason = $null
 } catch {
+    $failureDetail = ConvertTo-SanitizedInternalFailureDetail -ErrorRecord $_
     if (
         [string]::IsNullOrWhiteSpace($failureReason) -or
         $failureReason -cnotmatch '^[a-z][a-z0-9_]{0,63}$'
@@ -2027,6 +2146,8 @@ try {
             if ($status -eq 'passed') {
                 $status = 'failed'
                 $failureReason = 'post_snapshot_failed'
+                $failureDetail = ConvertTo-SanitizedInternalFailureDetail `
+                    -ErrorRecord $_
             }
         }
         $record = [ordered]@{
@@ -2036,6 +2157,7 @@ try {
             mode = $Mode
             status = $status
             failure_reason = $failureReason
+            failure_detail = $failureDetail
             started_at_utc = $startedAtUtc.ToString('o')
             ended_at_utc = $endedAtUtc.ToString('o')
             duration_seconds = [Math]::Round(
@@ -2054,6 +2176,8 @@ try {
         } catch {
             $status = 'failed'
             $failureReason = 'qualification_record_write_failed'
+            $failureDetail = ConvertTo-SanitizedInternalFailureDetail `
+                -ErrorRecord $_
         }
     }
     if ($mutexAcquired -and $null -ne $mutex) {
@@ -2068,5 +2192,8 @@ if ($null -ne $recordJson) {
     Write-Output $recordJson
 }
 if ($status -ne 'passed') {
-    throw "Qualification failed: $failureReason"
+    if ([string]::IsNullOrWhiteSpace($failureDetail)) {
+        $failureDetail = 'external_operation_failed'
+    }
+    throw "Qualification failed: $failureReason ($failureDetail)"
 }

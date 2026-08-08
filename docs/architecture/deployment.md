@@ -216,7 +216,7 @@ The resulting current-user task has an `At log on` trigger, the ScheduledTasks `
 
 Use `scripts/windows-worker-bootstrap.ps1` to deploy the committed Phase 0 worker from immutable archives. The VM prerequisites are Python 3.12 at `C:\Python312\python.exe`, working Electron and Innervision Desktop installations, the target local account (default `COMPUTERNAME\qaadmin`) logged into its desktop session, and the retained `InnervisionSynth24x7` task. The script requires explicit paths for Electron and Desktop because Custom Script Extension runs as LocalSystem and its `LOCALAPPDATA` does not belong to the interactive user.
 
-Package the repository revision as one ZIP and the materialized algorithm-v3 catalog as a second ZIP. Distribute each SHA-256 independently through the deployment configuration or release metadata. A hash calculated from an archive after it is downloaded to the endpoint is not a trust check.
+Package the repository revision as one ZIP and the materialized algorithm-v3 catalog as a second ZIP. The source archive must contain all six committed `scripts/windows-worker-*.ps1` runtime files, including the qualification harness and operator launcher; bootstrap requires and copies each into the promoted bundle. Distribute each SHA-256 independently through the deployment configuration or release metadata. A hash calculated from an archive after it is downloaded to the endpoint is not a trust check.
 
 Configure Custom Script Extension to download `windows-worker-bootstrap.ps1`, the source ZIP, and the catalog ZIP. Put any private `fileUris` and `commandToExecute` in protected settings, or use the extension's managed identity support; the command itself contains only local paths and public configuration. Do not pass an API key, SAS, bearer token, package-index credential, or other secret to the script.
 
@@ -272,12 +272,12 @@ The rollback script retains the worker, legacy, and display-recovery task defini
 
 ### Windows Phase 0 qualification
 
-The promoted bundle includes `windows-worker-qualify.ps1`. Run it as the configured target user in the same interactive desktop session as the worker:
+The promoted bundle includes the internal `windows-worker-qualify.ps1` harness and the operator-facing `windows-worker-qualify-launch.ps1` wrapper. Invoke the wrapper from elevated Windows PowerShell or LocalSystem automation while the configured target user is logged on. It validates the fixed non-secret setup record and installed link-free paths, then starts the harness through one unique triggerless scheduled task using that target user's existing `Interactive` token at `Highest` run level. This lets an administrator or Session 0 control plane run privileged fault modes in the real desktop without accepting or storing a password.
 
 First use `Snapshot` or Windows Display Settings to verify one active 1920×1080 monitor. If extra displays are confirmed usbmmidd virtual monitors, run `.\deviceinstaller64.exe enableidd 0` manually from the usbmmidd directory once per known extra monitor, inspecting the display topology after each command and stopping at one. If that leaves none, run `.\deviceinstaller64.exe enableidd 1` once. Do not disable unknown or physical displays, and do not automate `enableidd 0` in normal startup: bootstrap and the worker never remove monitors, while qualification only emits a diagnostic recommendation.
 
 ```powershell
-$qualify = 'C:\qa\phase0-v3\current\scripts\windows-worker-qualify.ps1'
+$qualify = 'C:\qa\phase0-v3\current\scripts\windows-worker-qualify-launch.ps1'
 & $qualify -Mode Snapshot
 & $qualify -Mode WorkerCrash
 & $qualify -Mode SynthCrash
@@ -288,7 +288,7 @@ $qualify = 'C:\qa\phase0-v3\current\scripts\windows-worker-qualify.ps1'
 & $qualify -Mode AuthExpiry
 ```
 
-The harness has no root, task-name, PID, executable, URL, or credential-value input. It accepts only the closed mode set and a 1–60 second network duration. Before any fault it validates the installed setup schema, exact `C:\qa\phase0-v3\current` paths, qualified Desktop 0.3.5 executable, scheduled-task principal, and complete task action. Worker and Synth processes must additionally match exact executable and command-line path contracts; Desktop termination uses only the PID published by the worker heartbeat after exact executable/session revalidation.
+The wrapper and harness have no root, task-name, PID, executable, URL, credential-value, password, token, or opaque-argument input. They accept only the same closed mode set and a 1–60 second network duration. Before any fault the harness validates the installed setup schema, exact `C:\qa\phase0-v3\current` paths, qualified Desktop 0.3.5 executable, scheduled-task principal, and complete task action. Task Scheduler can return `user` after registration with `MACHINE\user`, so principal and trigger identities are translated and compared to `setup.json`'s validated `target_user_sid`; task names, paths, action text, trigger shape and delay, logon type, and run level remain exact. Worker and Synth processes must additionally match exact executable and command-line path contracts; Desktop termination uses only the PID published by the worker heartbeat after exact executable/session revalidation.
 
 Each mode is bounded and repeatable:
 
@@ -299,7 +299,9 @@ Each mode is bounded and repeatable:
 - `DiskPressure` creates only 4 KiB under a unique `qualification-tmp` tree, invokes `analyzer.worker.prune_output_retention` with a 1 KiB limit, and removes the tree in `finally`. It never consumes free space to simulate a full drive.
 - `AuthExpiry` calls the production target-auth probe with an explicitly empty environment and a reserved `.invalid` synthetic URL. The expected missing-credential failure occurs before networking and no live credential is read.
 
-Every attempt appends a compact non-secret `innervision-phase0-windows-qualification/v1` record to `C:\qa\phase0-v3\output\qualification.jsonl`. The record includes before/after UTC timestamps, task state and last result, exact-role PIDs, display/session measurements, heartbeat/outcome/state deltas, recovery seconds, cleanup state, and a best-effort count of files in Desktop failed-upload directories. It never records command lines, environment contents, bearer values, URLs, HTTP bodies, or exception text.
+The wrapper serializes launch attempts, snapshots the qualification file's byte cursor before starting the task, and applies a mode-specific 120–300 second deadline. It accepts exactly one new complete UTF-8 JSONL record, verifies its schema, mode, timestamps, non-secret shape, and agreement with Task Scheduler's `LastTaskResult`, and emits that unchanged JSON line as its only standard output. Its `finally` path stops a still-running task and unregisters only the unique temporary name whose description, target SID, elevated interactive principal, and exact action still match; it never scans, stops, or unregisters another qualification task.
+
+Every attempt appends a compact non-secret `innervision-phase0-windows-qualification/v1` record to `C:\qa\phase0-v3\output\qualification.jsonl`. The record includes before/after UTC timestamps, task state and last result, exact-role PIDs, display/session measurements, heartbeat/outcome/state deltas, recovery seconds, cleanup state, a best-effort count of files in Desktop failed-upload directories, and on failure a closed sanitized internal `failure_detail`. It never records command lines, environment contents, bearer values, URLs, HTTP bodies, or external exception text; the terminal error likewise contains only the failure category and sanitized internal detail.
 
 Evaluate a fixed UTC interval with `scripts/summarize-worker-soak.py`:
 

@@ -56,6 +56,9 @@ $rollback = Read-ScriptContract -Path (
 $qualifier = Read-ScriptContract -Path (
     Join-Path $PSScriptRoot 'windows-worker-qualify.ps1'
 )
+$qualificationLauncher = Read-ScriptContract -Path (
+    Join-Path $PSScriptRoot 'windows-worker-qualify-launch.ps1'
+)
 
 $launcherRequiredParameters = @(
     'CatalogRoot',
@@ -84,7 +87,8 @@ foreach ($name in (
     $register.ParameterNames +
     $bootstrap.ParameterNames +
     $rollback.ParameterNames +
-    $qualifier.ParameterNames
+    $qualifier.ParameterNames +
+    $qualificationLauncher.ParameterNames
 )) {
     Assert-True (-not ($name -match (
         '(?i)(password|secret|credential|api.?key|token|bearer)'
@@ -346,6 +350,9 @@ Assert-True ($bootstrapSource.Contains(
 Assert-True ($bootstrapSource.Contains("'windows-worker-qualify.ps1'")) (
     'bootstrap stages the committed qualification harness'
 )
+Assert-True ($bootstrapSource.Contains(
+    "'windows-worker-qualify-launch.ps1'"
+)) 'bootstrap stages the committed qualification operator launcher'
 Assert-True ($bootstrapSource.Contains("'scripts\summarize-worker-soak.py'")) (
     'bootstrap requires the committed soak summary in the source bundle'
 )
@@ -601,6 +608,15 @@ Assert-True ($qualifierSource.Contains(
     "function Get-ExpectedTaskArguments"
 )) 'qualification reconstructs the exact committed task action'
 Assert-True ($qualifierSource.Contains(
+    "function Get-TranslatedSidValue"
+)) 'qualification translates normalized task identities to SIDs'
+Assert-True ($qualifierSource.Contains(
+    "function Test-IdentitySidEqual"
+)) 'qualification compares task principal and trigger identities by SID'
+Assert-True ($qualifierSource.Contains(
+    '-ExpectedSid $Setup.target_user_sid'
+)) 'qualification uses the setup-record SID for task identity checks'
+Assert-True ($qualifierSource.Contains(
     'function Test-ProcessRole'
 )) 'qualification validates exact executable and command-line roles'
 Assert-True (-not ($qualifierSource -match '(?i)Get-Process\s+-(Name|ProcessName)')) (
@@ -726,6 +742,129 @@ Assert-True ($qualifierSource.Contains(
 Assert-True ($qualifierSource.Contains(
     '[System.IO.FileMode]::Append'
 )) 'qualification telemetry is append-only JSONL'
+Assert-True ($qualifierSource.Contains(
+    'failure_detail = $failureDetail'
+)) 'qualification telemetry includes sanitized internal failure detail'
+Assert-True ($qualifierSource.Contains(
+    'function ConvertTo-SanitizedInternalFailureDetail'
+)) 'qualification has a closed failure-detail sanitizer'
+Assert-True ($qualifierSource.Contains(
+    "return 'external_operation_failed'"
+)) 'qualification suppresses external exception details'
+
+$qualificationLauncherSource = $qualificationLauncher.Source
+Assert-True ($qualificationLauncher.ParameterNames.Count -eq 2) (
+    'qualification operator launcher exposes only mode and network duration'
+)
+foreach ($name in @('Mode', 'NetworkOutageSeconds')) {
+    Assert-True ($qualificationLauncher.ParameterNames -contains $name) (
+        "qualification operator launcher parameter $name exists"
+    )
+}
+foreach ($mode in @(
+    'Snapshot',
+    'WorkerCrash',
+    'SynthCrash',
+    'DesktopCrash',
+    'RdpDisconnect',
+    'NetworkOutage',
+    'DiskPressure',
+    'AuthExpiry'
+)) {
+    Assert-True ($qualificationLauncherSource.Contains("'$mode'")) (
+        "qualification operator launcher ValidateSet contains $mode"
+    )
+}
+Assert-True ($qualificationLauncherSource.Contains(
+    "[ValidateRange(1, 60)]"
+)) 'qualification operator launcher caps network duration at sixty seconds'
+Assert-True ($qualificationLauncherSource.Contains(
+    "`$installRoot = 'C:\qa\phase0-v3'"
+)) 'qualification operator launcher pins the installed Phase 0 root'
+Assert-True ($qualificationLauncherSource.Contains(
+    "`$setupSchema = 'innervision-phase0-windows-setup/v1'"
+)) 'qualification operator launcher validates the installed setup schema'
+Assert-True ($qualificationLauncherSource.Contains(
+    'function Assert-RequiredPath'
+)) 'qualification operator launcher validates every required path'
+Assert-True ($qualificationLauncherSource.Contains(
+    '[System.IO.FileAttributes]::ReparsePoint'
+)) 'qualification operator launcher rejects reparse-point path components'
+Assert-True ($qualificationLauncherSource.Contains(
+    'function Assert-NoSecretPropertyNames'
+)) 'qualification operator launcher rejects secret-bearing setup fields'
+Assert-True ($qualificationLauncherSource.Contains(
+    "'target_user_sid'"
+)) 'qualification operator launcher requires the validated target-user SID'
+Assert-True ($qualificationLauncherSource.Contains(
+    'Global\InnervisionPhase0QualificationLaunch'
+)) 'qualification operator launcher serializes concurrent launch attempts'
+Assert-True ($qualificationLauncherSource.Contains(
+    '$identity.User.Value -ceq ''S-1-5-18'''
+)) 'qualification operator launcher explicitly permits LocalSystem'
+Assert-True ($qualificationLauncherSource.Contains(
+    '[System.Security.Principal.WindowsBuiltInRole]::Administrator'
+)) 'qualification operator launcher requires administrator-equivalent rights'
+Assert-True ($qualificationLauncherSource.Contains(
+    '$launchId = [Guid]::NewGuid().ToString(''N'')'
+)) 'qualification operator launcher creates a unique task identity'
+Assert-True ($qualificationLauncherSource.Contains(
+    '-File'', $Setup.qualifier'
+)) 'temporary task invokes only the installed qualification harness'
+Assert-True ($qualificationLauncherSource.Contains(
+    '-Mode'', $QualificationMode'
+)) 'temporary task passes the validated closed mode'
+Assert-True ($qualificationLauncherSource.Contains(
+    '-LogonType Interactive'
+)) 'temporary task uses the target interactive token'
+Assert-True ($qualificationLauncherSource.Contains(
+    '-RunLevel Highest'
+)) 'temporary task runs elevated in the target interactive session'
+Assert-True (-not ($qualificationLauncherSource.Contains(
+    'New-ScheduledTaskTrigger'
+))) 'temporary task has no persistent trigger'
+Assert-True (-not ($qualificationLauncherSource -match '(?i)-Password\b')) (
+    'qualification operator launcher never supplies a task password'
+)
+Assert-True (-not ($qualificationLauncherSource -match '(?i)-Credential\b')) (
+    'qualification operator launcher never accepts a credential object'
+)
+Assert-True ($qualificationLauncherSource.Contains(
+    'function Assert-OwnedTemporaryTask'
+)) 'qualification operator launcher fingerprints its temporary task'
+Assert-True ($qualificationLauncherSource.Contains(
+    '[string]$Task.Description -cne $Description'
+)) 'temporary-task ownership includes the unique description'
+Assert-True ($qualificationLauncherSource.Contains(
+    'Stop-ScheduledTask'
+)) 'qualification operator launcher stops its running temporary task'
+Assert-True ($qualificationLauncherSource.Contains(
+    'Unregister-ScheduledTask'
+)) 'qualification operator launcher unregisters its temporary task'
+Assert-True ($qualificationLauncherSource.Contains(
+    'Remove-OwnedTemporaryTask'
+)) 'qualification operator launcher cleans up through ownership validation'
+Assert-True ($qualificationLauncherSource.Contains(
+    'function Get-AppendedQualificationRecordLine'
+)) 'qualification operator launcher reads only bytes appended after launch'
+Assert-True ($qualificationLauncherSource.Contains(
+    "throw 'qualification_record_count_mismatch'"
+)) 'qualification operator launcher requires exactly one appended record'
+Assert-True ($qualificationLauncherSource.Contains(
+    '$taskResult = [int64]$taskInfo.LastTaskResult'
+)) 'qualification operator launcher verifies the scheduled-task result'
+Assert-True ($qualificationLauncherSource.Contains(
+    'if ($recordValidated -and $null -ne $recordLine)'
+)) 'qualification operator launcher emits only a fully validated record'
+Assert-True ($qualificationLauncherSource.Contains(
+    'Write-Output $recordLine'
+)) 'qualification operator launcher emits the exact appended JSON record'
+Assert-True (-not ($qualificationLauncherSource.Contains(
+    'Write-Host'
+))) 'qualification operator launcher has no additional host output'
+Assert-True ($qualificationLauncherSource.Contains(
+    '$modeTimeoutSeconds = @{'
+)) 'qualification operator launcher defines bounded per-mode deadlines'
 
 Write-Host (
     "windows-worker static tests passed ($assertionCount assertions)."
