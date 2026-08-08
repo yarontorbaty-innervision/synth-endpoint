@@ -17,6 +17,7 @@ from typing import Any, BinaryIO, cast
 import pytest
 from PIL import Image, ImageDraw
 
+from analyzer import worker as worker_module
 from analyzer.preflight import PreflightConfig, Provider
 from analyzer.variation_catalog import (
     ALGORITHM_VERSION,
@@ -2100,6 +2101,15 @@ def test_process_tree_teardown_uses_platform_specific_boundaries() -> None:
         (unix_process.pid, signal.SIGKILL),
     ]
     assert unix_process.kill_count == 1
+
+
+def test_process_group_default_is_import_safe_without_os_killpg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(os, "killpg", raising=False)
+
+    with pytest.raises(OSError, match="unavailable"):
+        worker_module._default_kill_group(1234, signal.SIGTERM)
 
 
 def test_preflight_failure_stops_before_manifest_or_gui(tmp_path: Path) -> None:

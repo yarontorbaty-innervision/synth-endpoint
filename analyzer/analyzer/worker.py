@@ -987,13 +987,22 @@ def _default_launch_process(
     )
 
 
+def _default_kill_group(process_id: int, selected_signal: int) -> None:
+    """Signal a POSIX process group without breaking module import on Windows."""
+
+    kill_group = getattr(os, "killpg", None)
+    if kill_group is None:
+        raise OSError("Process-group signaling is unavailable on this platform.")
+    kill_group(process_id, selected_signal)
+
+
 def terminate_process_tree(
     process: ProcessHandle,
     grace_seconds: float = 5.0,
     *,
     platform_name: str | None = None,
     command_runner: Callable[..., object] = subprocess.run,
-    kill_group: Callable[[int, int], None] = os.killpg,
+    kill_group: Callable[[int, int], None] = _default_kill_group,
 ) -> None:
     """Terminate a launched process and all descendants on Windows or Unix."""
 
