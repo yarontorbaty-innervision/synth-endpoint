@@ -649,45 +649,6 @@ class SimplePlayer:
                         action_entry["elements"] = self._visible_elements_list(elements)
                         self.session_log.append(action_entry)
                 
-                if not screen_actions:
-                    for elem_id, elem in elements.items():
-                        if 'btn' in elem_id or 'button' in elem_id:
-                            fallback_action = {'type': 'click', 'element_id': elem_id}
-                            workflow_action_id = f"{screen_id}:fallback:{elem_id}"
-                            self._active_workflow_action_id = workflow_action_id
-                            await self._before_action(fallback_action)
-                            # Scroll element into view with mouse wheel
-                            elements = await self.ensure_element_visible(elem_id, elements)
-                            if elem_id in elements:
-                                elem = elements[elem_id]
-                            x = self.window_offset[0] + elem['centerX']
-                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
-                            await self._move_for_action(
-                                x,
-                                y,
-                                fallback_action,
-                                before_click=True,
-                            )
-                            click_ts, ground_truth_text = await self._click_and_capture()
-                            fallback_entry = {
-                                "timestamp": click_ts,
-                                "event": "action",
-                                "screen_id": screen_id,
-                                "screen_name": screen_name,
-                                "action_type": "CLICK",
-                                "target": elem_id,
-                                "workflow_action_id": workflow_action_id,
-                                "success": True,
-                                "iteration": iteration + 1,
-                                "screen_index": i + 1,
-                                "ground_truth_text": ground_truth_text,
-                            }
-                            if elem_id in elements:
-                                fallback_entry.update(self._normalize_bbox(elements[elem_id]))
-                            fallback_entry["elements"] = self._visible_elements_list(elements)
-                            self.session_log.append(fallback_entry)
-                            break
-                
                 # Maybe distract between screens
                 if self.distractor and screen_num < total_screens and self.distractor.should_distract():
                     await self.distractor.perform_distraction()

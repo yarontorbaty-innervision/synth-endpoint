@@ -794,40 +794,6 @@ class VerifiedOrchestrator:
                         # Re-focus main app
                         await self.focus_window()
                 
-                if not screen_actions:
-                    for elem_id, elem in elements.items():
-                        if 'btn' in elem_id or 'button' in elem_id:
-                            fallback_action = {
-                                'id': f"{screen_id}:fallback:{elem_id}",
-                                'type': 'click',
-                                'element_id': elem_id,
-                            }
-                            success, action_events = await self.execute_verified(
-                                fallback_action,
-                                elements,
-                            )
-                            for evt in action_events:
-                                entry = {
-                                    "timestamp": evt["timestamp"],
-                                    "event": "action",
-                                    "screen_id": screen_id,
-                                    "screen_name": screen_name,
-                                    "action_type": evt["action_type"],
-                                    "target": evt["target"],
-                                    "workflow_action_id": evt["workflow_action_id"],
-                                    "success": success,
-                                    "iteration": iteration + 1,
-                                    "screen_index": i + 1,
-                                    "ground_truth_text": evt["ground_truth_text"],
-                                }
-                                if "value" in evt:
-                                    entry["value"] = evt["value"]
-                                if evt.get("target") and evt["target"] in elements:
-                                    entry.update(self._normalize_bbox(elements[evt["target"]]))
-                                entry["elements"] = self._visible_elements_list(elements)
-                                self.session_log.append(entry)
-                            break
-                
                 # Maybe distract between screens
                 if self.distractor and screen_num < total_screens and self.distractor.should_distract():
                     await self.distractor.perform_distraction()

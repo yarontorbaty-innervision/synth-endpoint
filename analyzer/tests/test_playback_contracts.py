@@ -820,3 +820,12 @@ def test_explicit_scroll_anchors_in_content_or_fails_without_bounds(
     else:
         assert success is False
         assert player.os.events == []
+
+
+def test_players_never_invent_fallback_clicks_for_actionless_screens() -> None:
+    orchestrator_root = Path(__file__).resolve().parents[1] / "analyzer" / "orchestrator"
+
+    for filename in ("simple_player.py", "verified_orchestrator.py"):
+        source = (orchestrator_root / filename).read_text(encoding="utf-8")
+        assert ":fallback:" not in source
+        assert "if not screen_actions:" not in source
