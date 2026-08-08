@@ -900,6 +900,9 @@ function Write-SetupRecord {
     $temporaryPath = Join-Path $InstallRoot (
         'setup.json.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     )
+    $backupPath = Join-Path $InstallRoot (
+        'setup.json.' + [Guid]::NewGuid().ToString('N') + '.backup'
+    )
     $json = $Record | ConvertTo-Json -Depth 6
     $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
     try {
@@ -916,7 +919,8 @@ function Write-SetupRecord {
             Assert-NotReparsePoint `
                 -Item $setupItem `
                 -Description 'Setup record'
-            [System.IO.File]::Replace($temporaryPath, $setupPath, $null)
+            [System.IO.File]::Replace($temporaryPath, $setupPath, $backupPath)
+            Remove-Item -LiteralPath $backupPath -Force
         } else {
             [System.IO.File]::Move($temporaryPath, $setupPath)
         }
@@ -924,6 +928,12 @@ function Write-SetupRecord {
         if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
             Remove-Item `
                 -LiteralPath $temporaryPath `
+                -Force `
+                -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
+            Remove-Item `
+                -LiteralPath $backupPath `
                 -Force `
                 -ErrorAction SilentlyContinue
         }
