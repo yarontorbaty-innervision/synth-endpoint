@@ -82,7 +82,7 @@ def _is_login_screen(screen: dict[str, Any]) -> bool:
 
 
 
-def find_npm() -> str | None:
+def find_npm() -> str:
     """Find npm executable - prefer bundled Node.js version."""
     import platform
     is_win = platform.system() == 'Windows'
@@ -174,7 +174,7 @@ def generate_electron_app(
     return output_dir
 
 
-def find_pyinstaller() -> str | None:
+def find_pyinstaller() -> str:
     """Find pyinstaller executable - prefer bundled Python's version."""
     import platform
     is_win = platform.system() == 'Windows'
@@ -383,12 +383,18 @@ const autoRunOptions = {{
   distractionFreq: parseFloat(getArgValue('--distraction-freq') || '0.2'),
   cleanup: !hasArg('--no-cleanup'),
   loop: hasArg('--loop'),
-  verifySampleRate: parseFloat(getArgValue('--verify-sample-rate') || '1.0'),
+  verifySampleRate: parseFloat(getArgValue('--verify-sample-rate') || '0.10'),
   geminiModel: getArgValue('--gemini-model') || 'gemini-3.5-flash-lite',
   behaviorProfile,
   behaviorSeed: getArgValue('--behavior-seed'),
   noTypos: hasArg('--no-typos'),
 }};
+let autoRunExitStarted = false;
+function exitAutoRun(code) {{
+  if (!autoRun || autoRunExitStarted) return;
+  autoRunExitStarted = true;
+  app.exit(Number.isInteger(code) ? code : 1);
+}}
 console.log('[Args]', process.argv.join(' '));
 console.log('[auto-run]', autoRun, '[options]', JSON.stringify(autoRunOptions), '[output]', getArgValue('--output'));
 
@@ -500,7 +506,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const distractionFreq = options.distractionFreq || 0.2;
   const cleanup = options.cleanup !== false;  // Default true
   const loop = options.loop || false;
-  const verifySampleRate = Number.isFinite(options.verifySampleRate) ? options.verifySampleRate : 1.0;
+  const verifySampleRate = Number.isFinite(options.verifySampleRate) ? options.verifySampleRate : 0.10;
   const geminiModel = options.geminiModel || 'gemini-3.5-flash-lite';
   const requestedBehaviorProfile = String(options.behaviorProfile || '').toLowerCase();
   const behaviorProfile = ['off', 'normal', 'careful', 'deterministic'].includes(requestedBehaviorProfile)
@@ -520,6 +526,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     const workflowContent = fs.readFileSync(asarWorkflowPath, 'utf8');
     fs.writeFileSync(tempWorkflowPath, workflowContent);
   }} catch (err) {{
+    exitAutoRun(1);
     return {{ success: false, error: 'Cannot read workflow: ' + err.message }};
   }}
 
@@ -584,7 +591,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
-    const pythonCmd = isWin ? 'python' : 'python3';
+    const pythonCmd = process.env.SYNTH_PYTHON_EXECUTABLE || (isWin ? 'python' : 'python3');
     cmd = pythonCmd;
     args = [pythonScript, '--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
     if (behaviorProfile) args.push('--behavior-profile', behaviorProfile);
@@ -650,23 +657,24 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       orchestratorProcess = null;
       // Clean up temp file
       try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
+      exitAutoRun(1);
     }});
 
     orchestratorProcess.on('close', (code) => {{
       console.log('[Orchestrator] exited with code', code);
+      const exitCode = Number.isInteger(code) ? code : 1;
       orchestratorProcess = null;
-      safeSend('orchestrator-stopped', code);
+      safeSend('orchestrator-stopped', exitCode);
       // Clean up temp file
       try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
-      if (autoRun && code === 0) {{
-        app.quit();
-      }}
+      exitAutoRun(exitCode);
     }});
 
     return {{ success: true }};
   }} catch (err) {{
     console.error('[Orchestrator] Failed to start:', err);
     try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
+    exitAutoRun(1);
     return {{ success: false, error: err.message }};
   }}
 }});

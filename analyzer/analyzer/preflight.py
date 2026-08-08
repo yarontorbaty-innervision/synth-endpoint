@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Protocol, Union  # noqa: UP035 - local test runner uses Python 3.9
+from typing import Any, Protocol, Union, cast  # noqa: UP035 - local test runner uses Python 3.9
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -30,6 +30,58 @@ DEFAULT_MIN_DISPLAY_WIDTH = 1920
 DEFAULT_MIN_DISPLAY_HEIGHT = 1080
 DEFAULT_TIMEOUT_SECONDS = 5.0
 TARGET_AUTH_TOKEN_ENV = "SYNTH_TARGET_AUTH_TOKEN"
+_CHILD_ENVIRONMENT_NAMES = frozenset(
+    {
+        "APPDATA",
+        "COMSPEC",
+        "DISPLAY",
+        "HOME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LANG",
+        "LC_ALL",
+        "LOCALAPPDATA",
+        "PATH",
+        "PATHEXT",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "USERPROFILE",
+        "WAYLAND_DISPLAY",
+        "WINDIR",
+        "XAUTHORITY",
+    }
+)
+_PROVIDER_CREDENTIAL_ENVIRONMENT_NAMES = frozenset(
+    {
+        "ANTHROPIC_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AZURE_OPENAI_API_KEY",
+        "COHERE_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GROQ_API_KEY",
+        "HF_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+        "MISTRAL_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "XAI_API_KEY",
+    }
+)
+RESERVED_TARGET_AUTH_ENVIRONMENT_NAMES = frozenset(
+    name.casefold()
+    for name in _CHILD_ENVIRONMENT_NAMES | _PROVIDER_CREDENTIAL_ENVIRONMENT_NAMES
+)
 
 DetailValue = Union[str, int, float, bool, None]  # noqa: UP007
 
@@ -189,7 +241,10 @@ def _default_http_get(
     headers: Mapping[str, str],
     timeout: float,
 ) -> HTTPResponse:
-    return httpx.get(url, headers=headers, timeout=timeout, follow_redirects=False)
+    return cast(
+        HTTPResponse,
+        httpx.get(url, headers=headers, timeout=timeout, follow_redirects=False),
+    )
 
 
 def _default_path_is_file(path: Path) -> bool:
@@ -458,6 +513,12 @@ _ENVIRONMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
+def is_reserved_target_auth_environment_name(value: str) -> bool:
+    """Return whether *value* has a child-runtime or provider-secret role."""
+
+    return value.casefold() in RESERVED_TARGET_AUTH_ENVIRONMENT_NAMES
+
+
 def _safe_http_url(
     value: str,
     *,
@@ -505,10 +566,16 @@ def probe_target_auth(
             "Target authentication probe URL is invalid or unsafe.",
             details,
         )
-    if not _ENVIRONMENT_NAME.fullmatch(token_env):
+    if not isinstance(token_env, str) or not _ENVIRONMENT_NAME.fullmatch(token_env):
         return _fail(
             "target_auth",
             "Target authentication credential environment name is invalid.",
+            details,
+        )
+    if is_reserved_target_auth_environment_name(token_env):
+        return _fail(
+            "target_auth",
+            "Target authentication credential environment name is reserved.",
             details,
         )
     if timeout_seconds <= 0:

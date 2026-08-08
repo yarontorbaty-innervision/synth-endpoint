@@ -705,8 +705,10 @@ def test_plan_is_read_only_and_reports_bounded_requests(tmp_path: Path) -> None:
     )
 
     assert plan["dry_run"] is True
+    assert plan["batches"] == plan["projected_batches"]
     assert plan["projected_calls"] == 0
     assert plan["fallback_batches"] > 0
+    assert plan["fallback_batches"] == plan["projected_batches"]
     assert plan["status"] == "fallback"
     assert not cache_path.exists()
 

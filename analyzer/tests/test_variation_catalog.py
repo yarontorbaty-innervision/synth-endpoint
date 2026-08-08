@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from analyzer import variation_catalog as variation_catalog_module
 from analyzer.variation_catalog import (
+    ALGORITHM_VERSION,
+    DURATION_ESTIMATION_VERSION,
     MAX_WAIT_MS,
     MIN_WAIT_MS,
+    duration_estimation_contract,
+    estimate_expected_duration_seconds,
     generate_variation_catalog,
     generate_workflow_variation,
     iter_catalog_workflows,
+    publish_directory_no_replace,
     sha256_file,
     sha256_tree,
     validate_workflow_integrity,
@@ -220,6 +230,25 @@ def test_hundreds_are_unique_and_seeded_generation_is_deterministic() -> None:
     assert generate_workflow_variation(base, index=0, seed=772) != first[0]
 
 
+def test_default_ten_scenarios_cover_required_business_profiles() -> None:
+    workflows = [
+        generate_workflow_variation(_base_workflow(), index=index) for index in range(10)
+    ]
+    profiles = {workflow["catalog"]["business_profile"] for workflow in workflows}
+
+    assert {
+        "clinic",
+        "crm",
+        "facilities",
+        "finance",
+        "hr",
+        "inventory",
+        "logistics",
+        "order_entry",
+        "reporting",
+    } <= profiles
+
+
 def test_actions_repair_to_valid_screens_targets_options_and_waits() -> None:
     for index in range(25):
         workflow = generate_workflow_variation(_base_workflow(), index=index, seed=90210)
@@ -353,6 +382,9 @@ def test_catalog_manifest_and_files_repeat_for_the_same_seed(tmp_path: Path) -> 
     )
 
     assert first_manifest == second_manifest
+    assert first_manifest["algorithm_version"] == ALGORITHM_VERSION
+    assert first_manifest["duration_estimation"]["version"] == DURATION_ESTIMATION_VERSION
+    assert first_manifest["target_environments"] == ["stage"]
     assert first_manifest["count"] == 12
     assert len({entry["workflow_sha256"] for entry in first_manifest["entries"]}) == 12
     assert list(iter_catalog_workflows(first_dir)) == list(
@@ -361,6 +393,191 @@ def test_catalog_manifest_and_files_repeat_for_the_same_seed(tmp_path: Path) -> 
     for entry in first_manifest["entries"]:
         workflow_path = first_dir / entry["workflow_path"]
         assert sha256_file(workflow_path) == entry["workflow_sha256"]
+        assert entry["expected_duration_seconds"] > 0
+        assert entry["target_environments"] == ["stage"]
+        assert entry["weight"] == 1.0
+
+
+def test_expected_duration_is_deterministic_and_tracks_timing_inputs() -> None:
+    workflow = {
+        "actions": [
+            {"type": "wait", "duration": 1_250, "delay_before": 0},
+            {
+                "type": "type",
+                "value": "Regional account, west",
+                "typing_speed": 40,
+                "delay_before": 500,
+            },
+            {"type": "select", "delay_before": 250},
+            {"type": "click", "delay_before": 300},
+        ]
+    }
+    slower = json.loads(json.dumps(workflow))
+    slower["actions"][1]["typing_speed"] = 25
+    longer = json.loads(json.dumps(workflow))
+    longer["actions"][1]["value"] += " with additional notes"
+
+    estimate = estimate_expected_duration_seconds(workflow)
+
+    assert estimate == estimate_expected_duration_seconds(workflow)
+    assert estimate_expected_duration_seconds(slower) > estimate
+    assert estimate_expected_duration_seconds(longer) > estimate
+    assert estimate > 1.25 + 0.5 + 0.25 + 0.3
+    assert estimate_expected_duration_seconds(
+        {"actions": [{"type": "wait", "duration": 10}]}
+    ) == 1
+    assert duration_estimation_contract()["rounding"] == "ceiling_seconds"
+
+
+@pytest.mark.parametrize(
+    ("target_environments", "weight", "message"),
+    [
+        ([], 1.0, "at least one"),
+        ([""], 1.0, "1 to 64"),
+        (["../prod"], 1.0, "letters, digits"),
+        (["stage"], 0.0, "positive"),
+        (["stage"], float("inf"), "positive"),
+    ],
+)
+def test_catalog_rejects_invalid_environment_allowlists_and_weights_before_writing(
+    tmp_path: Path,
+    target_environments: list[str],
+    weight: float,
+    message: str,
+) -> None:
+    base_path = _write_base(tmp_path / "base.json")
+    output = tmp_path / "catalog"
+
+    with pytest.raises(ValueError, match=message):
+        generate_variation_catalog(
+            output,
+            count=1,
+            base_workflow_paths=[base_path],
+            target_environments=target_environments,
+            weight=weight,
+        )
+
+    assert not output.exists()
+
+
+def test_catalog_records_custom_environment_allowlist_and_weight(tmp_path: Path) -> None:
+    base_path = _write_base(tmp_path / "base.json")
+    manifest = generate_variation_catalog(
+        tmp_path / "catalog",
+        count=2,
+        base_workflow_paths=[base_path],
+        target_environments=["qa", "stage", "qa"],
+        weight=2.5,
+    )
+    other_manifest = generate_variation_catalog(
+        tmp_path / "other-catalog",
+        count=2,
+        base_workflow_paths=[base_path],
+        target_environments=["stage"],
+        weight=1.0,
+    )
+
+    assert manifest["target_environments"] == ["qa", "stage"]
+    assert all(entry["target_environments"] == ["qa", "stage"] for entry in manifest["entries"])
+    assert all(entry["weight"] == 2.5 for entry in manifest["entries"])
+    assert manifest["catalog_sha256"] != other_manifest["catalog_sha256"]
+    catalog_identity = {
+        "algorithm_version": manifest["algorithm_version"],
+        "entries": [
+            {
+                "app_sha256": entry["app_sha256"],
+                "expected_duration_seconds": entry["expected_duration_seconds"],
+                "id": entry["id"],
+                "target_environments": entry["target_environments"],
+                "weight": entry["weight"],
+                "workflow_sha256": entry["workflow_sha256"],
+            }
+            for entry in manifest["entries"]
+        ],
+        "materialized_apps": manifest["materialized_apps"],
+        "target_environments": manifest["target_environments"],
+    }
+    assert manifest["catalog_sha256"] == hashlib.sha256(
+        json.dumps(
+            catalog_identity,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    catalog_identity["target_environments"] = ["stage"]
+    assert manifest["catalog_sha256"] != hashlib.sha256(
+        json.dumps(
+            catalog_identity,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    assert manifest["total_expected_duration_seconds"] == sum(
+        entry["expected_duration_seconds"] for entry in manifest["entries"]
+    )
+
+
+def test_publish_directory_no_replace_preserves_existing_destination(
+    tmp_path: Path,
+) -> None:
+    staging = tmp_path / "staging"
+    destination = tmp_path / "catalog"
+    staging.mkdir()
+    destination.mkdir()
+    (staging / "manifest.json").write_text("staged", encoding="utf-8")
+    sentinel = destination / "sentinel.txt"
+    sentinel.write_text("preserve", encoding="utf-8")
+
+    with pytest.raises(FileExistsError, match="Refusing to replace immutable"):
+        publish_directory_no_replace(staging, destination)
+
+    assert staging.is_dir()
+    assert sentinel.read_text(encoding="utf-8") == "preserve"
+    assert not (destination / "manifest.json").exists()
+
+
+def test_immutable_publish_never_replaces_destination_created_during_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_path = _write_base(tmp_path / "base.json")
+    output = tmp_path / "catalog"
+    build_started = threading.Event()
+    allow_build_to_finish = threading.Event()
+    original_generate = variation_catalog_module.generate_workflow_variation
+
+    def blocked_generate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        build_started.set()
+        if not allow_build_to_finish.wait(timeout=10):
+            raise AssertionError("test did not release the catalog build")
+        return original_generate(*args, **kwargs)
+
+    monkeypatch.setattr(
+        variation_catalog_module,
+        "generate_workflow_variation",
+        blocked_generate,
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(
+            generate_variation_catalog,
+            output,
+            count=1,
+            base_workflow_paths=[base_path],
+            immutable_output=True,
+        )
+        assert build_started.wait(timeout=10)
+        output.mkdir()
+        sentinel = output / "concurrent-owner.txt"
+        sentinel.write_text("preserve", encoding="utf-8")
+        allow_build_to_finish.set()
+        with pytest.raises(FileExistsError, match="Refusing to replace immutable"):
+            future.result(timeout=10)
+
+    assert sentinel.read_text(encoding="utf-8") == "preserve"
+    assert not (output / "manifest.json").exists()
+    assert not list(tmp_path.glob(".catalog.variation-catalog-*"))
 
 
 def test_workflows_only_regeneration_preserves_materialized_apps(tmp_path: Path) -> None:

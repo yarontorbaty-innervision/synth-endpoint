@@ -221,6 +221,62 @@ def test_orchestrator_parser_rejects_api_key_argv_without_echoing_value(
     assert "orchestrator-argv-secret" not in error_output
 
 
+@pytest.mark.parametrize(
+    ("sample_rate_arguments", "expected"),
+    [
+        ([], 0.10),
+        (["--verify-sample-rate", "0"], 0.0),
+        (["--verify-sample-rate", "0.25"], 0.25),
+        (["--verify-sample-rate", "1"], 1.0),
+    ],
+)
+def test_orchestrator_parser_defaults_and_preserves_sample_rate_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    sample_rate_arguments: list[str],
+    expected: float,
+) -> None:
+    monkeypatch.setattr(orchestrator_main, "argparse", argparse, raising=False)
+    monkeypatch.setattr(
+        orchestrator_main,
+        "BEHAVIOR_PROFILES",
+        BEHAVIOR_PROFILES,
+        raising=False,
+    )
+
+    args = orchestrator_main.build_parser().parse_args(
+        ["--workflow", "workflow.json", *sample_rate_arguments]
+    )
+
+    assert args.verify_sample_rate == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "sample_rate",
+    ["not-a-number", "nan", "inf", "-inf", "-0.01", "1.01"],
+)
+def test_orchestrator_parser_rejects_invalid_sample_rates(
+    monkeypatch: pytest.MonkeyPatch,
+    sample_rate: str,
+) -> None:
+    monkeypatch.setattr(orchestrator_main, "argparse", argparse, raising=False)
+    monkeypatch.setattr(
+        orchestrator_main,
+        "BEHAVIOR_PROFILES",
+        BEHAVIOR_PROFILES,
+        raising=False,
+    )
+
+    with pytest.raises(SystemExit):
+        orchestrator_main.build_parser().parse_args(
+            [
+                "--workflow",
+                "workflow.json",
+                "--verify-sample-rate",
+                sample_rate,
+            ]
+        )
+
+
 def test_orchestrator_missing_gemini_environment_key_fails_before_work(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -240,6 +296,27 @@ def test_orchestrator_missing_gemini_environment_key_fails_before_work(
 
     assert success is False
     assert "Set GEMINI_API_KEY in the environment." in capsys.readouterr().out
+
+
+def test_orchestrator_rejects_unpriced_gemini_model_before_work(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "environment-only-key")
+    monkeypatch.setattr(orchestrator_main, "os", os, raising=False)
+    args = SimpleNamespace(
+        gemini_model="gemini-unpriced-preview",
+        verify_sample_rate=0.1,
+        llm_usage_path=None,
+        verify=True,
+        provider="gemini",
+        smart_distractions=False,
+    )
+
+    success = asyncio.run(orchestrator_main.run(args))
+
+    assert success is False
+    assert "not present in the verification price card" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

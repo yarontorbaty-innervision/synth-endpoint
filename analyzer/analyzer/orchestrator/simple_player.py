@@ -28,6 +28,7 @@ class SimplePlayer:
         self.screen_width, self.screen_height = pyautogui.size()
         self.session_log = []
         self.session_start = datetime.now().isoformat()
+        self._active_workflow_action_id = None
         import tempfile
         if screenshots_dir is None:
             screenshots_dir = os.path.join(tempfile.gettempdir(), 'synth-screenshots')
@@ -201,6 +202,10 @@ class SimplePlayer:
                 "action_type": "SCROLL",
                 "direction": direction,
                 "target": element_id,
+                "workflow_action_id": (
+                    getattr(self, "_active_workflow_action_id", None)
+                    or f"implicit-scroll:{element_id}"
+                ),
                 "element_cy": cy,
                 "safe_bottom": safe_bottom,
                 "scroll_iteration": scroll_num + 1,
@@ -347,10 +352,14 @@ class SimplePlayer:
                 
                 screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
-                for action in screen_actions:
+                for action_index, action in enumerate(screen_actions):
                     # Check for pause (cross-platform)
                     await check_pause()
                     await self._before_action(action)
+                    workflow_action_id = str(
+                        action.get('id') or f"{screen_id}:action:{action_index + 1}"
+                    )
+                    self._active_workflow_action_id = workflow_action_id
                     
                     action_type = (action.get('type') or '').lower()
                     target = action.get('target_element_id') or action.get('element_id')
@@ -520,7 +529,30 @@ class SimplePlayer:
                             click_ts, click_gt = await self._click_and_capture()
                             display_text = "<password>" if password else text
                             print(f"   ⌨️  Typing at ({x},{y}): {display_text}")
-                            action_events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": target or "input"})
+                            action_events.append({
+                                "timestamp": click_ts,
+                                "ground_truth_text": click_gt,
+                                "action_type": "CLICK",
+                                "target": target or "input",
+                                "workflow_action_id": workflow_action_id,
+                            })
+                            type_ts, type_gt = await self._type_and_capture(
+                                text,
+                                action,
+                                password=password,
+                            )
+                            action_events.append({
+                                "timestamp": type_ts,
+                                "ground_truth_text": type_gt,
+                                "action_type": action.get('type', 'type'),
+                                "target": target or "",
+                                "value": text,
+                                "workflow_action_id": workflow_action_id,
+                            })
+
+                            if self.distractor and self.distractor.should_distract():
+                                await self.distractor.perform_distraction()
+                                await self.focus_window()
                         else:
                             display_text = "<password>" if password else text
                             print(f"   ⚠️  Cannot type '{display_text}': target '{target}' not found")
@@ -528,17 +560,6 @@ class SimplePlayer:
                             action_timestamp = datetime.now().isoformat()
                             ground_truth_text = await self.get_screen_text()
                             action_events = None
-                            continue
-                        type_ts, type_gt = await self._type_and_capture(
-                            text,
-                            action,
-                            password=password,
-                        )
-                        action_events.append({"timestamp": type_ts, "ground_truth_text": type_gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text})
-                        
-                        if self.distractor and self.distractor.should_distract():
-                            await self.distractor.perform_distraction()
-                            await self.focus_window()
                     
                     elif action_type == 'hover' and x is not None and y is not None:
                         print(f"   👆 Hover at ({x},{y})")
@@ -595,6 +616,7 @@ class SimplePlayer:
                                 "screen_name": screen_name,
                                 "action_type": evt["action_type"],
                                 "target": evt["target"],
+                                "workflow_action_id": evt["workflow_action_id"],
                                 "success": action_success,
                                 "iteration": iteration + 1,
                                 "screen_index": i + 1,
@@ -614,6 +636,7 @@ class SimplePlayer:
                             "screen_name": screen_name,
                             "action_type": action.get('type', ''),
                             "target": target,
+                            "workflow_action_id": workflow_action_id,
                             "success": action_success,
                             "iteration": iteration + 1,
                             "screen_index": i + 1,
@@ -630,6 +653,8 @@ class SimplePlayer:
                     for elem_id, elem in elements.items():
                         if 'btn' in elem_id or 'button' in elem_id:
                             fallback_action = {'type': 'click', 'element_id': elem_id}
+                            workflow_action_id = f"{screen_id}:fallback:{elem_id}"
+                            self._active_workflow_action_id = workflow_action_id
                             await self._before_action(fallback_action)
                             # Scroll element into view with mouse wheel
                             elements = await self.ensure_element_visible(elem_id, elements)
@@ -651,6 +676,7 @@ class SimplePlayer:
                                 "screen_name": screen_name,
                                 "action_type": "CLICK",
                                 "target": elem_id,
+                                "workflow_action_id": workflow_action_id,
                                 "success": True,
                                 "iteration": iteration + 1,
                                 "screen_index": i + 1,

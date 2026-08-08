@@ -1969,8 +1969,10 @@ def plan_catalog_enrichment(
         status = "partial" if projected_calls or cache_hits else "fallback"
     else:
         status = "ready"
+    projected_batches = sum(item["batches"] for item in workflows_plan)
     return {
         "batch_size": config.batch_size,
+        "batches": projected_batches,
         "cache_hits": cache_hits,
         "dry_run": True,
         "fallback_batches": sum(item["fallback_batches"] for item in workflows_plan),
@@ -1979,6 +1981,7 @@ def plan_catalog_enrichment(
         "max_slots_per_workflow": config.max_slots_per_workflow,
         "max_usd": config.max_usd,
         "model": config.model,
+        "projected_batches": projected_batches,
         "projected_calls": projected_calls,
         "prompt_version": config.prompt_version,
         "reserved_max_usd": round(reserved_usd, 8),

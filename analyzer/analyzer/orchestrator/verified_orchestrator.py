@@ -50,6 +50,7 @@ class VerifiedOrchestrator:
         self.stats = {"total": 0, "success": 0, "failed": 0, "retried": 0, "distractions": 0}
         self.session_log = []
         self.session_start = datetime.now().isoformat()
+        self._active_workflow_action_id = None
         self._scroll_down_sign = -1  # pyautogui convention; auto-calibrated on first scroll
     
     async def connect(self, max_retries: int = 10, delay: float = 1.0):
@@ -213,6 +214,10 @@ class VerifiedOrchestrator:
                 "action_type": "SCROLL",
                 "direction": direction,
                 "target": element_id,
+                "workflow_action_id": (
+                    getattr(self, "_active_workflow_action_id", None)
+                    or f"implicit-scroll:{element_id}"
+                ),
                 "element_cy": cy,
                 "safe_bottom": safe_bottom,
                 "scroll_iteration": scroll_num + 1,
@@ -309,11 +314,30 @@ class VerifiedOrchestrator:
         gt = await self.get_screen_text()
         return ts, gt, _ground_truth_has_value(gt, target, expected_value)
 
-    async def execute_verified(self, action: dict, elements: dict) -> tuple[bool, list[dict]]:
+    async def execute_verified(
+        self,
+        action: dict,
+        elements: dict,
+        workflow_action_id: str | None = None,
+    ) -> tuple[bool, list[dict]]:
         action_type = (action.get('type') or '').lower()
         target = action.get('target_element_id') or action.get('element_id')
+        workflow_action_id = str(
+            workflow_action_id
+            or action.get('id')
+            or (
+                f"{action.get('screen_id') or action.get('screen') or 'unknown'}:"
+                f"{action_type or 'unknown'}:{target or action.get('target_screen_id') or 'none'}"
+            )
+        )
+        self._active_workflow_action_id = workflow_action_id
         self.stats["total"] += 1
         events: list[dict] = []
+
+        def finish(success: bool, action_events: list[dict]) -> tuple[bool, list[dict]]:
+            for event in action_events:
+                event["workflow_action_id"] = workflow_action_id
+            return success, action_events
 
         for attempt in range(self.max_retries + 1):
             # Ensure target is scrolled into the visible viewport, then resolve coords
@@ -375,7 +399,7 @@ class VerifiedOrchestrator:
                 gt = await self.get_screen_text()
                 self.stats["success"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "wait", "target": target or ""}]
-                return (True, events)
+                return finish(True, events)
             # Handle navigate (no coordinates needed)
             if action_type == 'navigate':
                 target_sid = action.get('target_screen_id')
@@ -387,13 +411,13 @@ class VerifiedOrchestrator:
                     gt = await self.get_screen_text()
                     self.stats["success"] += 1
                     events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": target_sid}]
-                    return (True, events)
+                    return finish(True, events)
                 ts = datetime.now().isoformat()
                 gt = await self.get_screen_text()
                 print(f"   ⚠️  Navigate with no target_screen_id")
                 self.stats["failed"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": ""}]
-                return (False, events)
+                return finish(False, events)
 
             # Handle explicit wheel actions without requiring coordinates
             if action_type == 'scroll':
@@ -407,7 +431,7 @@ class VerifiedOrchestrator:
                         "action_type": "scroll",
                         "target": target or "",
                     }]
-                    return (False, events)
+                    return finish(False, events)
                 ticks = self.behavior.normalize_scroll_amount(action)
                 print(f"   📜 Scrolling {ticks:+d} wheel tick(s)")
                 self.os.scroll(ticks)
@@ -421,7 +445,7 @@ class VerifiedOrchestrator:
                     "action_type": "scroll",
                     "target": target or "",
                 }]
-                return (True, events)
+                return finish(True, events)
             
             # Pre-flight bounds check — corrective action before any mouse movement
             if x is not None and y is not None:
@@ -451,7 +475,12 @@ class VerifiedOrchestrator:
                     ts = datetime.now().isoformat()
                     gt = await self.get_screen_text()
                     self.stats["failed"] += 1
-                    return (False, [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}])
+                    return finish(False, [{
+                        "timestamp": ts,
+                        "ground_truth_text": gt,
+                        "action_type": action_type,
+                        "target": target or "",
+                    }])
 
             # Handle type actions — emit click event + type event when focus click present
             if action_type in ('type', 'input', 'text_input'):
@@ -476,7 +505,13 @@ class VerifiedOrchestrator:
                     ts = datetime.now().isoformat()
                     gt = await self.get_screen_text()
                     self.stats["failed"] += 1
-                    return (False, [{"timestamp": ts, "ground_truth_text": gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text}])
+                    return finish(False, [{
+                        "timestamp": ts,
+                        "ground_truth_text": gt,
+                        "action_type": action.get('type', 'type'),
+                        "target": target or "",
+                        "value": text,
+                    }])
                 type_ts, type_gt = await self._type_and_capture(
                     text,
                     action,
@@ -488,7 +523,7 @@ class VerifiedOrchestrator:
                 if screenshot is None:
                     print(f"   ✅ Assumed success (no screenshot)")
                     self.stats["success"] += 1
-                    return (True, events)
+                    return finish(True, events)
                 success, confidence, _ = await self.verifier.verify(
                     screenshot,
                     "Entered password text" if password else f"Typed '{text[:20]}...'",
@@ -497,9 +532,9 @@ class VerifiedOrchestrator:
                 if success:
                     print(f"   ✅ Verified ({confidence:.0%})")
                     self.stats["success"] += 1
-                    return (True, events)
+                    return finish(True, events)
                 self.stats["failed"] += 1
-                return (False, events)
+                return finish(False, events)
 
             if action_type == 'select':
                 value, option_index, select_error = _select_action_details(
@@ -512,7 +547,7 @@ class VerifiedOrchestrator:
                     ts = datetime.now().isoformat()
                     gt = await self.get_screen_text()
                     self.stats["failed"] += 1
-                    return (
+                    return finish(
                         False,
                         [{
                             "timestamp": ts,
@@ -527,7 +562,7 @@ class VerifiedOrchestrator:
                     ts = datetime.now().isoformat()
                     gt = await self.get_screen_text()
                     self.stats["failed"] += 1
-                    return (
+                    return finish(
                         False,
                         [{
                             "timestamp": ts,
@@ -561,7 +596,7 @@ class VerifiedOrchestrator:
                 if selected:
                     print(f"   ✅ Selected {value!r} (ground truth confirmed)")
                     self.stats["success"] += 1
-                    return (True, events)
+                    return finish(True, events)
                 if attempt < self.max_retries:
                     print(
                         f"   🔄 Select ground truth mismatch; retry "
@@ -571,7 +606,7 @@ class VerifiedOrchestrator:
                     continue
                 print(f"   ⚠️  Select ground truth did not equal {value!r}")
                 self.stats["failed"] += 1
-                return (False, events)
+                return finish(False, events)
             
             # For non-type actions, coordinates are required
             if x is None or y is None:
@@ -580,7 +615,7 @@ class VerifiedOrchestrator:
                 gt = await self.get_screen_text()
                 self.stats["failed"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}]
-                return (False, events)
+                return finish(False, events)
 
             # Execute action (click / button_click)
             if action_type in ('click', 'button_click'):
@@ -608,7 +643,7 @@ class VerifiedOrchestrator:
                 gt = await self.get_screen_text()
                 self.stats["success"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "HOVER", "target": target or ""}]
-                return (True, events)
+                return finish(True, events)
 
             elif action_type == 'drag':
                 value = action.get('value') or '75'
@@ -634,7 +669,7 @@ class VerifiedOrchestrator:
                 gt = await self.get_screen_text()
                 self.stats["success"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "DRAG", "target": target or "", "value": value}]
-                return (True, events)
+                return finish(True, events)
 
             await asyncio.sleep(0.3 / self.speed)
             
@@ -643,7 +678,7 @@ class VerifiedOrchestrator:
             if screenshot is None:
                 print(f"   ✅ Assumed success (no screenshot)")
                 self.stats["success"] += 1
-                return (True, events)
+                return finish(True, events)
 
             success, confidence, recovery = await self.verifier.verify(
                 screenshot,
@@ -654,7 +689,7 @@ class VerifiedOrchestrator:
             if success:
                 print(f"   ✅ Verified ({confidence:.0%})")
                 self.stats["success"] += 1
-                return (True, events)
+                return finish(True, events)
             else:
                 print(f"   ⚠️  Verification failed")
                 if recovery and recovery != Recovery.SKIP:
@@ -663,13 +698,13 @@ class VerifiedOrchestrator:
                 elif recovery == Recovery.SKIP:
                     print(f"   ⏭️  Skipping")
                     self.stats["failed"] += 1
-                    return (False, events)
+                    return finish(False, events)
 
                 if attempt < self.max_retries:
                     print(f"   🔄 Retry {attempt + 1}/{self.max_retries}")
         
         self.stats["failed"] += 1
-        return (False, events)
+        return finish(False, events)
     
     async def play(self):
         screens = self.workflow.get('screens', [])
@@ -719,11 +754,18 @@ class VerifiedOrchestrator:
                 
                 screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
-                for action in screen_actions:
+                for action_index, action in enumerate(screen_actions):
                     # Check for pause (cross-platform)
                     await check_pause()
-                    
-                    success, action_events = await self.execute_verified(action, elements)
+                    workflow_action_id = str(
+                        action.get('id') or f"{screen_id}:action:{action_index + 1}"
+                    )
+
+                    success, action_events = await self.execute_verified(
+                        action,
+                        elements,
+                        workflow_action_id,
+                    )
                     for evt in action_events:
                         entry = {
                             "timestamp": evt["timestamp"],
@@ -732,6 +774,7 @@ class VerifiedOrchestrator:
                             "screen_name": screen_name,
                             "action_type": evt["action_type"],
                             "target": evt["target"],
+                            "workflow_action_id": evt["workflow_action_id"],
                             "success": success,
                             "iteration": iteration + 1,
                             "screen_index": i + 1,
@@ -754,7 +797,15 @@ class VerifiedOrchestrator:
                 if not screen_actions:
                     for elem_id, elem in elements.items():
                         if 'btn' in elem_id or 'button' in elem_id:
-                            success, action_events = await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
+                            fallback_action = {
+                                'id': f"{screen_id}:fallback:{elem_id}",
+                                'type': 'click',
+                                'element_id': elem_id,
+                            }
+                            success, action_events = await self.execute_verified(
+                                fallback_action,
+                                elements,
+                            )
                             for evt in action_events:
                                 entry = {
                                     "timestamp": evt["timestamp"],
@@ -763,6 +814,7 @@ class VerifiedOrchestrator:
                                     "screen_name": screen_name,
                                     "action_type": evt["action_type"],
                                     "target": evt["target"],
+                                    "workflow_action_id": evt["workflow_action_id"],
                                     "success": success,
                                     "iteration": iteration + 1,
                                     "screen_index": i + 1,

@@ -4,9 +4,27 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 import time
+
+from .vlm_verifier import gemini_model_rates
+
+
+def sample_rate_argument(value: str) -> float:
+    """Argparse converter for finite sample rates in the inclusive range [0, 1]."""
+    try:
+        sample_rate = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "must be a finite number between 0.0 and 1.0"
+        ) from exc
+    if not math.isfinite(sample_rate) or not 0.0 <= sample_rate <= 1.0:
+        raise argparse.ArgumentTypeError(
+            "must be a finite number between 0.0 and 1.0"
+        )
+    return sample_rate
 
 
 async def run(args):
@@ -15,7 +33,16 @@ async def run(args):
     if args.llm_usage_path:
         os.environ["SYNTH_LLM_USAGE_PATH"] = args.llm_usage_path
     api_key = os.environ.get("GEMINI_API_KEY")
-    if ((args.verify and args.provider == "gemini") or args.smart_distractions) and not api_key:
+    requires_gemini = (
+        (args.verify and args.provider == "gemini") or args.smart_distractions
+    )
+    if requires_gemini:
+        try:
+            gemini_model_rates(args.gemini_model)
+        except ValueError as exc:
+            print(f"❌ {exc}")
+            return False
+    if requires_gemini and not api_key:
         print("❌ Gemini API key required. Set GEMINI_API_KEY in the environment.")
         return False
 
@@ -139,7 +166,12 @@ def build_parser():
     parser.add_argument('--verify', '-v', action='store_true', help='Enable VLM verification')
     parser.add_argument('--provider', '-p', choices=['local', 'gemini'], default='local')
     parser.add_argument('--gemini-model', default='gemini-3.5-flash-lite', help='Gemini model used for verification')
-    parser.add_argument('--verify-sample-rate', type=float, default=1.0, help='Fraction of verification calls sent to the VLM')
+    parser.add_argument(
+        '--verify-sample-rate',
+        type=sample_rate_argument,
+        default=0.10,
+        help='Fraction of verification calls sent to the VLM',
+    )
     parser.add_argument('--llm-usage-path', default=None, help='Append per-call token and cost records to this JSONL file')
     parser.add_argument('--retries', '-r', type=int, default=3, help='Max retries per action')
     parser.add_argument('--output', '-o', default=None, help='Session output directory for screenshots and logs')

@@ -92,7 +92,7 @@ success, confidence, recovery = await verifier.verify(
 
 The explicit `api_key` constructor argument remains available to trusted programmatic callers. The bundled command line never accepts a credential value: it reads `GEMINI_API_KEY` from the environment when Gemini verification or smart distractions are requested and fails before loading the workflow when that variable is absent.
 
-`SYNTH_VLM_SAMPLE_RATE` accepts any value from `0` through `1`. A deterministic accumulator preserves exact boundary behavior (`0` never verifies and `1` always verifies) and converges to the configured rate without reducing values such as `0.75` or `0.4` to a rounded fixed interval. Gemini usage records price both candidate and thought tokens at the output-token rate.
+`--verify-sample-rate` and `SYNTH_VLM_SAMPLE_RATE` default to `0.10` and accept any explicit value from `0` through `1`. A deterministic accumulator preserves exact boundary behavior (`0` never verifies and `1` always verifies) and converges to the configured rate without reducing values such as `0.75` or `0.4` to a rounded fixed interval. Gemini usage records price both candidate and thought tokens at the output-token rate.
 
 **Recovery actions on failure:**
 

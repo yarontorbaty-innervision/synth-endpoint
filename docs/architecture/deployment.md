@@ -104,115 +104,114 @@ The consistent `appId` means macOS accessibility permissions only need to be gra
 
 ## Windows 24/7 Catalog Worker
 
-Catalog enrichment happens once, before deployment. The running endpoint uses
-finalized JSON, local Electron, and the Python orchestrator. Its deployed
-default is deterministic local playback and makes no runtime LLM calls.
+Catalog generation and optional enrichment happen once on a trusted build host. The canonical Phase 0 catalog is an immutable ten-scenario build; `catalog build` defaults to `10`, and the example pins that value for audit clarity. Larger counts are explicit stress or extended-rotation builds rather than the Phase 0 baseline. The running endpoint uses finalized JSON, a shared Electron runtime, the Python orchestrator, and the public `innervision-analyze worker run` command. Windows operators and Task Scheduler invoke that command through the secret-free `scripts/windows-worker-run.ps1` launcher. Its default is deterministic local playback and makes no runtime LLM calls.
 
 ```powershell
 # Generate on a trusted build host. GEMINI_API_KEY is read from the environment,
 # never from command-line arguments.
-python scripts/generate-variation-catalog.py `
-  --count 300 `
+$env:GEMINI_API_KEY = '<gemini-api-key>'
+innervision-analyze catalog build `
+  --count 10 `
   --seed 20260806 `
   --apps `
   --enrich `
-  --enrichment-model gemini-3.5-flash-lite `
-  --enrichment-batch-size 20 `
-  --enrichment-max-usd 10 `
-  --enrichment-max-requests 2500 `
-  --enrichment-max-slots 50000 `
+  --model gemini-3.5-flash-lite `
+  --budget 10 `
+  --target-environment stage `
   --output C:\qa\synth-catalog
 
-# Run in the logged-in interactive user's session.
-powershell -ExecutionPolicy Bypass -File scripts\windows-synth-24x7.ps1 `
+# Run persistently in the logged-in interactive user's session.
+.\scripts\windows-worker-run.ps1 `
   -CatalogRoot C:\qa\synth-catalog `
-  -DesktopExe "$env:LOCALAPPDATA\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe" `
-  -MinRotationMinutes 5 `
-  -MaxRotationMinutes 10
+  -OutputRoot C:\qa\rotator-output `
+  -ManifestPath C:\qa\synth-catalog\manifest.json `
+  -StopMarker C:\qa\rotator-output\STOP `
+  -ElectronExecutable C:\qa\electron\electron.exe `
+  -DesktopExecutable "$env:LOCALAPPDATA\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe" `
+  -TargetEnvironment stage
 ```
 
-The worker fails closed before reading the catalog manifest or starting a
-rotation. A successful gate appends `preflight_passed` to `state.jsonl` with
-only non-secret measurements: free GiB, session/process IDs, display geometry
-and DPI, exact Desktop version metadata, Desktop process stability, HTTP status
-codes, playback mode, and optional model capability.
+The launcher validates its catalog, manifest, output, STOP, Electron, Desktop, and analyzer paths before invoking the CLI. It resolves an installed `innervision-analyze` executable by default; source deployments pass `-PythonExecutable` and `-AnalyzerSourceRoot` together to run `python -m analyzer.cli worker run`. The worker then fails closed before reading the catalog manifest or starting a rotation. Required viability gates cover free disk on the output volume, an interactive primary display, and the configured Desktop executable. Optional target-auth and verified-model probes are enabled only by their corresponding non-secret options. A successful gate appends `preflight_passed` to `state.jsonl`; failures become controlled `ClickException` reasons without exposing probe response bodies or exception text.
 
-The preflight parameters and defaults are:
+Important runtime options and defaults are:
 
-- `-MinimumFreeDiskGB 10.0` measures the volume containing `-OutputRoot`.
-- `-MinimumPrimaryDisplayWidth 1920` and
-  `-MinimumPrimaryDisplayHeight 1080` gate the primary display.
-- `-MinimumDisplayDpi 96` and `-MaximumDisplayDpi 240` bound both display DPI
-  axes; differing X/Y DPI by more than one also fails.
-- `-RequiredDesktopVersion 0.3.5` requires an exact `ProductVersion` or
-  `FileVersion` metadata match. `0.3.5.0`, build suffixes, and prerelease
-  suffixes do not match `0.3.5`.
-- `-DesktopStabilitySeconds 10` launches or reuses the exact `-DesktopExe` in
-  the worker session and requires a continuously healthy matching process for
-  the full interval.
-- `-PreflightHttpTimeoutSeconds 15` bounds each optional HTTP metadata probe.
-- `-TargetAuthProbeUrl ''` disables the target-auth probe by default. When set,
-  it must be an absolute HTTPS URL without user info, query, or fragment.
-- `-TargetAuthTokenEnvironmentVariable SYNTH_TARGET_AUTH_TOKEN` names the
-  process environment variable read for the target bearer credential. It is an
-  environment-variable name, never a token value.
-- `-PlaybackMode deterministic` preserves local deterministic playback.
-  `verified` requires an explicit `-GeminiModel`.
-- `-GeminiModel ''` is unused in deterministic mode. Verified mode accepts a
-  model ID such as `gemini-3.5-flash-lite` and performs a metadata-only
-  capability probe before launch.
+- `--min-free-gb 10`, `--min-display-width 1920`, and `--min-display-height 1080` define the required host gates.
+- `--desktop-startup-stability-seconds 10` requires a newly launched Desktop process to remain healthy before a generated app starts.
+- `--preflight-timeout-seconds 5` bounds each optional HTTP probe.
+- `--target-auth-url` enables the target-auth probe. `--target-auth-token-env SYNTH_TARGET_AUTH_TOKEN` names the process environment variable containing its bearer credential; it never accepts the credential value.
+- `--playback-mode deterministic` preserves local deterministic playback and ignores the `0.10` verification sample-rate default without requiring Gemini. `verified` requires an explicit `--gemini-model`; `--verify-sample-rate` defaults to `0.10` and accepts explicit `0..1` overrides.
+- `--recent-history-count`, `--random-seed`, retry backoffs, quarantine thresholds, completion deadlines, heartbeat cadence, and cooldown bounds control selection and recovery without changing the catalog.
+- `--retention-max-age-seconds 604800` and `--retention-max-bytes 21474836480` bound per-run artifacts. Cleanup never follows symlinks.
+- `--stop-marker` overrides the default `OUTPUT_ROOT\STOP` operator marker.
 
 Configure optional credentials only in the process environment:
 
 ```powershell
 # Optional target-auth check. The URL is non-secret; the bearer value is not argv.
 $env:SYNTH_TARGET_AUTH_TOKEN = '<dedicated-synthetic-token>'
-powershell -ExecutionPolicy Bypass -File scripts\windows-synth-24x7.ps1 `
+.\scripts\windows-worker-run.ps1 `
   -CatalogRoot C:\qa\synth-catalog `
-  -TargetAuthProbeUrl https://stage.example.internal/api/synthetic/health `
-  -TargetAuthTokenEnvironmentVariable SYNTH_TARGET_AUTH_TOKEN
+  -OutputRoot C:\qa\rotator-output `
+  -ElectronExecutable C:\qa\electron\electron.exe `
+  -DesktopExecutable "$env:LOCALAPPDATA\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe" `
+  -TargetEnvironment stage `
+  -TargetAuthUrl https://stage.example.internal/api/synthetic/health `
+  -TargetAuthEnvironmentVariable SYNTH_TARGET_AUTH_TOKEN
 
 # Optional verified playback. Deterministic mode does not probe or require Gemini.
 $env:GEMINI_API_KEY = '<gemini-api-key>'
-powershell -ExecutionPolicy Bypass -File scripts\windows-synth-24x7.ps1 `
+.\scripts\windows-worker-run.ps1 `
   -CatalogRoot C:\qa\synth-catalog `
+  -OutputRoot C:\qa\rotator-output `
+  -ElectronExecutable C:\qa\electron\electron.exe `
+  -DesktopExecutable "$env:LOCALAPPDATA\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe" `
+  -TargetEnvironment stage `
   -PlaybackMode verified `
-  -GeminiModel gemini-3.5-flash-lite
+  -GeminiModel gemini-3.5-flash-lite `
+  -VerifySampleRate 0.10
 ```
 
-The target credential is sent only as `Authorization: Bearer ...`; the Gemini
-credential is sent only as `x-goog-api-key`. Redirects are rejected, probe
-response bodies are never logged, and HTTP exception/state messages are
-sanitized. The target credential is never inherited by Desktop or generated
-apps. Deterministic apps inherit no credential-like environment variables;
-verified apps inherit only `GEMINI_API_KEY`, which the orchestrator requires,
-and never receive it in argv.
+The target credential is sent only as `Authorization: Bearer ...`; the Gemini credential is sent only as `X-goog-api-key`. Redirects are rejected, probe response bodies are never logged, and HTTP exception/state messages are sanitized. The target credential is never inherited by Desktop or generated apps. Deterministic apps inherit no credential-like environment variables; verified apps inherit only `GEMINI_API_KEY`, which the orchestrator requires, and never receive it in argv. The CLI has no `--api-key`, `--gemini-key`, bearer-token, password, or cloud-credential value option.
 
-After the gates pass, the worker validates manifest and source hashes, avoids
-recently used variants, supervises the Electron/orchestrator process tree, and
-restarts Innervision Desktop 0.3.5 if needed. It uses the workflow's catalog
-seed for reproducible human-like mouse paths, typing cadence, pauses, and
-distraction choices.
+After the gates pass, the worker validates the manifest and source hashes, restores its crash-safe checkpoint, avoids recently used variants, supervises and tears down the Electron/orchestrator process tree, retries bounded failures, quarantines repeatedly failing scenarios, and keeps Innervision Desktop healthy. Completion deadlines derive from each catalog duration estimate and remain capped by `--max-completion-seconds`.
 
-Run the parser, source-contract, and pure-helper checks on Windows with:
+Omit `--max-rotations` for the persistent Task Scheduler mode. It streams lifecycle and results to JSONL until the STOP marker appears. Use a bounded smoke test during deployment to get a concise human or JSON terminal summary:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass `
-  -File scripts\windows-synth-24x7.Tests.ps1
+innervision-analyze worker run `
+  --catalog-root C:\qa\synth-catalog `
+  --output-root C:\qa\rotator-output `
+  --electron-executable C:\qa\electron\electron.exe `
+  --desktop-executable "$env:LOCALAPPDATA\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe" `
+  --target-environment stage `
+  --max-rotations 1 `
+  --json
 ```
 
 Runtime metadata is stored under `rotator-output/`:
 
-- `heartbeat.jsonl` — liveness, variant, process IDs, and deadline
-- `state.jsonl` — preflight, catalog load, rotation, restart, and sanitized
-  fatal-error events
-- `runs/` — bounded per-rotation logs and orchestrator artifacts
-- `STOP` — operator-created marker for a graceful stop
+- `heartbeat.jsonl` — phase, liveness, scenario, process IDs, deadline, and STOP state
+- `state.jsonl` — preflight, catalog load, selection, retry, quarantine, retention, and controlled fatal events
+- `outcomes.jsonl` — one safe terminal record per attempt
+- `cost.jsonl` — validated per-attempt LLM usage and estimated-cost rollups
+- `checkpoint.json` — atomic rotation, recent-selection, failure-count, and quarantine state
+- `runs/` — age/size-bounded per-attempt logs and orchestrator artifacts
+- `STOP` — default operator-created marker for a graceful stop
 
-Run the worker from Task Scheduler with an `At log on` trigger, interactive
-token logon type, restart-on-failure, and no execution time limit. A Windows
-service or Azure Run Command runs in Session 0 and cannot truthfully drive the
-interactive desktop.
+Register the worker from the intended logged-in account. The registration script resolves all non-secret paths and writes an action that invokes the canonical launcher:
+
+```powershell
+.\scripts\windows-worker-register.ps1 `
+  -CatalogRoot C:\qa\synth-catalog `
+  -OutputRoot C:\qa\rotator-output `
+  -ElectronExecutable C:\qa\electron\electron.exe `
+  -DesktopExecutable "$env:LOCALAPPDATA\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe" `
+  -TargetEnvironment stage
+```
+
+The resulting current-user task has an `At log on` trigger, the ScheduledTasks `Interactive` logon type (`TASK_LOGON_INTERACTIVE_TOKEN`), limited run level, restart-on-failure, and no execution time limit. It has no password, credential, or opaque argument parameter. Required credentials must be provisioned in the user's inherited environment before logon; they are never stored in the task action. A Windows service or Azure Run Command runs in Session 0 and cannot truthfully drive the interactive desktop.
+
+`scripts/windows-synth-24x7.ps1` remains a compatibility path for already-deployed scheduled tasks until their CLI cutover. The current artifact deliberately reads algorithm-v3 manifests only, including their explicit entry environment allowlists, finite positive duration/weight fields, and bound catalog identity. An old-catalog rollback must restore its matching old script artifact. Do not use the compatibility path for new deployments; migrate each task to the launcher, verify its checkpoint and JSONL output, then retire the old action.
 
 ## AWS Deployment
 

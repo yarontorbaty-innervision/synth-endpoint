@@ -197,6 +197,34 @@ def test_target_auth_rejects_unsafe_urls_without_requesting(url: str) -> None:
     assert "secret" not in result.to_json()
 
 
+@pytest.mark.parametrize(
+    "token_env",
+    [
+        "GEMINI_API_KEY",
+        "openai_api_key",
+        "AWS_SECRET_ACCESS_KEY",
+        "PATH",
+        "pythonutf8",
+    ],
+)
+def test_target_auth_rejects_provider_and_child_reserved_environment_names(
+    token_env: str,
+) -> None:
+    request = RecordingGet(StubResponse(200, {}))
+
+    result = probe_target_auth(
+        "https://stage.example.test/auth",
+        token_env,
+        environ={token_env: "reserved-name-secret"},
+        http_get=request,
+    )
+
+    assert result.blocking
+    assert result.summary.endswith("name is reserved.")
+    assert request.calls == []
+    assert "reserved-name-secret" not in result.to_json()
+
+
 def test_target_auth_fails_closed_without_credential_and_redacts_errors() -> None:
     missing = probe_target_auth("https://stage.example.test/auth", environ={})
     secret = "network-exception-secret"

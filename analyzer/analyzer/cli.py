@@ -3,15 +3,25 @@ Command-line interface for the Innervision Analyzer.
 """
 
 from __future__ import annotations
+
 import asyncio
+import json
 import os
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import click
 
-from analyzer.pipeline import AnalysisPipeline
 from analyzer.config import AnalyzerConfig
+from analyzer.pipeline import AnalysisPipeline
+from analyzer.variation_catalog import (
+    CANONICAL_PHASE_ZERO_CATALOG_COUNT,
+    DEFAULT_ENTRY_WEIGHT,
+    DEFAULT_SEED,
+    DEFAULT_TARGET_ENVIRONMENTS,
+)
 
 
 @click.group()
@@ -19,6 +29,704 @@ from analyzer.config import AnalyzerConfig
 def main():
     """Innervision Analyzer - Extract workflows from screen recordings."""
     pass
+
+
+@main.group()
+def catalog() -> None:
+    """Build immutable deterministic workflow catalogs."""
+
+
+def _catalog_cli_summary(
+    result: dict[str, Any],
+    *,
+    output: Path,
+    dry_run: bool,
+) -> dict[str, Any]:
+    enrichment = result.get("enrichment")
+    if not isinstance(enrichment, dict):
+        enrichment = {}
+    entries = result.get("entries")
+    first_entry = entries[0] if isinstance(entries, list) and entries else {}
+    expected_duration = result["total_expected_duration_seconds"]
+    summary = {
+        "algorithm_version": result["algorithm_version"],
+        "cache_hits": enrichment.get("cache_hits", 0),
+        "catalog_format": result["catalog_format"],
+        "catalog_sha256": None if dry_run else result["catalog_sha256"],
+        "count": result["count"],
+        "dry_run": dry_run,
+        "duration_estimate_phase": "pre_enrichment" if dry_run else "final",
+        "enrichment_enabled": enrichment.get("enabled", False),
+        "enrichment_status": enrichment.get("status", "disabled"),
+        "fallback_batches": enrichment.get("fallback_batches", 0),
+        "manifest": None if dry_run else str(output / "manifest.json"),
+        "materialized_apps": result["materialized_apps"],
+        "model": enrichment.get("model"),
+        "model_calls": enrichment.get("calls", 0),
+        "output": str(output),
+        "projected_batches": enrichment.get("batches", 0),
+        "projected_calls": enrichment.get("projected_calls", 0),
+        "reserved_max_usd": enrichment.get("reserved_max_usd", 0.0),
+        "slots": enrichment.get("slots", 0),
+        "status": "planned" if dry_run else "built",
+        "target_environments": result["target_environments"],
+        "total_expected_duration_seconds": expected_duration,
+        "weight": first_entry.get("weight", result.get("weight")),
+    }
+    if dry_run:
+        summary["pre_enrichment_total_expected_duration_seconds"] = expected_duration
+    return summary
+
+
+def _format_catalog_cli_summary(summary: dict[str, Any]) -> str:
+    action = "Catalog build plan (dry run)" if summary["dry_run"] else "Built immutable catalog"
+    duration_label = (
+        "Pre-enrichment expected duration"
+        if summary["dry_run"]
+        else "Expected duration"
+    )
+    lines = [
+        action,
+        f"Output: {summary['output']}",
+        f"Workflows: {summary['count']}",
+        f"Electron apps: {'yes' if summary['materialized_apps'] else 'no'}",
+        f"Target environments: {', '.join(summary['target_environments'])}",
+        f"Entry weight: {summary['weight']}",
+        f"{duration_label}: {summary['total_expected_duration_seconds']} seconds total",
+    ]
+    if summary["dry_run"]:
+        if summary["enrichment_enabled"]:
+            lines.extend(
+                [
+                    f"Enrichment model: {summary['model']}",
+                    f"Enrichment slots: {summary['slots']}",
+                    (
+                        "Enrichment batches: "
+                        f"{summary['projected_batches']} projected, "
+                        f"{summary['cache_hits']} cache hits, "
+                        f"{summary['projected_calls']} projected calls, "
+                        f"{summary['fallback_batches']} fallback"
+                    ),
+                    f"Reserved maximum cost: ${summary['reserved_max_usd']:.8f}",
+                    f"Enrichment status: {summary['enrichment_status']}",
+                ]
+            )
+        else:
+            lines.append("Enrichment: disabled")
+        lines.append("No files were written and no model calls were made.")
+    else:
+        lines.extend(
+            [
+                (
+                    f"Enrichment: {summary['enrichment_status']} "
+                    f"({summary['model_calls']} model calls)"
+                ),
+                f"Manifest: {summary['manifest']}",
+                f"Catalog SHA-256: {summary['catalog_sha256']}",
+            ]
+        )
+    return "\n".join(lines)
+
+
+@catalog.command("build")
+@click.option(
+    "--output",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=Path("variation-catalog"),
+    show_default=True,
+    help="New catalog directory; an existing path is never replaced.",
+)
+@click.option(
+    "--count",
+    type=click.IntRange(min=1),
+    default=CANONICAL_PHASE_ZERO_CATALOG_COUNT,
+    show_default=True,
+    help="Number of workflow variations; larger values are explicit stress/rotation builds.",
+)
+@click.option(
+    "--seed",
+    type=int,
+    default=DEFAULT_SEED,
+    show_default=True,
+    help="Deterministic catalog seed.",
+)
+@click.option(
+    "--base-workflow",
+    "base_workflow_paths",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    multiple=True,
+    help="Base workflow JSON; repeat to provide multiple templates.",
+)
+@click.option(
+    "--apps/--no-apps",
+    "materialize_apps",
+    default=False,
+    show_default=True,
+    help="Materialize an Electron source app for every workflow.",
+)
+@click.option(
+    "--enrich/--no-enrich",
+    default=False,
+    show_default=True,
+    help="Enable bounded generation-time Gemini enrichment.",
+)
+@click.option(
+    "--model",
+    type=str,
+    default=None,
+    help="Priced Gemini enrichment model; credentials remain environment-only.",
+)
+@click.option(
+    "--budget",
+    type=click.FloatRange(min=0.0),
+    default=None,
+    metavar="USD",
+    help="Maximum reserved enrichment spend in USD.",
+)
+@click.option(
+    "--cache",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Content-addressed enrichment cache directory.",
+)
+@click.option(
+    "--target-environment",
+    "target_environments",
+    type=str,
+    multiple=True,
+    default=DEFAULT_TARGET_ENVIRONMENTS,
+    show_default=True,
+    help="Allowed target environment; repeat for additional environments.",
+)
+@click.option(
+    "--weight",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=DEFAULT_ENTRY_WEIGHT,
+    show_default=True,
+    help="Positive scheduling weight assigned to every entry.",
+)
+@click.option(
+    "--dry-run",
+    "--plan",
+    is_flag=True,
+    help="Print a read-only plan without files, cache writes, or model calls.",
+)
+@click.option("--json", "json_output", is_flag=True, help="Emit a JSON summary.")
+def catalog_build(
+    output: Path,
+    count: int,
+    seed: int,
+    base_workflow_paths: tuple[Path, ...],
+    materialize_apps: bool,
+    enrich: bool,
+    model: str | None,
+    budget: float | None,
+    cache: Path | None,
+    target_environments: tuple[str, ...],
+    weight: float,
+    dry_run: bool,
+    json_output: bool,
+) -> None:
+    """Plan or atomically publish one immutable catalog."""
+
+    from analyzer.catalog_enrichment import EnrichmentConfig
+    from analyzer.variation_catalog import (
+        generate_variation_catalog,
+        plan_variation_catalog,
+        validate_catalog_output_cache_separation,
+    )
+
+    if not enrich and any(value is not None for value in (model, budget, cache)):
+        raise click.ClickException("--model, --budget, and --cache require --enrich.")
+
+    enrichment_config = None
+    if enrich:
+        enrichment_options: dict[str, Any] = {}
+        if model is not None:
+            enrichment_options["model"] = model
+        if budget is not None:
+            enrichment_options["max_usd"] = budget
+        if cache is not None:
+            enrichment_options["cache_dir"] = cache
+        try:
+            enrichment_config = EnrichmentConfig(**enrichment_options)
+        except ValueError as error:
+            raise click.ClickException(str(error)) from error
+
+    resolved_output = output.expanduser().resolve()
+    try:
+        if enrichment_config is not None:
+            validate_catalog_output_cache_separation(
+                resolved_output,
+                enrichment_config.cache_dir,
+            )
+        output_context = redirect_stdout(StringIO()) if json_output else nullcontext()
+        with output_context:
+            if dry_run:
+                result = plan_variation_catalog(
+                    count=count,
+                    seed=seed,
+                    base_workflow_paths=base_workflow_paths or None,
+                    enrichment_config=enrichment_config,
+                    materialize_apps=materialize_apps,
+                    target_environments=target_environments,
+                    weight=weight,
+                )
+            else:
+                result = generate_variation_catalog(
+                    resolved_output,
+                    count=count,
+                    seed=seed,
+                    base_workflow_paths=base_workflow_paths or None,
+                    materialize_apps=materialize_apps,
+                    enrichment_config=enrichment_config,
+                    target_environments=target_environments,
+                    weight=weight,
+                    immutable_output=True,
+                )
+    except (FileExistsError, FileNotFoundError, OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+
+    summary = _catalog_cli_summary(result, output=resolved_output, dry_run=dry_run)
+    click.echo(
+        json.dumps(summary, sort_keys=True)
+        if json_output
+        else _format_catalog_cli_summary(summary)
+    )
+
+
+@main.group()
+def worker() -> None:
+    """Run the fail-closed self-healing workflow worker."""
+
+
+def _worker_cli_summary(
+    outcomes: list[Any],
+    *,
+    output_root: Path,
+    stop_marker: Path,
+    max_rotations: int,
+) -> dict[str, Any]:
+    statuses = []
+    rotations = set()
+    final_status_by_rotation: dict[int, str] = {}
+    for outcome in outcomes:
+        status = getattr(outcome, "status", "unknown")
+        normalized_status = str(getattr(status, "value", status))
+        statuses.append(normalized_status)
+        rotation = getattr(outcome, "rotation", None)
+        if isinstance(rotation, int):
+            rotations.add(rotation)
+            final_status_by_rotation[rotation] = normalized_status
+    completed = (
+        len(rotations) == max_rotations
+        and max_rotations > 0
+        and all(status == "success" for status in final_status_by_rotation.values())
+    )
+    return {
+        "attempts": len(outcomes),
+        "failed": statuses.count("failed"),
+        "max_rotations": max_rotations,
+        "output_root": str(output_root),
+        "rotations": len(rotations),
+        "status": "completed" if completed else "failed",
+        "stop_marker": str(stop_marker),
+        "stopped": statuses.count("stopped"),
+        "success": statuses.count("success"),
+        "timeout": statuses.count("timeout"),
+    }
+
+
+def _format_worker_cli_summary(summary: dict[str, Any]) -> str:
+    outcome = "completed" if summary["status"] == "completed" else "failed"
+    return "\n".join(
+        [
+            (
+                f"Worker run {outcome}: {summary['rotations']}/{summary['max_rotations']} "
+                f"rotations, {summary['attempts']} attempts."
+            ),
+            (
+                f"Outcomes: success={summary['success']}, failed={summary['failed']}, "
+                f"timeout={summary['timeout']}, stopped={summary['stopped']}"
+            ),
+            f"Output: {summary['output_root']}",
+            f"STOP marker: {summary['stop_marker']}",
+        ]
+    )
+
+
+@worker.command("run")
+@click.option(
+    "--catalog-root",
+    type=click.Path(file_okay=False, path_type=Path),
+    required=True,
+    help="Immutable generated catalog root.",
+)
+@click.option(
+    "--output-root",
+    type=click.Path(file_okay=False, path_type=Path),
+    required=True,
+    help="Worker telemetry, checkpoint, and run-artifact directory.",
+)
+@click.option(
+    "--manifest",
+    "--manifest-path",
+    "manifest_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Catalog manifest path; relative paths are resolved under the catalog root.",
+)
+@click.option(
+    "--electron-executable",
+    type=click.Path(dir_okay=False, path_type=Path),
+    required=True,
+    help="Shared Electron executable used to launch generated source apps.",
+)
+@click.option(
+    "--desktop-executable",
+    type=click.Path(dir_okay=False, path_type=Path),
+    required=True,
+    envvar="SYNTH_DESKTOP_EXECUTABLE",
+    help="Innervision Desktop executable (or set SYNTH_DESKTOP_EXECUTABLE).",
+)
+@click.option(
+    "--target-environment",
+    type=str,
+    required=True,
+    help="Deployment environment that every selected catalog entry must allow.",
+)
+@click.option(
+    "--playback-mode",
+    type=click.Choice(["deterministic", "verified"]),
+    default="deterministic",
+    show_default=True,
+    help="Local deterministic playback or sampled Gemini verification.",
+)
+@click.option(
+    "--gemini-model",
+    type=str,
+    default=None,
+    help="Gemini model ID required by verified mode; GEMINI_API_KEY stays environment-only.",
+)
+@click.option(
+    "--verify-sample-rate",
+    type=click.FloatRange(min=0.0, max=1.0),
+    default=0.10,
+    show_default=True,
+    help="Fraction of eligible actions verified in verified mode.",
+)
+@click.option(
+    "--random-seed",
+    type=click.IntRange(min=0),
+    default=1,
+    show_default=True,
+    help="Deterministic scenario-selection and cooldown seed.",
+)
+@click.option(
+    "--recent-history-count",
+    type=click.IntRange(min=0),
+    default=12,
+    show_default=True,
+    help="Recent scenario IDs excluded when alternatives are eligible.",
+)
+@click.option(
+    "--max-attempts-per-scenario",
+    type=click.IntRange(min=1),
+    default=3,
+    show_default=True,
+    help="Maximum attempts in one selected scenario rotation.",
+)
+@click.option(
+    "--retry-backoff-initial-seconds",
+    type=click.FloatRange(min=0.0),
+    default=1.0,
+    show_default=True,
+    help="Initial retry backoff.",
+)
+@click.option(
+    "--retry-backoff-max-seconds",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=30.0,
+    show_default=True,
+    help="Maximum exponential retry backoff.",
+)
+@click.option(
+    "--quarantine-after-failures",
+    type=click.IntRange(min=1),
+    default=3,
+    show_default=True,
+    help="Consecutive failed rotations before scenario quarantine.",
+)
+@click.option(
+    "--quarantine-seconds",
+    type=click.FloatRange(min=0.0),
+    default=900.0,
+    show_default=True,
+    help="Scenario quarantine duration.",
+)
+@click.option(
+    "--completion-timeout-multiplier",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=2.0,
+    show_default=True,
+    help="Multiplier applied to each catalog duration estimate.",
+)
+@click.option(
+    "--completion-grace-seconds",
+    type=click.FloatRange(min=0.0),
+    default=30.0,
+    show_default=True,
+    help="Grace added to each estimated completion deadline.",
+)
+@click.option(
+    "--max-completion-seconds",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=3600.0,
+    show_default=True,
+    help="Hard cap for one attempt completion deadline.",
+)
+@click.option(
+    "--poll-interval-seconds",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=0.5,
+    show_default=True,
+    help="Process, deadline, and STOP polling interval.",
+)
+@click.option(
+    "--heartbeat-interval-seconds",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=15.0,
+    show_default=True,
+    help="Maximum interval between worker heartbeat records.",
+)
+@click.option(
+    "--cooldown-min-seconds",
+    type=click.FloatRange(min=0.0),
+    default=30.0,
+    show_default=True,
+    help="Minimum cooldown between rotations.",
+)
+@click.option(
+    "--cooldown-max-seconds",
+    type=click.FloatRange(min=0.0),
+    default=90.0,
+    show_default=True,
+    help="Maximum cooldown between rotations.",
+)
+@click.option(
+    "--process-termination-grace-seconds",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=5.0,
+    show_default=True,
+    help="Grace before forcefully terminating a child process tree.",
+)
+@click.option(
+    "--desktop-startup-stability-seconds",
+    type=click.FloatRange(min=0.0),
+    default=10.0,
+    show_default=True,
+    help="Required healthy Desktop startup or reuse window.",
+)
+@click.option(
+    "--retention-max-age-seconds",
+    type=click.FloatRange(min=0.0),
+    default=604800.0,
+    show_default=True,
+    help="Maximum retained run-artifact age.",
+)
+@click.option(
+    "--retention-max-bytes",
+    type=click.IntRange(min=0),
+    default=20 * 1024 * 1024 * 1024,
+    show_default=True,
+    help="Maximum retained run-artifact bytes.",
+)
+@click.option(
+    "--playback-speed",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=1.0,
+    show_default=True,
+    help="Orchestrator playback speed multiplier.",
+)
+@click.option(
+    "--behavior-profile",
+    type=str,
+    default="normal",
+    show_default=True,
+    help="Orchestrator human-behavior profile.",
+)
+@click.option(
+    "--max-rotations",
+    type=click.IntRange(min=0),
+    default=None,
+    help="Stop after this many rotations; omit to run until the STOP marker appears.",
+)
+@click.option(
+    "--stop-marker",
+    "--stop-path",
+    "stop_marker",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Operator-created graceful STOP marker (default: OUTPUT_ROOT/STOP).",
+)
+@click.option(
+    "--min-free-gb",
+    type=click.FloatRange(min=0.0),
+    default=10.0,
+    show_default=True,
+    help="Required free space on the output volume in GiB.",
+)
+@click.option(
+    "--min-display-width",
+    type=click.IntRange(min=1),
+    default=1920,
+    show_default=True,
+    help="Required primary-display width in pixels.",
+)
+@click.option(
+    "--min-display-height",
+    type=click.IntRange(min=1),
+    default=1080,
+    show_default=True,
+    help="Required primary-display height in pixels.",
+)
+@click.option(
+    "--target-auth-url",
+    type=str,
+    default=None,
+    envvar="SYNTH_TARGET_AUTH_URL",
+    help="Optional HTTPS auth probe URL (or set SYNTH_TARGET_AUTH_URL).",
+)
+@click.option(
+    "--target-auth-token-env",
+    type=str,
+    default="SYNTH_TARGET_AUTH_TOKEN",
+    show_default=True,
+    help="Environment-variable name containing the target bearer token; never the token value.",
+)
+@click.option(
+    "--preflight-timeout-seconds",
+    "--probe-timeout-seconds",
+    "preflight_timeout_seconds",
+    type=click.FloatRange(min=0.0, min_open=True),
+    default=5.0,
+    show_default=True,
+    help="Timeout for each optional HTTP preflight probe.",
+)
+@click.option("--json", "json_output", is_flag=True, help="Emit a bounded-run JSON summary.")
+def worker_run(
+    catalog_root: Path,
+    output_root: Path,
+    manifest_path: Path | None,
+    electron_executable: Path,
+    desktop_executable: Path,
+    target_environment: str,
+    playback_mode: str,
+    gemini_model: str | None,
+    verify_sample_rate: float,
+    random_seed: int,
+    recent_history_count: int,
+    max_attempts_per_scenario: int,
+    retry_backoff_initial_seconds: float,
+    retry_backoff_max_seconds: float,
+    quarantine_after_failures: int,
+    quarantine_seconds: float,
+    completion_timeout_multiplier: float,
+    completion_grace_seconds: float,
+    max_completion_seconds: float,
+    poll_interval_seconds: float,
+    heartbeat_interval_seconds: float,
+    cooldown_min_seconds: float,
+    cooldown_max_seconds: float,
+    process_termination_grace_seconds: float,
+    desktop_startup_stability_seconds: float,
+    retention_max_age_seconds: float,
+    retention_max_bytes: int,
+    playback_speed: float,
+    behavior_profile: str,
+    max_rotations: int | None,
+    stop_marker: Path | None,
+    min_free_gb: float,
+    min_display_width: int,
+    min_display_height: int,
+    target_auth_url: str | None,
+    target_auth_token_env: str,
+    preflight_timeout_seconds: float,
+    json_output: bool,
+) -> None:
+    """Run continuously until STOP, or print a summary after a bounded run."""
+
+    from analyzer.preflight import PreflightConfig
+    from analyzer.worker import Worker, WorkerConfig, WorkerError
+
+    if playback_mode == "deterministic" and gemini_model is not None:
+        raise click.ClickException("--gemini-model requires --playback-mode verified.")
+
+    try:
+        preflight_config = PreflightConfig(
+            disk_path=output_root,
+            minimum_free_gb=min_free_gb,
+            minimum_display_width=min_display_width,
+            minimum_display_height=min_display_height,
+            desktop_executable=desktop_executable,
+            target_auth_url=target_auth_url,
+            target_auth_token_env=target_auth_token_env,
+            timeout_seconds=preflight_timeout_seconds,
+        )
+        config = WorkerConfig(
+            catalog_root=catalog_root,
+            output_root=output_root,
+            manifest_path=manifest_path,
+            electron_executable=electron_executable,
+            desktop_executable=desktop_executable,
+            target_environment=target_environment,
+            preflight_config=preflight_config,
+            stop_marker=stop_marker,
+            playback_mode=playback_mode,
+            gemini_model=gemini_model,
+            random_seed=random_seed,
+            recent_history_count=recent_history_count,
+            max_attempts_per_scenario=max_attempts_per_scenario,
+            retry_backoff_initial_seconds=retry_backoff_initial_seconds,
+            retry_backoff_max_seconds=retry_backoff_max_seconds,
+            quarantine_after_failures=quarantine_after_failures,
+            quarantine_seconds=quarantine_seconds,
+            completion_timeout_multiplier=completion_timeout_multiplier,
+            completion_grace_seconds=completion_grace_seconds,
+            max_completion_seconds=max_completion_seconds,
+            poll_interval_seconds=poll_interval_seconds,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            cooldown_min_seconds=cooldown_min_seconds,
+            cooldown_max_seconds=cooldown_max_seconds,
+            process_termination_grace_seconds=process_termination_grace_seconds,
+            desktop_startup_stability_seconds=desktop_startup_stability_seconds,
+            retention_max_age_seconds=retention_max_age_seconds,
+            retention_max_bytes=retention_max_bytes,
+            playback_speed=playback_speed,
+            behavior_profile=behavior_profile,
+            verify_sample_rate=verify_sample_rate,
+            max_rotations=max_rotations,
+        )
+        outcomes = Worker(config).run()
+    except ValueError as error:
+        raise click.ClickException(str(error)) from None
+    except WorkerError as error:
+        raise click.ClickException(error.reason) from None
+
+    if max_rotations is not None:
+        summary = _worker_cli_summary(
+            outcomes,
+            output_root=config.output_root,
+            stop_marker=config.resolved_stop_marker,
+            max_rotations=max_rotations,
+        )
+        click.echo(
+            json.dumps(summary, sort_keys=True)
+            if json_output
+            else _format_worker_cli_summary(summary)
+        )
+        if summary["status"] != "completed":
+            raise click.exceptions.Exit(1)
 
 
 @main.command()

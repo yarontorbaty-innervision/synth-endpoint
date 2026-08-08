@@ -38,6 +38,56 @@ def _sampling_verifier(bundled_orchestrator, sample_rate: float):
 
 
 @pytest.mark.parametrize(
+    ("environment_value", "expected"),
+    [
+        (None, 0.10),
+        ("0", 0.0),
+        ("0.25", 0.25),
+        ("1", 1.0),
+    ],
+)
+def test_vlm_sample_rate_environment_default_and_overrides(
+    bundled_orchestrator,
+    monkeypatch: pytest.MonkeyPatch,
+    environment_value: str | None,
+    expected: float,
+) -> None:
+    monkeypatch.setattr(
+        bundled_orchestrator.httpx,
+        "AsyncClient",
+        lambda **_kwargs: object(),
+    )
+    if environment_value is None:
+        monkeypatch.delenv("SYNTH_VLM_SAMPLE_RATE", raising=False)
+    else:
+        monkeypatch.setenv("SYNTH_VLM_SAMPLE_RATE", environment_value)
+
+    verifier = bundled_orchestrator.VLMVerifier()
+
+    assert verifier.sample_rate == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "environment_value",
+    ["invalid", "nan", "inf", "-inf", "-0.01", "1.01"],
+)
+def test_vlm_sample_rate_environment_rejects_invalid_values(
+    bundled_orchestrator,
+    monkeypatch: pytest.MonkeyPatch,
+    environment_value: str,
+) -> None:
+    monkeypatch.setattr(
+        bundled_orchestrator.httpx,
+        "AsyncClient",
+        lambda **_kwargs: object(),
+    )
+    monkeypatch.setenv("SYNTH_VLM_SAMPLE_RATE", environment_value)
+
+    with pytest.raises(ValueError, match="finite number between 0.0 and 1.0"):
+        bundled_orchestrator.VLMVerifier()
+
+
+@pytest.mark.parametrize(
     ("sample_rate", "expected"),
     [
         (0.0, [False, False, False, False]),
@@ -96,6 +146,62 @@ def test_vlm_usage_cost_includes_thought_tokens(
     assert record["estimated_cost_usd"] == pytest.approx(expected_cost)
 
 
+def test_gemini_verifier_rejects_unpriced_model_before_creating_client(
+    bundled_orchestrator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client_created = False
+
+    def unexpected_client(**_kwargs):
+        nonlocal client_created
+        client_created = True
+        return object()
+
+    monkeypatch.setattr(bundled_orchestrator.httpx, "AsyncClient", unexpected_client)
+    monkeypatch.setenv("SYNTH_GEMINI_MODEL", "gemini-unpriced-preview")
+
+    with pytest.raises(ValueError, match="not present in the verification price card"):
+        bundled_orchestrator.VLMVerifier(provider="gemini")
+
+    assert client_created is False
+
+
+def test_local_verifier_allows_unpriced_gemini_environment_model(
+    bundled_orchestrator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        bundled_orchestrator.httpx,
+        "AsyncClient",
+        lambda **_kwargs: object(),
+    )
+    monkeypatch.setenv("SYNTH_GEMINI_MODEL", "local-mode-model")
+
+    verifier = bundled_orchestrator.VLMVerifier(provider="local")
+
+    assert verifier.model == "local-mode-model"
+
+
+def test_gemini_usage_record_rejects_unpriced_model_instead_of_zero_cost(
+    bundled_orchestrator,
+    tmp_path: Path,
+) -> None:
+    usage_path = tmp_path / "usage.jsonl"
+    verifier = _sampling_verifier(bundled_orchestrator, 1.0)
+    verifier.provider = "gemini"
+    verifier.model = "gemini-unpriced-preview"
+    verifier.usage_path = str(usage_path)
+
+    with pytest.raises(ValueError, match="not present in the verification price card"):
+        verifier._record_usage(
+            purpose="verify",
+            status="success",
+            usage={"promptTokenCount": 1, "candidatesTokenCount": 1},
+        )
+
+    assert not usage_path.exists()
+
+
 def _select_workflow() -> dict:
     return {
         "screens": [
@@ -123,6 +229,7 @@ def _select_workflow() -> dict:
         ],
         "actions": [
             {
+                "id": "select-status",
                 "type": "select",
                 "screen_id": "second",
                 "element_id": "status",
@@ -221,6 +328,233 @@ def test_native_select_navigation_accounts_for_placeholder(
     assert keys == ["home", "down", "down", "enter"]
 
 
+def test_simple_player_logs_failed_type_when_target_is_missing(
+    bundled_orchestrator,
+) -> None:
+    workflow = {
+        "screens": [{"id": "page", "name": "Page", "elements": []}],
+        "actions": [
+            {
+                "id": "type-missing-field",
+                "type": "type",
+                "screen_id": "page",
+                "element_id": "missing-field",
+                "value": "expected text",
+            }
+        ],
+    }
+    player = bundled_orchestrator.SimplePlayer.__new__(
+        bundled_orchestrator.SimplePlayer
+    )
+    player.workflow = workflow
+    player.distractor = None
+    player.session_log = []
+    player.window_offset = (0, 0)
+    player.title_bar_height = 28
+    player.screen_width = 1920
+    player.screen_height = 1080
+    player.screenshots_dir = ""
+
+    async def get_elements() -> dict:
+        return {"screen": "page", "elements": {}}
+
+    async def get_screen_text() -> dict:
+        return {"screen": "page", "lines": ["Page"], "elements": []}
+
+    async def no_action(*_args, **_kwargs) -> None:
+        return None
+
+    async def no_scroll_target() -> bool:
+        return False
+
+    async def no_scroll_info() -> dict:
+        return {}
+
+    async def unexpected_type(*_args, **_kwargs):
+        raise AssertionError("missing type target must not produce physical typing")
+
+    player.get_elements = get_elements
+    player.get_screen_text = get_screen_text
+    player._before_action = no_action
+    player._defocus = no_scroll_target
+    player._get_scroll_info = no_scroll_info
+    player._type_and_capture = unexpected_type
+    player._save_session_log = lambda: None
+    bundled_orchestrator._capture_screenshot = lambda *_args: (None, None)
+    bundled_orchestrator.check_pause = no_action
+
+    asyncio.run(player.play())
+
+    action_events = [
+        event for event in player.session_log if event["event"] == "action"
+    ]
+    assert len(action_events) == 1
+    assert action_events[0]["action_type"] == "type"
+    assert action_events[0]["success"] is False
+    assert action_events[0]["workflow_action_id"] == "type-missing-field"
+
+
+def test_simple_player_click_and_type_events_share_logical_action_id(
+    bundled_orchestrator,
+) -> None:
+    action = {
+        "id": "type-customer-name",
+        "type": "type",
+        "screen_id": "page",
+        "element_id": "customer-name",
+        "value": "Ada",
+    }
+    workflow = {
+        "screens": [
+            {
+                "id": "page",
+                "name": "Page",
+                "elements": [{"id": "customer-name", "type": "text"}],
+            }
+        ],
+        "actions": [action],
+    }
+    player = bundled_orchestrator.SimplePlayer.__new__(
+        bundled_orchestrator.SimplePlayer
+    )
+    player.workflow = workflow
+    player.distractor = None
+    player.session_log = []
+    player.window_offset = (0, 0)
+    player.title_bar_height = 28
+    player.screen_width = 1920
+    player.screen_height = 1080
+    player.screenshots_dir = ""
+
+    class FakeOS:
+        @staticmethod
+        def check_bounds(_x: int, _y: int) -> str:
+            return "inside"
+
+    player.os = FakeOS()
+    element = {
+        "x": 300,
+        "y": 100,
+        "width": 200,
+        "height": 40,
+        "centerX": 400,
+        "centerY": 120,
+        "visible": True,
+    }
+
+    async def get_elements() -> dict:
+        return {"screen": "page", "elements": {"customer-name": element}}
+
+    async def get_screen_text() -> dict:
+        return {"screen": "page", "elements": []}
+
+    async def ensure_visible(_target: str, elements: dict) -> dict:
+        return elements
+
+    async def no_action(*_args, **_kwargs) -> None:
+        return None
+
+    async def click_capture() -> tuple[str, dict]:
+        return "click-time", await get_screen_text()
+
+    async def type_capture(*_args, **_kwargs) -> tuple[str, dict]:
+        return "type-time", await get_screen_text()
+
+    player.get_elements = get_elements
+    player.get_screen_text = get_screen_text
+    player.ensure_element_visible = ensure_visible
+    player._before_action = no_action
+    player._move_for_action = no_action
+    player._click_and_capture = click_capture
+    player._type_and_capture = type_capture
+    player._save_session_log = lambda: None
+    bundled_orchestrator._capture_screenshot = lambda *_args: (None, None)
+    bundled_orchestrator.check_pause = no_action
+
+    asyncio.run(player.play())
+
+    action_events = [
+        event for event in player.session_log if event["event"] == "action"
+    ]
+    assert [event["action_type"] for event in action_events] == ["CLICK", "type"]
+    assert {
+        event["workflow_action_id"] for event in action_events
+    } == {"type-customer-name"}
+
+
+def test_verified_click_and_type_events_share_logical_action_id(
+    bundled_orchestrator,
+) -> None:
+    action = {
+        "id": "type-customer-name",
+        "type": "type",
+        "screen_id": "page",
+        "element_id": "customer-name",
+        "value": "Ada",
+    }
+    player = bundled_orchestrator.VerifiedOrchestrator.__new__(
+        bundled_orchestrator.VerifiedOrchestrator
+    )
+    player.workflow = {
+        "screens": [
+            {
+                "id": "page",
+                "elements": [{"id": "customer-name", "type": "text"}],
+            }
+        ],
+        "actions": [action],
+    }
+    player.max_retries = 0
+    player.stats = {
+        "total": 0,
+        "success": 0,
+        "failed": 0,
+        "retried": 0,
+        "distractions": 0,
+    }
+    player.window_offset = (0, 0)
+    player.title_bar_height = 28
+
+    class FakeOS:
+        @staticmethod
+        def check_bounds(_x: int, _y: int) -> str:
+            return "inside"
+
+    player.os = FakeOS()
+
+    async def ensure_visible(_target: str, elements: dict) -> dict:
+        return elements
+
+    async def no_action(*_args, **_kwargs) -> None:
+        return None
+
+    async def click_capture() -> tuple[str, dict]:
+        return "click-time", {"elements": []}
+
+    async def type_capture(*_args, **_kwargs) -> tuple[str, dict]:
+        return "type-time", {"elements": []}
+
+    player.ensure_element_visible = ensure_visible
+    player._before_action = no_action
+    player._move_for_action = no_action
+    player._click_and_capture = click_capture
+    player._type_and_capture = type_capture
+    player.capture = lambda _name: None
+
+    success, events = asyncio.run(
+        player.execute_verified(
+            action,
+            {"customer-name": {"centerX": 400, "centerY": 120}},
+        )
+    )
+
+    assert success is True
+    assert [event["action_type"] for event in events] == ["CLICK", "type"]
+    assert {
+        event["workflow_action_id"] for event in events
+    } == {"type-customer-name"}
+
+
 def test_simple_player_logs_failed_select_when_ground_truth_mismatches(
     bundled_orchestrator,
 ) -> None:
@@ -284,6 +618,7 @@ def test_simple_player_logs_failed_select_when_ground_truth_mismatches(
     assert action_events[0]["action_type"] == "select"
     assert action_events[0]["value"] == "Approved"
     assert action_events[0]["success"] is False
+    assert action_events[0]["workflow_action_id"] == "select-status"
 
 
 def test_verified_player_retries_and_fails_unconfirmed_select(
@@ -343,6 +678,7 @@ def test_verified_player_retries_and_fails_unconfirmed_select(
     assert success is False
     assert select_calls == 2
     assert events[0]["ground_truth_text"]["elements"][0]["value"] == "Pending"
+    assert events[0]["workflow_action_id"] == "select-status"
     assert player.stats["success"] == 0
     assert player.stats["retried"] == 1
     assert player.stats["failed"] == 1

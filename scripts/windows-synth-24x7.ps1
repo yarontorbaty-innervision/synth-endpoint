@@ -2,6 +2,8 @@
 param(
     [string]$CatalogRoot = 'C:\qa\synth-catalog',
     [string]$ManifestPath = '',
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
+    [string]$TargetEnvironment = 'stage',
     [string]$ElectronExe = $env:SYNTH_ELECTRON_EXE,
     [string]$OutputRoot = '',
     [string]$DesktopExe = (
@@ -30,12 +32,14 @@ param(
     [ValidateSet('deterministic', 'verified')]
     [string]$PlaybackMode = 'deterministic',
     [string]$GeminiModel = '',
+    [ValidateRange(0.0, 1.0)]
+    [double]$VerifySampleRate = 0.10,
     [ValidateRange(5, 10)]
     [int]$MinRotationMinutes = 5,
     [ValidateRange(5, 10)]
     [int]$MaxRotationMinutes = 10,
     [ValidateRange(0, 2147483647)]
-    [int]$RotationSeed = 0,
+    [int]$RotationSeed = 1,
     [ValidateRange(1, 100)]
     [int]$RecentHistoryCount = 12,
     [ValidateRange(0.001, 0.10)]
@@ -252,6 +256,62 @@ function Test-GeminiModelMetadata {
         return $false
     }
     return @($methodsProperty.Value) -contains 'generateContent'
+}
+
+function Test-ReservedTargetAuthEnvironmentVariable {
+    param([string]$Name)
+
+    $reservedNames = @(
+        'APPDATA',
+        'COMSPEC',
+        'DISPLAY',
+        'HOME',
+        'HOMEDRIVE',
+        'HOMEPATH',
+        'LANG',
+        'LC_ALL',
+        'LOCALAPPDATA',
+        'PATH',
+        'PATHEXT',
+        'PROGRAMDATA',
+        'PROGRAMFILES',
+        'PROGRAMFILES(X86)',
+        'PYTHONIOENCODING',
+        'PYTHONUTF8',
+        'SYSTEMROOT',
+        'TEMP',
+        'TMP',
+        'TMPDIR',
+        'USERPROFILE',
+        'WAYLAND_DISPLAY',
+        'WINDIR',
+        'XAUTHORITY',
+        'ANTHROPIC_API_KEY',
+        'AWS_ACCESS_KEY_ID',
+        'AWS_SECRET_ACCESS_KEY',
+        'AWS_SESSION_TOKEN',
+        'AZURE_OPENAI_API_KEY',
+        'COHERE_API_KEY',
+        'GEMINI_API_KEY',
+        'GOOGLE_API_KEY',
+        'GOOGLE_APPLICATION_CREDENTIALS',
+        'GROQ_API_KEY',
+        'HF_TOKEN',
+        'HUGGINGFACE_HUB_TOKEN',
+        'MISTRAL_API_KEY',
+        'OPENAI_API_KEY',
+        'OPENROUTER_API_KEY',
+        'XAI_API_KEY'
+    )
+    foreach ($reservedName in $reservedNames) {
+        if ($Name.Equals(
+            $reservedName,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Get-SensitiveEnvironmentVariables {
@@ -1141,86 +1201,636 @@ function Get-TreeSha256 {
     return ([BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant()
 }
 
+function Get-RequiredPropertyValue {
+    param(
+        [object]$Value,
+        [string]$Name,
+        [string]$Message
+    )
+
+    if ($null -eq $Value) {
+        throw $Message
+    }
+    $property = $Value.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        throw $Message
+    }
+    return $property.Value
+}
+
+function Test-SafeCatalogIdentifier {
+    param([object]$Value)
+
+    return (
+        $Value -is [string] -and
+        $Value -cmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+    )
+}
+
+function Test-LowercaseSha256 {
+    param([object]$Value)
+
+    return $Value -is [string] -and $Value -cmatch '^[0-9a-f]{64}$'
+}
+
+function Test-PositiveFiniteNumber {
+    param([object]$Value)
+
+    if ($null -eq $Value -or $Value -is [bool]) {
+        return $false
+    }
+    $numericTypes = @(
+        [System.TypeCode]::SByte,
+        [System.TypeCode]::Byte,
+        [System.TypeCode]::Int16,
+        [System.TypeCode]::UInt16,
+        [System.TypeCode]::Int32,
+        [System.TypeCode]::UInt32,
+        [System.TypeCode]::Int64,
+        [System.TypeCode]::UInt64,
+        [System.TypeCode]::Single,
+        [System.TypeCode]::Double,
+        [System.TypeCode]::Decimal
+    )
+    if ($numericTypes -notcontains [System.Type]::GetTypeCode($Value.GetType())) {
+        return $false
+    }
+    try {
+        $number = [Convert]::ToDouble(
+            $Value,
+            [System.Globalization.CultureInfo]::InvariantCulture
+        )
+    } catch {
+        return $false
+    }
+    return (
+        -not [double]::IsNaN($number) -and
+        -not [double]::IsInfinity($number) -and
+        $number -gt 0.0
+    )
+}
+
+function Test-NonNegativeInt32 {
+    param([object]$Value)
+
+    if ($null -eq $Value -or $Value -is [bool]) {
+        return $false
+    }
+    $integerTypes = @(
+        [System.TypeCode]::SByte,
+        [System.TypeCode]::Byte,
+        [System.TypeCode]::Int16,
+        [System.TypeCode]::UInt16,
+        [System.TypeCode]::Int32,
+        [System.TypeCode]::UInt32,
+        [System.TypeCode]::Int64,
+        [System.TypeCode]::UInt64
+    )
+    if ($integerTypes -notcontains [System.Type]::GetTypeCode($Value.GetType())) {
+        return $false
+    }
+    try {
+        $number = [decimal]$Value
+    } catch {
+        return $false
+    }
+    return $number -ge 0 -and $number -le [int]::MaxValue
+}
+
+function Get-EntryTargetEnvironments {
+    param([object]$Entry)
+
+    $property = if ($null -eq $Entry) {
+        $null
+    } else {
+        $Entry.PSObject.Properties['target_environments']
+    }
+    if ($null -eq $property) {
+        throw 'Catalog entry target_environments must be explicit.'
+    }
+    $rawAllowlist = $property.Value
+    if (
+        $rawAllowlist -is [string] -or
+        $rawAllowlist -isnot [System.Collections.IList] -or
+        $rawAllowlist.Count -eq 0
+    ) {
+        throw 'Catalog entry target_environments must be a nonempty array.'
+    }
+
+    $allowlist = New-Object System.Collections.ArrayList
+    foreach ($environment in $rawAllowlist) {
+        if (-not (Test-SafeCatalogIdentifier -Value $environment)) {
+            throw 'Catalog entry target_environments contains an unsafe identifier.'
+        }
+        if ($allowlist.Contains([string]$environment)) {
+            throw 'Catalog entry target_environments contains a duplicate.'
+        }
+        [void]$allowlist.Add([string]$environment)
+    }
+    return ,$allowlist.ToArray()
+}
+
+function Get-ManifestTargetEnvironments {
+    param([object]$Manifest)
+
+    $property = if ($null -eq $Manifest) {
+        $null
+    } else {
+        $Manifest.PSObject.Properties['target_environments']
+    }
+    if ($null -eq $property) {
+        throw 'Catalog target_environments must be explicit.'
+    }
+    $rawAllowlist = $property.Value
+    if (
+        $rawAllowlist -is [string] -or
+        $rawAllowlist -isnot [System.Collections.IList] -or
+        $rawAllowlist.Count -eq 0
+    ) {
+        throw 'Catalog target_environments must be a nonempty array.'
+    }
+
+    $allowlist = New-Object System.Collections.ArrayList
+    foreach ($environment in $rawAllowlist) {
+        if (-not (Test-SafeCatalogIdentifier -Value $environment)) {
+            throw 'Catalog target_environments contains an unsafe identifier.'
+        }
+        if ($allowlist.Contains([string]$environment)) {
+            throw 'Catalog target_environments contains a duplicate.'
+        }
+        [void]$allowlist.Add([string]$environment)
+    }
+    return ,$allowlist.ToArray()
+}
+
+function Test-ExactTargetEnvironments {
+    param(
+        [string[]]$Actual,
+        [string[]]$Expected
+    )
+
+    if ($Actual.Count -ne $Expected.Count) {
+        return $false
+    }
+    for ($index = 0; $index -lt $Expected.Count; $index += 1) {
+        if (-not $Actual[$index].Equals(
+            $Expected[$index],
+            [System.StringComparison]::Ordinal
+        )) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Test-TargetEnvironmentAllowed {
+    param(
+        [string[]]$TargetEnvironments,
+        [string]$TargetEnvironment
+    )
+
+    foreach ($environment in $TargetEnvironments) {
+        if ($environment.Equals(
+            $TargetEnvironment,
+            [System.StringComparison]::Ordinal
+        )) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-Utf8Sha256 {
+    param([string]$Text)
+
+    $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha256.ComputeHash($utf8.GetBytes($Text))
+    } finally {
+        $sha256.Dispose()
+    }
+    return ([BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant()
+}
+
+function Get-CatalogIdentitySha256 {
+    param([object]$Manifest)
+
+    $algorithmVersion = Get-RequiredPropertyValue `
+        -Value $Manifest `
+        -Name 'algorithm_version' `
+        -Message 'Catalog algorithm_version is missing.'
+    if (
+        $algorithmVersion -isnot [string] -or
+        -not $algorithmVersion.Equals('3', [System.StringComparison]::Ordinal)
+    ) {
+        throw 'Only catalog algorithm version 3 is supported by this script artifact.'
+    }
+    $materializedApps = Get-RequiredPropertyValue `
+        -Value $Manifest `
+        -Name 'materialized_apps' `
+        -Message 'Catalog materialized_apps is missing.'
+    if ($materializedApps -isnot [bool] -or -not $materializedApps) {
+        throw 'Catalog algorithm version 3 requires materialized_apps=true.'
+    }
+    $manifestTargetEnvironments = @(
+        Get-ManifestTargetEnvironments -Manifest $Manifest
+    )
+    $entriesProperty = if ($null -eq $Manifest) {
+        $null
+    } else {
+        $Manifest.PSObject.Properties['entries']
+    }
+    if ($null -eq $entriesProperty) {
+        throw 'Catalog entries are missing.'
+    }
+    $rawEntries = $entriesProperty.Value
+    if ($rawEntries -isnot [System.Collections.IList] -or $rawEntries.Count -eq 0) {
+        throw 'Catalog entries must be a nonempty array.'
+    }
+
+    $identityEntries = New-Object System.Collections.ArrayList
+    foreach ($entry in $rawEntries) {
+        $scenarioId = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'id' `
+            -Message 'Catalog entry id is missing.'
+        if (-not (Test-SafeCatalogIdentifier -Value $scenarioId)) {
+            throw 'Catalog entry id is invalid.'
+        }
+        $appSha256 = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'app_sha256' `
+            -Message "Catalog entry $scenarioId app_sha256 is missing."
+        if (-not (Test-LowercaseSha256 -Value $appSha256)) {
+            throw "Catalog entry $scenarioId app_sha256 is invalid."
+        }
+        $workflowSha256 = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'workflow_sha256' `
+            -Message "Catalog entry $scenarioId workflow_sha256 is missing."
+        if (-not (Test-LowercaseSha256 -Value $workflowSha256)) {
+            throw "Catalog entry $scenarioId workflow_sha256 is invalid."
+        }
+        $expectedDuration = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'expected_duration_seconds' `
+            -Message "Catalog entry $scenarioId expected_duration_seconds is missing."
+        if (-not (Test-PositiveFiniteNumber -Value $expectedDuration)) {
+            throw "Catalog entry $scenarioId expected_duration_seconds is invalid."
+        }
+        $weight = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'weight' `
+            -Message "Catalog entry $scenarioId weight is missing."
+        if (-not (Test-PositiveFiniteNumber -Value $weight)) {
+            throw "Catalog entry $scenarioId weight is invalid."
+        }
+        $targetEnvironments = @(Get-EntryTargetEnvironments -Entry $entry)
+        if (-not (
+            Test-ExactTargetEnvironments `
+                -Actual $targetEnvironments `
+                -Expected $manifestTargetEnvironments
+        )) {
+            throw (
+                "Catalog entry $scenarioId target_environments must exactly " +
+                'match the catalog target_environments.'
+            )
+        }
+
+        # Key order exactly matches Python json.dumps(sort_keys=True). Identity
+        # strings are restricted to safe ASCII identifiers and lowercase hashes.
+        [void]$identityEntries.Add([ordered]@{
+            app_sha256 = [string]$appSha256
+            expected_duration_seconds = $expectedDuration
+            id = [string]$scenarioId
+            target_environments = @($targetEnvironments)
+            weight = $weight
+            workflow_sha256 = [string]$workflowSha256
+        })
+    }
+    $identity = [ordered]@{
+        algorithm_version = [string]$algorithmVersion
+        entries = @($identityEntries)
+        materialized_apps = $true
+        target_environments = @($manifestTargetEnvironments)
+    }
+    $canonicalJson = $identity | ConvertTo-Json -Compress -Depth 8
+    # Json.NET emits an uppercase exponent while Python's JSON encoder emits
+    # lowercase. Restrict replacement to unquoted numeric tokens.
+    $canonicalJson = $canonicalJson -creplace '(?<=[0-9])E(?=[+-]?[0-9]+[,}])', 'e'
+    return Get-Utf8Sha256 -Text $canonicalJson
+}
+
+function Get-DeterministicUnitInterval {
+    param(
+        [int]$Seed,
+        [long]$RotationCounter,
+        [string]$Purpose = 'selection'
+    )
+
+    $digest = Get-Utf8Sha256 -Text (
+        '{0}:{1}:{2}' -f $Purpose, $Seed, $RotationCounter
+    )
+    # The first 48 bits fit exactly in a double, making this stable across
+    # Windows PowerShell and PowerShell 7 Random implementations.
+    $numerator = [Convert]::ToInt64($digest.Substring(0, 12), 16)
+    return [double]$numerator / 281474976710656.0
+}
+
+function Select-WeightedEntryAtUnitInterval {
+    param(
+        [object[]]$Entries,
+        [double]$UnitInterval
+    )
+
+    if (
+        $Entries.Count -eq 0 -or
+        [double]::IsNaN($UnitInterval) -or
+        [double]::IsInfinity($UnitInterval) -or
+        $UnitInterval -lt 0.0 -or
+        $UnitInterval -ge 1.0
+    ) {
+        throw 'Weighted catalog selection inputs are invalid.'
+    }
+
+    $totalWeight = 0.0
+    foreach ($entry in $Entries) {
+        if (-not (Test-PositiveFiniteNumber -Value $entry.weight)) {
+            throw 'Catalog entry weight is invalid during selection.'
+        }
+        $totalWeight += [double]$entry.weight
+        if ([double]::IsInfinity($totalWeight)) {
+            throw 'Catalog entry weight total is not finite.'
+        }
+    }
+    if ($totalWeight -le 0.0 -or [double]::IsNaN($totalWeight)) {
+        throw 'Catalog entry weight total is invalid.'
+    }
+
+    $target = $UnitInterval * $totalWeight
+    $cumulativeWeight = 0.0
+    foreach ($entry in $Entries) {
+        $cumulativeWeight += [double]$entry.weight
+        if ($target -lt $cumulativeWeight) {
+            return $entry
+        }
+    }
+    return $Entries[$Entries.Count - 1]
+}
+
+function Select-DeterministicWeightedEntry {
+    param(
+        [object[]]$Entries,
+        [object[]]$RecentIds = @(),
+        [int]$Seed,
+        [long]$RotationCounter,
+        [int]$RecentHistoryCount
+    )
+
+    if ($Entries.Count -eq 0 -or $RecentHistoryCount -lt 0) {
+        throw 'Catalog selection requires entries and nonnegative history.'
+    }
+    $exclusionCount = [math]::Min(
+        $RecentHistoryCount,
+        [math]::Min($RecentIds.Count, [math]::Max(0, $Entries.Count - 1))
+    )
+    $excludedIds = New-Object System.Collections.ArrayList
+    for (
+        $index = $RecentIds.Count - $exclusionCount;
+        $index -lt $RecentIds.Count;
+        $index += 1
+    ) {
+        if ($index -ge 0) {
+            [void]$excludedIds.Add([string]$RecentIds[$index])
+        }
+    }
+    $candidates = @(
+        $Entries |
+            Where-Object { -not $excludedIds.Contains([string]$_.id) }
+    )
+    if ($candidates.Count -eq 0) {
+        $candidates = @($Entries)
+    }
+    $unitInterval = Get-DeterministicUnitInterval `
+        -Seed $Seed `
+        -RotationCounter $RotationCounter `
+        -Purpose 'selection'
+    return Select-WeightedEntryAtUnitInterval `
+        -Entries $candidates `
+        -UnitInterval $unitInterval
+}
+
 function Resolve-CatalogEntries {
     param(
         [object]$Manifest,
         [string]$ResolvedCatalogRoot,
-        [bool]$ValidateHashes
+        [bool]$ValidateHashes,
+        [string]$TargetEnvironment
     )
 
-    if ($Manifest.catalog_format -ne 'innervision-static-variation-catalog/v1') {
-        throw "Unsupported catalog format: $($Manifest.catalog_format)"
+    if (
+        $Manifest.catalog_format -isnot [string] -or
+        -not $Manifest.catalog_format.Equals(
+            'innervision-static-variation-catalog/v1',
+            [System.StringComparison]::Ordinal
+        )
+    ) {
+        throw 'Unsupported catalog format.'
     }
-    if (-not $Manifest.materialized_apps) {
-        throw 'The catalog has no app sources. Generate it with --apps.'
+    if (
+        $Manifest.algorithm_version -isnot [string] -or
+        -not $Manifest.algorithm_version.Equals(
+            '3',
+            [System.StringComparison]::Ordinal
+        )
+    ) {
+        throw 'Only catalog algorithm version 3 is supported by this script artifact.'
+    }
+    if ($Manifest.materialized_apps -isnot [bool] -or -not $Manifest.materialized_apps) {
+        throw 'Catalog algorithm version 3 requires materialized app sources.'
+    }
+    if (-not (Test-NonNegativeInt32 -Value $Manifest.count)) {
+        throw 'Catalog count is invalid.'
+    }
+    if (
+        $Manifest.entries -isnot [System.Collections.IList] -or
+        [int]$Manifest.count -lt 1 -or
+        [int]$Manifest.count -ne $Manifest.entries.Count
+    ) {
+        throw 'Catalog count does not match its nonempty entries array.'
+    }
+    $manifestTargetEnvironments = @(
+        Get-ManifestTargetEnvironments -Manifest $Manifest
+    )
+    if (-not (
+        Test-TargetEnvironmentAllowed `
+            -TargetEnvironments $manifestTargetEnvironments `
+            -TargetEnvironment $TargetEnvironment
+    )) {
+        throw 'Catalog does not allow the active target environment.'
+    }
+    $declaredCatalogSha256 = Get-RequiredPropertyValue `
+        -Value $Manifest `
+        -Name 'catalog_sha256' `
+        -Message 'Catalog catalog_sha256 is missing.'
+    if (-not (Test-LowercaseSha256 -Value $declaredCatalogSha256)) {
+        throw 'Catalog catalog_sha256 is invalid.'
+    }
+    $computedCatalogSha256 = Get-CatalogIdentitySha256 -Manifest $Manifest
+    if (-not ([string]$declaredCatalogSha256).Equals(
+        $computedCatalogSha256,
+        [System.StringComparison]::Ordinal
+    )) {
+        throw 'Catalog identity hash mismatch.'
     }
 
     $resolvedEntries = New-Object System.Collections.ArrayList
-    $seenIds = @{}
+    $seenIds = New-Object System.Collections.ArrayList
+    $seenIndexes = New-Object System.Collections.ArrayList
     $seenAppPaths = @{}
+    $seenWorkflowPaths = @{}
     foreach ($entry in @($Manifest.entries)) {
-        if ([string]::IsNullOrWhiteSpace([string]$entry.app_path)) {
-            continue
+        $scenarioId = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'id' `
+            -Message 'Catalog entry id is missing.'
+        if (-not (Test-SafeCatalogIdentifier -Value $scenarioId)) {
+            throw 'Catalog entry id is invalid.'
         }
-        if ($seenIds.ContainsKey([string]$entry.id)) {
-            throw "Catalog contains duplicate entry ID $($entry.id)."
+        if ($seenIds.Contains([string]$scenarioId)) {
+            throw "Catalog contains duplicate entry ID $scenarioId."
         }
+        [void]$seenIds.Add([string]$scenarioId)
+
+        $index = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'index' `
+            -Message "Catalog entry $scenarioId index is missing."
+        if (
+            -not (Test-NonNegativeInt32 -Value $index) -or
+            $seenIndexes.Contains([int]$index)
+        ) {
+            throw "Catalog entry $scenarioId index is invalid or duplicate."
+        }
+        [void]$seenIndexes.Add([int]$index)
+
+        $name = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'name' `
+            -Message "Catalog entry $scenarioId name is missing."
+        if (
+            $name -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($name) -or
+            $name.Length -gt 512
+        ) {
+            throw "Catalog entry $scenarioId name is invalid."
+        }
+        $appPathValue = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'app_path' `
+            -Message "Catalog entry $scenarioId app_path is missing."
+        $workflowPathValue = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'workflow_path' `
+            -Message "Catalog entry $scenarioId workflow_path is missing."
+        if (
+            $appPathValue -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($appPathValue) -or
+            $workflowPathValue -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($workflowPathValue)
+        ) {
+            throw "Catalog entry $scenarioId paths are invalid."
+        }
+        $expectedDuration = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'expected_duration_seconds' `
+            -Message "Catalog entry $scenarioId expected_duration_seconds is missing."
+        if (-not (Test-PositiveFiniteNumber -Value $expectedDuration)) {
+            throw "Catalog entry $scenarioId expected_duration_seconds is invalid."
+        }
+        $weight = Get-RequiredPropertyValue `
+            -Value $entry `
+            -Name 'weight' `
+            -Message "Catalog entry $scenarioId weight is missing."
+        if (-not (Test-PositiveFiniteNumber -Value $weight)) {
+            throw "Catalog entry $scenarioId weight is invalid."
+        }
+        $targetEnvironments = @(Get-EntryTargetEnvironments -Entry $entry)
+        if (-not (
+            Test-TargetEnvironmentAllowed `
+                -TargetEnvironments $targetEnvironments `
+                -TargetEnvironment $TargetEnvironment
+        )) {
+            throw "Catalog entry $scenarioId does not allow target environment."
+        }
+
         $appPath = [System.IO.Path]::GetFullPath(
-            (Join-Path $ResolvedCatalogRoot ([string]$entry.app_path))
+            (Join-Path $ResolvedCatalogRoot $appPathValue)
         )
         $workflowPath = [System.IO.Path]::GetFullPath(
-            (Join-Path $ResolvedCatalogRoot ([string]$entry.workflow_path))
+            (Join-Path $ResolvedCatalogRoot $workflowPathValue)
         )
         if (-not $appPath.StartsWith(
             $ResolvedCatalogRoot + '\',
             [System.StringComparison]::OrdinalIgnoreCase
         )) {
-            throw "Catalog app path escapes the catalog root for entry $($entry.id)."
+            throw "Catalog app path escapes the catalog root for entry $scenarioId."
         }
         if (-not $workflowPath.StartsWith(
             $ResolvedCatalogRoot + '\',
             [System.StringComparison]::OrdinalIgnoreCase
         )) {
-            throw "Catalog workflow path escapes the catalog root for entry $($entry.id)."
+            throw "Catalog workflow path escapes the catalog root for entry $scenarioId."
         }
         if ($seenAppPaths.ContainsKey($appPath)) {
-            throw "Catalog contains duplicate app path for entry $($entry.id)."
+            throw "Catalog contains duplicate app path for entry $scenarioId."
         }
-        $seenIds[[string]$entry.id] = $true
+        if ($seenWorkflowPaths.ContainsKey($workflowPath)) {
+            throw "Catalog contains duplicate workflow path for entry $scenarioId."
+        }
         $seenAppPaths[$appPath] = $true
+        $seenWorkflowPaths[$workflowPath] = $true
         if (-not (Test-Path -LiteralPath (Join-Path $appPath 'package.json') -PathType Leaf)) {
-            throw "Generated app source is missing for entry $($entry.id)."
+            throw "Generated app source is missing for entry $scenarioId."
         }
         if (-not (Test-Path -LiteralPath $workflowPath -PathType Leaf)) {
-            throw "Workflow is missing for entry $($entry.id)."
+            throw "Workflow is missing for entry $scenarioId."
         }
 
+        $workflowSha256 = [string]$entry.workflow_sha256
+        $appSha256 = [string]$entry.app_sha256
         if ($ValidateHashes) {
             $workflowHash = (
                 Get-FileHash -LiteralPath $workflowPath -Algorithm SHA256
             ).Hash.ToLowerInvariant()
-            if ($workflowHash -ne [string]$entry.workflow_sha256) {
-                throw "Workflow hash mismatch for entry $($entry.id)."
+            if (-not $workflowHash.Equals(
+                $workflowSha256,
+                [System.StringComparison]::Ordinal
+            )) {
+                throw "Workflow hash mismatch for entry $scenarioId."
             }
-            if (-not [string]::IsNullOrWhiteSpace([string]$entry.app_sha256)) {
-                $appHash = Get-TreeSha256 -Path $appPath
-                if ($appHash -ne [string]$entry.app_sha256) {
-                    throw "App source hash mismatch for entry $($entry.id)."
-                }
+            $appHash = Get-TreeSha256 -Path $appPath
+            if (-not $appHash.Equals(
+                $appSha256,
+                [System.StringComparison]::Ordinal
+            )) {
+                throw "App source hash mismatch for entry $scenarioId."
             }
         }
 
         [void]$resolvedEntries.Add([pscustomobject]@{
-            id = [string]$entry.id
-            index = [int]$entry.index
-            name = [string]$entry.name
+            id = [string]$scenarioId
+            index = [int]$index
+            name = [string]$name
             appPath = $appPath
             workflowPath = $workflowPath
-            workflowSha256 = [string]$entry.workflow_sha256
+            workflowSha256 = $workflowSha256
+            appSha256 = $appSha256
+            expectedDurationSeconds = [double]$expectedDuration
+            weight = [double]$weight
+            targetEnvironments = @($targetEnvironments)
         })
-    }
-    if ($resolvedEntries.Count -eq 0) {
-        throw 'The catalog manifest contains no runnable app entries.'
     }
     if ([int]$Manifest.count -ne $resolvedEntries.Count) {
         throw (
@@ -1401,10 +2011,20 @@ if ($MinimumDisplayDpi -gt $MaximumDisplayDpi) {
     throw '-MinimumDisplayDpi cannot exceed -MaximumDisplayDpi.'
 }
 if (
-    $PlaybackMode -eq 'deterministic' -and
-    -not [string]::IsNullOrWhiteSpace($GeminiModel)
+    [double]::IsNaN($VerifySampleRate) -or
+    [double]::IsInfinity($VerifySampleRate) -or
+    $VerifySampleRate -lt 0.0 -or
+    $VerifySampleRate -gt 1.0
 ) {
-    throw '-GeminiModel requires -PlaybackMode verified.'
+    throw '-VerifySampleRate must be finite and between zero and one.'
+}
+if ($PlaybackMode -eq 'deterministic') {
+    if (-not [string]::IsNullOrWhiteSpace($GeminiModel)) {
+        throw '-GeminiModel requires -PlaybackMode verified.'
+    }
+    if ($VerifySampleRate -ne 0.10) {
+        throw '-VerifySampleRate is configurable only for verified playback.'
+    }
 }
 if ($PlaybackMode -eq 'verified') {
     if ([string]::IsNullOrWhiteSpace($GeminiModel)) {
@@ -1416,14 +2036,14 @@ if ($PlaybackMode -eq 'verified') {
 }
 if (
     -not [string]::IsNullOrWhiteSpace($TargetAuthProbeUrl) -and
-    $TargetAuthTokenEnvironmentVariable.Equals(
-        'GEMINI_API_KEY',
-        [System.StringComparison]::OrdinalIgnoreCase
+    (
+        Test-ReservedTargetAuthEnvironmentVariable `
+            -Name $TargetAuthTokenEnvironmentVariable
     )
 ) {
     throw (
-        '-TargetAuthTokenEnvironmentVariable must be distinct from ' +
-        'GEMINI_API_KEY.'
+        'Target authentication environment variable must not reuse a ' +
+        'child-runtime or provider credential name.'
     )
 }
 if (-not (Test-Path -LiteralPath $CatalogRoot -PathType Container)) {
@@ -1454,7 +2074,17 @@ if ([string]::IsNullOrWhiteSpace($ManifestPath)) {
 if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
     throw "Catalog manifest does not exist: $ManifestPath"
 }
+$manifestItem = Get-Item -LiteralPath $ManifestPath
+if (($manifestItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw 'Catalog manifest cannot be a symbolic link or reparse point.'
+}
 $resolvedManifestPath = (Resolve-Path -LiteralPath $ManifestPath).Path
+if (-not $resolvedManifestPath.StartsWith(
+    $script:ResolvedCatalogRoot + '\',
+    [System.StringComparison]::OrdinalIgnoreCase
+)) {
+    throw 'Catalog manifest must remain under the catalog root.'
+}
 
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $script:ResolvedCatalogRoot 'rotator-output'
@@ -1569,7 +2199,8 @@ try {
         Resolve-CatalogEntries `
             -Manifest $manifest `
             -ResolvedCatalogRoot $script:ResolvedCatalogRoot `
-            -ValidateHashes:(-not $SkipHashValidation.IsPresent)
+            -ValidateHashes:(-not $SkipHashValidation.IsPresent) `
+            -TargetEnvironment $TargetEnvironment
     )
 
     $staleCount = Stop-StaleCatalogProcesses `
@@ -1580,18 +2211,12 @@ try {
         entryCount = $entries.Count
         staleProcessTreesStopped = $staleCount
         hashValidation = -not $SkipHashValidation.IsPresent
+        algorithmVersion = [string]$manifest.algorithm_version
+        targetEnvironment = $TargetEnvironment
     }
 
     $actualRotationSeed = $RotationSeed
-    if ($actualRotationSeed -eq 0) {
-        $actualRotationSeed = [int](
-            ([long][Environment]::TickCount -bxor [long]$PID) -band 0x7fffffff
-        )
-        if ($actualRotationSeed -eq 0) {
-            $actualRotationSeed = 1
-        }
-    }
-    $random = New-Object System.Random -ArgumentList $actualRotationSeed
+    $durationRandom = New-Object System.Random -ArgumentList $actualRotationSeed
     Write-State -Event 'rotator_started' -Data @{
         rotationSeed = $actualRotationSeed
         minimumRotationMinutes = $MinRotationMinutes
@@ -1602,6 +2227,7 @@ try {
         maximumOutputGB = $MaxOutputGB
         playbackMode = $PlaybackMode
         playbackProvider = $playbackProvider
+        targetEnvironment = $TargetEnvironment
         geminiModel = if ($PlaybackMode -eq 'verified') {
             $GeminiModel
         } else {
@@ -1620,18 +2246,12 @@ try {
 
     try {
         while (-not (Test-StopRequested)) {
-            $candidates = @(
-                $entries |
-                    Where-Object { -not $recentIds.Contains($_.id) }
-            )
-            while ($candidates.Count -eq 0 -and $recentIds.Count -gt 0) {
-                $recentIds.RemoveAt(0)
-                $candidates = @(
-                    $entries |
-                        Where-Object { -not $recentIds.Contains($_.id) }
-                )
-            }
-            $entry = $candidates[$random.Next(0, $candidates.Count)]
+            $entry = Select-DeterministicWeightedEntry `
+                -Entries $entries `
+                -RecentIds @($recentIds) `
+                -Seed $actualRotationSeed `
+                -RotationCounter $rotationNumber `
+                -RecentHistoryCount $effectiveHistoryCount
             [void]$recentIds.Add($entry.id)
             while ($recentIds.Count -gt $effectiveHistoryCount) {
                 $recentIds.RemoveAt(0)
@@ -1641,7 +2261,7 @@ try {
             $rotationMinutes = if ($MinRotationMinutes -eq $MaxRotationMinutes) {
                 $MinRotationMinutes
             } else {
-                $random.Next($MinRotationMinutes, $MaxRotationMinutes + 1)
+                $durationRandom.Next($MinRotationMinutes, $MaxRotationMinutes + 1)
             }
             $rotationStartedAt = [datetime]::UtcNow
             $rotationDeadline = $rotationStartedAt.AddMinutes($rotationMinutes)
@@ -1659,6 +2279,9 @@ try {
                 rotation = $rotationNumber
                 workflowId = $entry.id
                 workflowSha256 = $entry.workflowSha256
+                expectedDurationSeconds = $entry.expectedDurationSeconds
+                weight = $entry.weight
+                targetEnvironment = $TargetEnvironment
                 durationMinutes = $rotationMinutes
                 deadline = $rotationDeadline.ToString('o')
             }
@@ -1765,7 +2388,13 @@ try {
                         '--output', $synthOutput
                     )
                     if ($PlaybackMode -eq 'verified') {
-                        $arguments += @('--gemini-model', $GeminiModel)
+                        $arguments += @(
+                            '--gemini-model', $GeminiModel,
+                            '--verify-sample-rate', $VerifySampleRate.ToString(
+                                'R',
+                                [System.Globalization.CultureInfo]::InvariantCulture
+                            )
+                        )
                     }
                     try {
                         $currentSynthProcess = Start-SynthProcess `

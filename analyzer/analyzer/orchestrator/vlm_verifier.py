@@ -4,25 +4,57 @@
 import base64
 import io
 import json
+import math
 import os
 from datetime import datetime
 
 import httpx
+
+DEFAULT_VLM_SAMPLE_RATE = 0.10
+GEMINI_PRICE_CARD = {
+    "gemini-3.5-flash-lite": (0.30, 2.50),
+    "gemini-3.5-flash": (1.50, 9.00),
+}
+
+
+def parse_vlm_sample_rate(value: str) -> float:
+    """Parse a finite VLM sample rate in the inclusive range [0, 1]."""
+    try:
+        sample_rate = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "SYNTH_VLM_SAMPLE_RATE must be a finite number between 0.0 and 1.0"
+        ) from exc
+    if not math.isfinite(sample_rate) or not 0.0 <= sample_rate <= 1.0:
+        raise ValueError(
+            "SYNTH_VLM_SAMPLE_RATE must be a finite number between 0.0 and 1.0"
+        )
+    return sample_rate
+
+
+def gemini_model_rates(model: str) -> tuple[float, float]:
+    """Return Gemini rates or reject a model whose cost cannot be accounted."""
+    try:
+        return GEMINI_PRICE_CARD[model]
+    except KeyError as exc:
+        raise ValueError(
+            f"Gemini model {model!r} is not present in the verification price card"
+        ) from exc
 
 
 class VLMVerifier:
     def __init__(self, provider: str = "local", api_key: str = None):
         self.provider = provider
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY")
-        self.client = httpx.AsyncClient(timeout=30.0)
         self.ollama_url = "http://localhost:11434"
         self.model = os.environ.get("SYNTH_GEMINI_MODEL", "gemini-3.5-flash-lite")
         self.usage_path = os.environ.get("SYNTH_LLM_USAGE_PATH")
-        try:
-            configured_sample_rate = float(os.environ.get("SYNTH_VLM_SAMPLE_RATE", "1.0"))
-        except ValueError:
-            configured_sample_rate = 1.0
-        self.sample_rate = min(1.0, max(0.0, configured_sample_rate))
+        self.sample_rate = parse_vlm_sample_rate(
+            os.environ.get("SYNTH_VLM_SAMPLE_RATE", str(DEFAULT_VLM_SAMPLE_RATE))
+        )
+        if self.provider == "gemini":
+            gemini_model_rates(self.model)
+        self.client = httpx.AsyncClient(timeout=30.0)
         self._sample_accumulator = 1.0 - self.sample_rate
         self.verification_count = 0
 
@@ -119,11 +151,10 @@ Respond with JSON only:
         prompt_tokens = int(usage.get("promptTokenCount", 0) or 0)
         output_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
         thought_tokens = int(usage.get("thoughtsTokenCount", 0) or 0)
-        rates = {
-            "gemini-3.5-flash-lite": (0.30, 2.50),
-            "gemini-3.5-flash": (1.50, 9.00),
-        }
-        input_rate, output_rate = rates.get(self.model, (0.0, 0.0))
+        if self.provider == "gemini":
+            input_rate, output_rate = gemini_model_rates(self.model)
+        else:
+            input_rate, output_rate = (0.0, 0.0)
         estimated_cost_usd = (
             prompt_tokens * input_rate + (output_tokens + thought_tokens) * output_rate
         ) / 1_000_000
