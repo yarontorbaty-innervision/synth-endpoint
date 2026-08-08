@@ -36,8 +36,10 @@ Create standalone Electron apps directly from the command line.
 ./scripts/generate-app.sh -p "Classic Windows" -s win95 -o ./win-app
 
 # With Gemini API for better generation
-./scripts/generate-app.sh -p "CRM workflow" -k $GEMINI_API_KEY --llm-structure -o ./crm
+GEMINI_API_KEY=... ./scripts/generate-app.sh -p "CRM workflow" --llm-structure -o ./crm
 ```
+
+Gemini credentials are read only from `GEMINI_API_KEY`; the script rejects credential-valued arguments.
 
 ## UI Styles
 

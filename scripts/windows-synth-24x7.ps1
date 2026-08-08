@@ -10,6 +10,26 @@ param(
         )
     ),
     [string]$RequiredDesktopVersion = '0.3.5',
+    [ValidateRange(0.1, 1024.0)]
+    [double]$MinimumFreeDiskGB = 10.0,
+    [ValidateRange(640, 16384)]
+    [int]$MinimumPrimaryDisplayWidth = 1920,
+    [ValidateRange(480, 16384)]
+    [int]$MinimumPrimaryDisplayHeight = 1080,
+    [ValidateRange(48, 480)]
+    [int]$MinimumDisplayDpi = 96,
+    [ValidateRange(48, 480)]
+    [int]$MaximumDisplayDpi = 240,
+    [ValidateRange(1, 300)]
+    [int]$DesktopStabilitySeconds = 10,
+    [ValidateRange(1, 120)]
+    [int]$PreflightHttpTimeoutSeconds = 15,
+    [string]$TargetAuthProbeUrl = '',
+    [ValidatePattern('^[A-Za-z_][A-Za-z0-9_]*$')]
+    [string]$TargetAuthTokenEnvironmentVariable = 'SYNTH_TARGET_AUTH_TOKEN',
+    [ValidateSet('deterministic', 'verified')]
+    [string]$PlaybackMode = 'deterministic',
+    [string]$GeminiModel = '',
     [ValidateRange(5, 10)]
     [int]$MinRotationMinutes = 5,
     [ValidateRange(5, 10)]
@@ -38,6 +58,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+$script:DiagnosticSecretEnvironmentVariables = @()
 
 function Get-UtcTimestamp {
     return [datetime]::UtcNow.ToString('o')
@@ -81,6 +102,218 @@ function Write-State {
     Write-JsonLine -Path $script:StatePath -Value $record
 }
 
+function ConvertTo-SanitizedMessage {
+    param(
+        [AllowEmptyString()]
+        [string]$Message,
+        [string[]]$SecretEnvironmentVariables = @()
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Message)) {
+        return 'Operation failed without a diagnostic message.'
+    }
+
+    $sanitized = $Message
+    foreach ($name in $SecretEnvironmentVariables) {
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            continue
+        }
+        $secret = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if (-not [string]::IsNullOrEmpty($secret)) {
+            $sanitized = $sanitized.Replace($secret, '[REDACTED]')
+        }
+    }
+    $sanitized = [regex]::Replace(
+        $sanitized,
+        '(?i)\b(Bearer|Basic)\s+[^\s,;]+',
+        '$1 [REDACTED]'
+    )
+    $sanitized = [regex]::Replace(
+        $sanitized,
+        '(?i)\bhttps?://[^\s''"<>]+',
+        '[REDACTED_URI]'
+    )
+    $sanitized = [regex]::Replace($sanitized, '[\x00-\x08\x0B\x0C\x0E-\x1F]', '')
+    $sanitized = ($sanitized -replace '[\r\n]+', ' ').Trim()
+    if ($sanitized.Length -gt 512) {
+        $sanitized = $sanitized.Substring(0, 512)
+    }
+    return $sanitized
+}
+
+function Test-MinimumFreeDiskSpace {
+    param(
+        [long]$AvailableBytes,
+        [double]$RequiredGigabytes
+    )
+
+    if ($AvailableBytes -lt 0 -or $RequiredGigabytes -le 0) {
+        return $false
+    }
+    return $AvailableBytes -ge ([long]($RequiredGigabytes * 1GB))
+}
+
+function Test-InteractiveSessionIdentity {
+    param(
+        [int]$CurrentSessionId,
+        [string]$CurrentUser,
+        [int]$ExplorerSessionId,
+        [string]$ExplorerUser
+    )
+
+    if (
+        $CurrentSessionId -le 0 -or
+        [string]::IsNullOrWhiteSpace($CurrentUser) -or
+        [string]::IsNullOrWhiteSpace($ExplorerUser)
+    ) {
+        return $false
+    }
+    return (
+        $CurrentSessionId -eq $ExplorerSessionId -and
+        $CurrentUser.Equals(
+            $ExplorerUser,
+            [System.StringComparison]::OrdinalIgnoreCase
+        )
+    )
+}
+
+function Test-DisplayPreflightValues {
+    param(
+        [int]$Width,
+        [int]$Height,
+        [int]$DpiX,
+        [int]$DpiY,
+        [int]$MinimumWidth,
+        [int]$MinimumHeight,
+        [int]$MinimumDpi,
+        [int]$MaximumDpi
+    )
+
+    if (
+        $Width -lt $MinimumWidth -or
+        $Height -lt $MinimumHeight -or
+        $DpiX -lt $MinimumDpi -or
+        $DpiX -gt $MaximumDpi -or
+        $DpiY -lt $MinimumDpi -or
+        $DpiY -gt $MaximumDpi
+    ) {
+        return $false
+    }
+    return [math]::Abs($DpiX - $DpiY) -le 1
+}
+
+function Test-ExactVersionMatch {
+    param(
+        [string]$Actual,
+        [string]$Required
+    )
+
+    if (
+        [string]::IsNullOrWhiteSpace($Actual) -or
+        [string]::IsNullOrWhiteSpace($Required)
+    ) {
+        return $false
+    }
+    return $Actual.Trim().Equals(
+        $Required.Trim(),
+        [System.StringComparison]::OrdinalIgnoreCase
+    )
+}
+
+function Test-HttpSuccessStatusCode {
+    param([int]$StatusCode)
+
+    return $StatusCode -ge 200 -and $StatusCode -le 299
+}
+
+function Test-GeminiModelMetadata {
+    param(
+        [object]$Metadata,
+        [string]$RequestedModel
+    )
+
+    if (
+        $null -eq $Metadata -or
+        [string]::IsNullOrWhiteSpace($RequestedModel)
+    ) {
+        return $false
+    }
+    $nameProperty = $Metadata.PSObject.Properties['name']
+    $methodsProperty = $Metadata.PSObject.Properties['supportedGenerationMethods']
+    if ($null -eq $nameProperty -or $null -eq $methodsProperty) {
+        return $false
+    }
+    if (
+        -not ([string]$nameProperty.Value).Equals(
+            "models/$RequestedModel",
+            [System.StringComparison]::Ordinal
+        )
+    ) {
+        return $false
+    }
+    return @($methodsProperty.Value) -contains 'generateContent'
+}
+
+function Get-SensitiveEnvironmentVariables {
+    param(
+        [string[]]$AllowedNames = @(),
+        [string[]]$AdditionalSensitiveNames = @()
+    )
+
+    $allowed = @{}
+    foreach ($name in $AllowedNames) {
+        if (-not [string]::IsNullOrWhiteSpace($name)) {
+            $allowed[$name] = $true
+        }
+    }
+    $additional = @{}
+    foreach ($name in $AdditionalSensitiveNames) {
+        if (-not [string]::IsNullOrWhiteSpace($name)) {
+            $additional[$name] = $true
+        }
+    }
+
+    return @(
+        Get-ChildItem Env: |
+            Where-Object {
+                -not $allowed.ContainsKey($_.Name) -and
+                (
+                    $additional.ContainsKey($_.Name) -or
+                    $_.Name -match (
+                        '(?i)(api.?key|auth|credential|password|secret|token)'
+                    )
+                )
+            }
+    )
+}
+
+function Suspend-SensitiveEnvironment {
+    param(
+        [string[]]$AllowedNames = @(),
+        [string[]]$AdditionalSensitiveNames = @()
+    )
+
+    $savedVariables = @{}
+    foreach ($variable in @(
+        Get-SensitiveEnvironmentVariables `
+            -AllowedNames $AllowedNames `
+            -AdditionalSensitiveNames $AdditionalSensitiveNames
+    )) {
+        $savedVariables[$variable.Name] = $variable.Value
+        Remove-Item -LiteralPath ("Env:{0}" -f $variable.Name) `
+            -ErrorAction SilentlyContinue
+    }
+    return $savedVariables
+}
+
+function Restore-SensitiveEnvironment {
+    param([hashtable]$SavedVariables)
+
+    foreach ($name in $SavedVariables.Keys) {
+        Set-Item -LiteralPath ("Env:{0}" -f $name) -Value $SavedVariables[$name]
+    }
+}
+
 function Test-ProcessAlive {
     param([System.Diagnostics.Process]$Process)
 
@@ -108,6 +341,357 @@ function Get-ProcessExitCode {
         return $null
     }
     return $null
+}
+
+function Get-FreeDiskMeasurement {
+    param(
+        [string]$Path,
+        [double]$RequiredGigabytes
+    )
+
+    $root = [System.IO.Path]::GetPathRoot($Path)
+    if ([string]::IsNullOrWhiteSpace($root)) {
+        throw 'The output path does not resolve to a measurable disk root.'
+    }
+    try {
+        $drive = New-Object System.IO.DriveInfo -ArgumentList $root
+        if (-not $drive.IsReady) {
+            throw 'not_ready'
+        }
+        $availableBytes = [long]$drive.AvailableFreeSpace
+    } catch {
+        throw 'Free disk space could not be measured for the output volume.'
+    }
+    if (-not (
+        Test-MinimumFreeDiskSpace `
+            -AvailableBytes $availableBytes `
+            -RequiredGigabytes $RequiredGigabytes
+    )) {
+        $availableGigabytes = [math]::Round($availableBytes / 1GB, 3)
+        throw (
+            "Output volume has $availableGigabytes GiB free; " +
+            "$RequiredGigabytes GiB is required."
+        )
+    }
+    return [pscustomobject]@{
+        availableBytes = $availableBytes
+        availableGigabytes = [math]::Round($availableBytes / 1GB, 3)
+        requiredGigabytes = $RequiredGigabytes
+    }
+}
+
+function Get-InteractiveExplorerMeasurement {
+    $currentProcess = [System.Diagnostics.Process]::GetCurrentProcess()
+    $currentSessionId = [int]$currentProcess.SessionId
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ($currentSessionId -le 0) {
+        throw (
+            'The worker is running in Session 0. Run it from the interactive ' +
+            'auto-logon user session.'
+        )
+    }
+
+    foreach ($processInfo in @(
+        Get-CimInstance Win32_Process -Filter "Name = 'explorer.exe'" `
+            -ErrorAction SilentlyContinue
+    )) {
+        if ([int]$processInfo.SessionId -ne $currentSessionId) {
+            continue
+        }
+        try {
+            $owner = Invoke-CimMethod `
+                -InputObject $processInfo `
+                -MethodName GetOwner `
+                -ErrorAction Stop
+        } catch {
+            continue
+        }
+        if ([int]$owner.ReturnValue -ne 0) {
+            continue
+        }
+        $ownerName = if ([string]::IsNullOrWhiteSpace([string]$owner.Domain)) {
+            [string]$owner.User
+        } else {
+            '{0}\{1}' -f $owner.Domain, $owner.User
+        }
+        if (
+            Test-InteractiveSessionIdentity `
+                -CurrentSessionId $currentSessionId `
+                -CurrentUser $currentUser `
+                -ExplorerSessionId ([int]$processInfo.SessionId) `
+                -ExplorerUser $ownerName
+        ) {
+            return [pscustomobject]@{
+                sessionId = $currentSessionId
+                explorerProcessId = [int]$processInfo.ProcessId
+            }
+        }
+    }
+    throw (
+        'No Windows Explorer process owned by the current user exists in the ' +
+        'current interactive session.'
+    )
+}
+
+function Get-PrimaryDisplayMeasurement {
+    if ($null -eq ('SynthEndpoint.NativeDisplay' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace SynthEndpoint
+{
+    public static class NativeDisplay
+    {
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        public static extern int GetSystemMetrics(int index);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetDC(IntPtr windowHandle);
+
+        [DllImport("user32.dll")]
+        public static extern int ReleaseDC(IntPtr windowHandle, IntPtr deviceContext);
+
+        [DllImport("gdi32.dll")]
+        public static extern int GetDeviceCaps(IntPtr deviceContext, int index);
+    }
+}
+'@
+    }
+
+    try {
+        [void][SynthEndpoint.NativeDisplay]::SetProcessDPIAware()
+        $width = [SynthEndpoint.NativeDisplay]::GetSystemMetrics(0)
+        $height = [SynthEndpoint.NativeDisplay]::GetSystemMetrics(1)
+        $deviceContext = [SynthEndpoint.NativeDisplay]::GetDC([IntPtr]::Zero)
+        if ($deviceContext -eq [IntPtr]::Zero) {
+            throw 'device_context_unavailable'
+        }
+        try {
+            $dpiX = [SynthEndpoint.NativeDisplay]::GetDeviceCaps($deviceContext, 88)
+            $dpiY = [SynthEndpoint.NativeDisplay]::GetDeviceCaps($deviceContext, 90)
+        } finally {
+            [void][SynthEndpoint.NativeDisplay]::ReleaseDC(
+                [IntPtr]::Zero,
+                $deviceContext
+            )
+        }
+    } catch {
+        throw 'Primary display dimensions and DPI could not be measured.'
+    }
+
+    if (-not (
+        Test-DisplayPreflightValues `
+            -Width $width `
+            -Height $height `
+            -DpiX $dpiX `
+            -DpiY $dpiY `
+            -MinimumWidth $MinimumPrimaryDisplayWidth `
+            -MinimumHeight $MinimumPrimaryDisplayHeight `
+            -MinimumDpi $MinimumDisplayDpi `
+            -MaximumDpi $MaximumDisplayDpi
+    )) {
+        throw (
+            "Primary display is ${width}x${height} at ${dpiX}x${dpiY} DPI; " +
+            "minimum ${MinimumPrimaryDisplayWidth}x${MinimumPrimaryDisplayHeight} " +
+            "and DPI range $MinimumDisplayDpi-$MaximumDisplayDpi are required."
+        )
+    }
+    return [pscustomobject]@{
+        width = $width
+        height = $height
+        dpiX = $dpiX
+        dpiY = $dpiY
+    }
+}
+
+function Resolve-PreflightHttpsUri {
+    param(
+        [string]$Value,
+        [string]$ProbeName
+    )
+
+    $uri = $null
+    if (-not [System.Uri]::TryCreate(
+        $Value,
+        [System.UriKind]::Absolute,
+        [ref]$uri
+    )) {
+        throw "$ProbeName URL must be an absolute HTTPS URL."
+    }
+    if (-not $uri.Scheme.Equals('https', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "$ProbeName URL must use HTTPS."
+    }
+    if (
+        -not [string]::IsNullOrEmpty($uri.UserInfo) -or
+        -not [string]::IsNullOrEmpty($uri.Query) -or
+        -not [string]::IsNullOrEmpty($uri.Fragment)
+    ) {
+        throw (
+            "$ProbeName URL must not contain user info, a query string, or a " +
+            'fragment. Credentials are supplied only through headers.'
+        )
+    }
+    return $uri
+}
+
+function Invoke-HttpGetProbe {
+    param(
+        [System.Uri]$Uri,
+        [hashtable]$Headers,
+        [int]$TimeoutSeconds,
+        [string]$ProbeName,
+        [switch]$ReadBody
+    )
+
+    Add-Type -AssemblyName System.Net.Http
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $false
+    $client = New-Object System.Net.Http.HttpClient -ArgumentList $handler
+    $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+    $request = New-Object System.Net.Http.HttpRequestMessage -ArgumentList @(
+        [System.Net.Http.HttpMethod]::Get,
+        $Uri
+    )
+    $response = $null
+    try {
+        foreach ($name in $Headers.Keys) {
+            if (-not $request.Headers.TryAddWithoutValidation(
+                [string]$name,
+                [string]$Headers[$name]
+            )) {
+                throw "$ProbeName request headers could not be configured."
+            }
+        }
+        try {
+            $response = $client.SendAsync($request).GetAwaiter().GetResult()
+        } catch {
+            throw "$ProbeName transport request failed."
+        }
+        $statusCode = [int]$response.StatusCode
+        if (-not (Test-HttpSuccessStatusCode -StatusCode $statusCode)) {
+            throw "$ProbeName returned HTTP status $statusCode."
+        }
+        $body = ''
+        if ($ReadBody.IsPresent -and $null -ne $response.Content) {
+            try {
+                $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            } catch {
+                throw "$ProbeName response body could not be read."
+            }
+        }
+        return [pscustomobject]@{
+            statusCode = $statusCode
+            body = $body
+        }
+    } finally {
+        if ($null -ne $response) {
+            $response.Dispose()
+        }
+        $request.Dispose()
+        $client.Dispose()
+        $handler.Dispose()
+    }
+}
+
+function Invoke-TargetAuthPreflight {
+    param(
+        [string]$ProbeUrl,
+        [string]$CredentialEnvironmentVariable,
+        [int]$TimeoutSeconds
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ProbeUrl)) {
+        return [pscustomobject]@{
+            enabled = $false
+            statusCode = $null
+        }
+    }
+    $uri = Resolve-PreflightHttpsUri `
+        -Value $ProbeUrl `
+        -ProbeName 'Target authentication preflight'
+    $token = [Environment]::GetEnvironmentVariable(
+        $CredentialEnvironmentVariable,
+        'Process'
+    )
+    if ([string]::IsNullOrWhiteSpace($token)) {
+        throw (
+            'Target authentication preflight credential is not configured in ' +
+            'the named environment variable.'
+        )
+    }
+    try {
+        $result = Invoke-HttpGetProbe `
+            -Uri $uri `
+            -Headers @{
+                Accept = 'application/json'
+                Authorization = "Bearer $token"
+            } `
+            -TimeoutSeconds $TimeoutSeconds `
+            -ProbeName 'Target authentication preflight'
+        return [pscustomobject]@{
+            enabled = $true
+            statusCode = $result.statusCode
+        }
+    } finally {
+        $token = $null
+    }
+}
+
+function Invoke-GeminiModelPreflight {
+    param(
+        [string]$Model,
+        [int]$TimeoutSeconds
+    )
+
+    $apiKey = [Environment]::GetEnvironmentVariable('GEMINI_API_KEY', 'Process')
+    if ([string]::IsNullOrWhiteSpace($apiKey)) {
+        throw (
+            'Verified playback requires GEMINI_API_KEY in the process ' +
+            'environment.'
+        )
+    }
+    $escapedModel = [System.Uri]::EscapeDataString($Model)
+    $uri = Resolve-PreflightHttpsUri `
+        -Value "https://generativelanguage.googleapis.com/v1beta/models/$escapedModel" `
+        -ProbeName 'Gemini model metadata preflight'
+    try {
+        $result = Invoke-HttpGetProbe `
+            -Uri $uri `
+            -Headers @{
+                Accept = 'application/json'
+                'x-goog-api-key' = $apiKey
+            } `
+            -TimeoutSeconds $TimeoutSeconds `
+            -ProbeName 'Gemini model metadata preflight' `
+            -ReadBody
+        try {
+            $metadata = $result.body | ConvertFrom-Json
+        } catch {
+            throw 'Gemini model metadata preflight returned invalid JSON.'
+        }
+        if (-not (
+            Test-GeminiModelMetadata `
+                -Metadata $metadata `
+                -RequestedModel $Model
+        )) {
+            throw (
+                'Gemini model metadata did not exactly match the requested ' +
+                'model with generateContent support.'
+            )
+        }
+        return [pscustomobject]@{
+            enabled = $true
+            statusCode = $result.statusCode
+            model = $Model
+            supportsGenerateContent = $true
+        }
+    } finally {
+        $apiKey = $null
+    }
 }
 
 function ConvertTo-ProcessArgument {
@@ -161,7 +745,9 @@ function Start-SynthProcess {
         [Parameter(Mandatory = $true)]
         [string]$StandardOutputPath,
         [Parameter(Mandatory = $true)]
-        [string]$StandardErrorPath
+        [string]$StandardErrorPath,
+        [string[]]$AllowedSensitiveEnvironmentVariables = @(),
+        [string[]]$AdditionalSensitiveEnvironmentVariables = @()
     )
 
     $argumentLine = (
@@ -169,20 +755,12 @@ function Start-SynthProcess {
             ForEach-Object { ConvertTo-ProcessArgument -Value ([string]$_) }
     ) -join ' '
 
-    # Synth playback is fully local and deterministic. Remove inherited
-    # credentials before spawning so the child cannot accidentally consume or
-    # print a secret even if its logging changes later.
-    $sensitiveVariables = @(
-        Get-ChildItem Env: |
-            Where-Object {
-                $_.Name -match '(?i)(api.?key|credential|password|secret|token)'
-            }
-    )
-    $savedVariables = @{}
-    foreach ($variable in $sensitiveVariables) {
-        $savedVariables[$variable.Name] = $variable.Value
-        Remove-Item -LiteralPath ("Env:{0}" -f $variable.Name) -ErrorAction SilentlyContinue
-    }
+    # Remove inherited credentials before spawning. Verified playback receives
+    # only its explicit allowlisted provider key; deterministic playback
+    # receives none.
+    $savedVariables = Suspend-SensitiveEnvironment `
+        -AllowedNames $AllowedSensitiveEnvironmentVariables `
+        -AdditionalSensitiveNames $AdditionalSensitiveEnvironmentVariables
 
     try {
         return Start-Process `
@@ -193,9 +771,7 @@ function Start-SynthProcess {
             -RedirectStandardOutput $StandardOutputPath `
             -RedirectStandardError $StandardErrorPath
     } finally {
-        foreach ($name in $savedVariables.Keys) {
-            Set-Item -LiteralPath ("Env:{0}" -f $name) -Value $savedVariables[$name]
-        }
+        Restore-SensitiveEnvironment -SavedVariables $savedVariables
     }
 }
 
@@ -344,23 +920,6 @@ function Resolve-ElectronExecutable {
     )
 }
 
-function Test-VersionMatch {
-    param(
-        [string]$Actual,
-        [string]$Required
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Actual)) {
-        return $false
-    }
-    return (
-        $Actual -eq $Required -or
-        $Actual.StartsWith($Required + '.') -or
-        $Actual.StartsWith($Required + '+') -or
-        $Actual.StartsWith($Required + '-')
-    )
-}
-
 function Assert-DesktopExecutable {
     param(
         [string]$Path,
@@ -371,28 +930,47 @@ function Assert-DesktopExecutable {
         throw "Innervision Desktop executable was not found at $Path."
     }
     $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
-    $matches = (
-        (Test-VersionMatch -Actual $versionInfo.ProductVersion -Required $RequiredVersion) -or
-        (Test-VersionMatch -Actual $versionInfo.FileVersion -Required $RequiredVersion)
-    )
-    if (-not $matches) {
+    $productMatches = Test-ExactVersionMatch `
+        -Actual $versionInfo.ProductVersion `
+        -Required $RequiredVersion
+    $fileMatches = Test-ExactVersionMatch `
+        -Actual $versionInfo.FileVersion `
+        -Required $RequiredVersion
+    if (-not $productMatches -and -not $fileMatches) {
         throw (
             "Innervision Desktop $RequiredVersion is required; executable metadata reports " +
             "product=$($versionInfo.ProductVersion), file=$($versionInfo.FileVersion)."
         )
     }
+    return [pscustomobject]@{
+        requiredVersion = $RequiredVersion
+        productVersion = [string]$versionInfo.ProductVersion
+        fileVersion = [string]$versionInfo.FileVersion
+        matchingMetadata = if ($productMatches) {
+            'product'
+        } else {
+            'file'
+        }
+    }
 }
 
 function Find-DesktopProcess {
-    param([string]$Path)
+    param(
+        [string]$Path,
+        [int]$SessionId
+    )
 
     $processName = [System.IO.Path]::GetFileNameWithoutExtension($Path)
     foreach ($process in @(Get-Process -Name $processName -ErrorAction SilentlyContinue)) {
         try {
-            if ($process.Path -and $process.Path.Equals(
-                $Path,
-                [System.StringComparison]::OrdinalIgnoreCase
-            )) {
+            if (
+                $process.SessionId -eq $SessionId -and
+                $process.Path -and
+                $process.Path.Equals(
+                    $Path,
+                    [System.StringComparison]::OrdinalIgnoreCase
+                )
+            ) {
                 return $process
             }
         } catch {
@@ -402,21 +980,106 @@ function Find-DesktopProcess {
     return $null
 }
 
+function Start-DesktopProcess {
+    param(
+        [string]$Path,
+        [string[]]$AdditionalSensitiveEnvironmentVariables = @()
+    )
+
+    $savedVariables = Suspend-SensitiveEnvironment `
+        -AdditionalSensitiveNames $AdditionalSensitiveEnvironmentVariables
+    try {
+        return Start-Process `
+            -FilePath $Path `
+            -WorkingDirectory (Split-Path -Parent $Path) `
+            -PassThru
+    } finally {
+        Restore-SensitiveEnvironment -SavedVariables $savedVariables
+    }
+}
+
 function Ensure-DesktopProcess {
     param(
         [System.Diagnostics.Process]$TrackedProcess,
-        [string]$Path
+        [string]$Path,
+        [int]$SessionId,
+        [string[]]$AdditionalSensitiveEnvironmentVariables = @()
     )
 
     if (Test-ProcessAlive -Process $TrackedProcess) {
-        return $TrackedProcess
+        try {
+            if ($TrackedProcess.SessionId -eq $SessionId) {
+                return $TrackedProcess
+            }
+        } catch {
+            # Re-resolve the process by exact path and session below.
+        }
     }
-    $existing = Find-DesktopProcess -Path $Path
+    $existing = Find-DesktopProcess -Path $Path -SessionId $SessionId
     if ($null -ne $existing) {
         return $existing
     }
-    $workingDirectory = Split-Path -Parent $Path
-    return Start-Process -FilePath $Path -WorkingDirectory $workingDirectory -PassThru
+    return Start-DesktopProcess `
+        -Path $Path `
+        -AdditionalSensitiveEnvironmentVariables (
+            $AdditionalSensitiveEnvironmentVariables
+        )
+}
+
+function Invoke-DesktopHealthPreflight {
+    param(
+        [string]$Path,
+        [int]$SessionId,
+        [int]$StabilitySeconds,
+        [string[]]$AdditionalSensitiveEnvironmentVariables = @()
+    )
+
+    $existing = Find-DesktopProcess -Path $Path -SessionId $SessionId
+    $startedByPreflight = $null -eq $existing
+    try {
+        $process = Ensure-DesktopProcess `
+            -TrackedProcess $existing `
+            -Path $Path `
+            -SessionId $SessionId `
+            -AdditionalSensitiveEnvironmentVariables (
+                $AdditionalSensitiveEnvironmentVariables
+            )
+    } catch {
+        throw 'Innervision Desktop could not be launched for its health preflight.'
+    }
+
+    $deadline = [datetime]::UtcNow.AddSeconds($StabilitySeconds)
+    do {
+        if (-not (Test-ProcessAlive -Process $process)) {
+            $process = Find-DesktopProcess -Path $Path -SessionId $SessionId
+        }
+        if (-not (Test-ProcessAlive -Process $process)) {
+            throw (
+                'Innervision Desktop exited during its process-stability ' +
+                'preflight.'
+            )
+        }
+        try {
+            if ($process.SessionId -ne $SessionId) {
+                throw 'session_mismatch'
+            }
+        } catch {
+            throw (
+                'Innervision Desktop is not healthy in the worker interactive ' +
+                'session.'
+            )
+        }
+        if ([datetime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+        }
+    } while ([datetime]::UtcNow -lt $deadline)
+
+    return [pscustomobject]@{
+        process = $process
+        processId = $process.Id
+        startedByPreflight = $startedByPreflight
+        stabilitySeconds = $StabilitySeconds
+    }
 }
 
 function Convert-HexToBytes {
@@ -734,8 +1397,54 @@ function Wait-WithStopCheck {
 if ($MinRotationMinutes -gt $MaxRotationMinutes) {
     throw '-MinRotationMinutes cannot exceed -MaxRotationMinutes.'
 }
+if ($MinimumDisplayDpi -gt $MaximumDisplayDpi) {
+    throw '-MinimumDisplayDpi cannot exceed -MaximumDisplayDpi.'
+}
+if (
+    $PlaybackMode -eq 'deterministic' -and
+    -not [string]::IsNullOrWhiteSpace($GeminiModel)
+) {
+    throw '-GeminiModel requires -PlaybackMode verified.'
+}
+if ($PlaybackMode -eq 'verified') {
+    if ([string]::IsNullOrWhiteSpace($GeminiModel)) {
+        throw '-PlaybackMode verified requires an explicit -GeminiModel.'
+    }
+    if ($GeminiModel -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+        throw '-GeminiModel contains unsupported characters.'
+    }
+}
+if (
+    -not [string]::IsNullOrWhiteSpace($TargetAuthProbeUrl) -and
+    $TargetAuthTokenEnvironmentVariable.Equals(
+        'GEMINI_API_KEY',
+        [System.StringComparison]::OrdinalIgnoreCase
+    )
+) {
+    throw (
+        '-TargetAuthTokenEnvironmentVariable must be distinct from ' +
+        'GEMINI_API_KEY.'
+    )
+}
 if (-not (Test-Path -LiteralPath $CatalogRoot -PathType Container)) {
     throw "Catalog root does not exist: $CatalogRoot"
+}
+
+$playbackProvider = if ($PlaybackMode -eq 'verified') {
+    'gemini'
+} else {
+    'local'
+}
+$runtimeSecretAllowlist = if ($PlaybackMode -eq 'verified') {
+    @('GEMINI_API_KEY')
+} else {
+    @()
+}
+$script:DiagnosticSecretEnvironmentVariables = @(
+    $TargetAuthTokenEnvironmentVariable
+)
+if ($PlaybackMode -eq 'verified') {
+    $script:DiagnosticSecretEnvironmentVariables += 'GEMINI_API_KEY'
 }
 
 $script:ResolvedCatalogRoot = (Resolve-Path -LiteralPath $CatalogRoot).Path.TrimEnd('\')
@@ -762,6 +1471,7 @@ if ([string]::IsNullOrWhiteSpace($StopMarker)) {
     $StopMarker = Join-Path $script:ResolvedOutputRoot 'STOP'
 }
 $script:ResolvedStopMarker = [System.IO.Path]::GetFullPath($StopMarker)
+$desktopProcess = $null
 
 $mutex = New-Object System.Threading.Mutex -ArgumentList @(
     $false,
@@ -777,20 +1487,79 @@ try {
     if (-not $ownsMutex) {
         throw 'Another Windows synth rotator instance is already running.'
     }
-    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
-        throw (
-            'No interactive Windows Explorer session exists. Run the rotator ' +
-            'from an interactive auto-logon session.'
-        )
-    }
 
+    $diskMeasurement = Get-FreeDiskMeasurement `
+        -Path $script:ResolvedOutputRoot `
+        -RequiredGigabytes $MinimumFreeDiskGB
+    $interactiveMeasurement = Get-InteractiveExplorerMeasurement
+    $displayMeasurement = Get-PrimaryDisplayMeasurement
     $script:ResolvedElectronExe = Resolve-ElectronExecutable `
         -RequestedPath $ElectronExe `
         -ResolvedCatalogRoot $script:ResolvedCatalogRoot
     $resolvedDesktopExe = [System.IO.Path]::GetFullPath($DesktopExe)
-    Assert-DesktopExecutable `
+    $desktopVersionMeasurement = Assert-DesktopExecutable `
         -Path $resolvedDesktopExe `
         -RequiredVersion $RequiredDesktopVersion
+    $targetAuthMeasurement = Invoke-TargetAuthPreflight `
+        -ProbeUrl $TargetAuthProbeUrl `
+        -CredentialEnvironmentVariable $TargetAuthTokenEnvironmentVariable `
+        -TimeoutSeconds $PreflightHttpTimeoutSeconds
+    $geminiMeasurement = if ($PlaybackMode -eq 'verified') {
+        Invoke-GeminiModelPreflight `
+            -Model $GeminiModel `
+            -TimeoutSeconds $PreflightHttpTimeoutSeconds
+    } else {
+        [pscustomobject]@{
+            enabled = $false
+            statusCode = $null
+            model = $null
+            supportsGenerateContent = $false
+        }
+    }
+    $desktopHealthMeasurement = Invoke-DesktopHealthPreflight `
+        -Path $resolvedDesktopExe `
+        -SessionId $interactiveMeasurement.sessionId `
+        -StabilitySeconds $DesktopStabilitySeconds `
+        -AdditionalSensitiveEnvironmentVariables (
+            $script:DiagnosticSecretEnvironmentVariables
+        )
+    $desktopProcess = $desktopHealthMeasurement.process
+
+    Write-State -Event 'preflight_passed' -Data @{
+        availableFreeDiskGB = $diskMeasurement.availableGigabytes
+        minimumFreeDiskGB = $diskMeasurement.requiredGigabytes
+        interactiveSessionId = $interactiveMeasurement.sessionId
+        explorerProcessId = $interactiveMeasurement.explorerProcessId
+        primaryDisplayWidth = $displayMeasurement.width
+        primaryDisplayHeight = $displayMeasurement.height
+        primaryDisplayDpiX = $displayMeasurement.dpiX
+        primaryDisplayDpiY = $displayMeasurement.dpiY
+        minimumDisplayWidth = $MinimumPrimaryDisplayWidth
+        minimumDisplayHeight = $MinimumPrimaryDisplayHeight
+        minimumDisplayDpi = $MinimumDisplayDpi
+        maximumDisplayDpi = $MaximumDisplayDpi
+        desktopRequiredVersion = $desktopVersionMeasurement.requiredVersion
+        desktopProductVersion = $desktopVersionMeasurement.productVersion
+        desktopFileVersion = $desktopVersionMeasurement.fileVersion
+        desktopVersionMetadata = $desktopVersionMeasurement.matchingMetadata
+        desktopProcessId = $desktopHealthMeasurement.processId
+        desktopStartedByPreflight = $desktopHealthMeasurement.startedByPreflight
+        desktopStabilitySeconds = $desktopHealthMeasurement.stabilitySeconds
+        targetAuthProbeEnabled = $targetAuthMeasurement.enabled
+        targetAuthStatusCode = $targetAuthMeasurement.statusCode
+        playbackMode = $PlaybackMode
+        geminiProbeEnabled = $geminiMeasurement.enabled
+        geminiStatusCode = $geminiMeasurement.statusCode
+        geminiModel = $geminiMeasurement.model
+        geminiSupportsGenerateContent = (
+            $geminiMeasurement.supportsGenerateContent
+        )
+    }
+    Write-State -Event 'desktop_started' -Data @{
+        processId = $desktopHealthMeasurement.processId
+        requiredVersion = $RequiredDesktopVersion
+        startedByPreflight = $desktopHealthMeasurement.startedByPreflight
+    }
 
     $manifest = (
         Get-Content -LiteralPath $resolvedManifestPath -Raw -Encoding UTF8 |
@@ -831,13 +1600,19 @@ try {
         heartbeatSeconds = $HeartbeatSeconds
         retentionDays = $RetentionDays
         maximumOutputGB = $MaxOutputGB
+        playbackMode = $PlaybackMode
+        playbackProvider = $playbackProvider
+        geminiModel = if ($PlaybackMode -eq 'verified') {
+            $GeminiModel
+        } else {
+            $null
+        }
     }
     $effectiveHistoryCount = [math]::Min(
         $RecentHistoryCount,
         [math]::Max(0, $entries.Count - 1)
     )
     $recentIds = New-Object System.Collections.ArrayList
-    $desktopProcess = $null
     $currentSynthProcess = $null
     $activeRunDirectory = ''
     $nextPruneAt = [datetime]::UtcNow
@@ -903,7 +1678,11 @@ try {
                     }
                     $desktopProcess = Ensure-DesktopProcess `
                         -TrackedProcess $desktopProcess `
-                        -Path $resolvedDesktopExe
+                        -Path $resolvedDesktopExe `
+                        -SessionId $interactiveMeasurement.sessionId `
+                        -AdditionalSensitiveEnvironmentVariables (
+                            $script:DiagnosticSecretEnvironmentVariables
+                        )
                     if ($previousDesktopId -ne $desktopProcess.Id) {
                         Write-State -Event 'desktop_started' -Data @{
                             processId = $desktopProcess.Id
@@ -912,7 +1691,11 @@ try {
                     }
                 } catch {
                     Write-State -Event 'desktop_restart_failed' -Data @{
-                        message = $_.Exception.Message
+                        message = ConvertTo-SanitizedMessage `
+                            -Message $_.Exception.Message `
+                            -SecretEnvironmentVariables (
+                                $script:DiagnosticSecretEnvironmentVariables
+                            )
                     }
                 }
 
@@ -968,8 +1751,8 @@ try {
                         $entry.appPath,
                         '--synth-rotator',
                         '--auto-run',
-                        '--playback-mode', 'deterministic',
-                        '--provider', 'local',
+                        '--playback-mode', $PlaybackMode,
+                        '--provider', $playbackProvider,
                         '--behavior-profile', 'normal',
                         '--loop',
                         '--speed', $PlaybackSpeed.ToString(
@@ -981,20 +1764,35 @@ try {
                         ),
                         '--output', $synthOutput
                     )
+                    if ($PlaybackMode -eq 'verified') {
+                        $arguments += @('--gemini-model', $GeminiModel)
+                    }
                     try {
                         $currentSynthProcess = Start-SynthProcess `
                             -FilePath $script:ResolvedElectronExe `
                             -WorkingDirectory $entry.appPath `
                             -Arguments $arguments `
                             -StandardOutputPath $stdout `
-                            -StandardErrorPath $stderr
+                            -StandardErrorPath $stderr `
+                            -AllowedSensitiveEnvironmentVariables (
+                                $runtimeSecretAllowlist
+                            ) `
+                            -AdditionalSensitiveEnvironmentVariables (
+                                $script:DiagnosticSecretEnvironmentVariables
+                            )
                         $currentStdoutPath = $stdout
                         $currentSynthStartedAt = [datetime]::UtcNow
                         Write-State -Event 'synth_started' -Data @{
                             workflowId = $entry.id
                             processId = $currentSynthProcess.Id
                             restart = $restartCount
-                            playbackMode = 'deterministic'
+                            playbackMode = $PlaybackMode
+                            playbackProvider = $playbackProvider
+                            geminiModel = if ($PlaybackMode -eq 'verified') {
+                                $GeminiModel
+                            } else {
+                                $null
+                            }
                             behaviorProfile = 'normal'
                             distractionFrequency = $DistractionFrequency
                         }
@@ -1002,7 +1800,11 @@ try {
                         Write-State -Event 'synth_start_failed' -Data @{
                             workflowId = $entry.id
                             restart = $restartCount
-                            message = $_.Exception.Message
+                            message = ConvertTo-SanitizedMessage `
+                                -Message $_.Exception.Message `
+                                -SecretEnvironmentVariables (
+                                    $script:DiagnosticSecretEnvironmentVariables
+                                )
                         }
                         $currentStdoutPath = ''
                         $currentSynthStartedAt = $null
@@ -1067,12 +1869,17 @@ try {
         stopMarker = $script:ResolvedStopMarker
     }
 } catch {
+    $safeMessage = ConvertTo-SanitizedMessage `
+        -Message $_.Exception.Message `
+        -SecretEnvironmentVariables (
+            $script:DiagnosticSecretEnvironmentVariables
+        )
     if ($ownsMutex -and $script:StatePath) {
         Write-State -Event 'fatal_error' -Data @{
-            message = $_.Exception.Message
+            message = $safeMessage
         }
     }
-    throw
+    throw $safeMessage
 } finally {
     if ($ownsMutex -and $script:StatePath) {
         Write-State -Event 'rotator_stopped' -Data @{

@@ -83,7 +83,10 @@ The consistent `appId` means macOS accessibility permissions only need to be gra
 - Python 3.11+ (system-wide, for orchestrator)
 - `pip install pyautogui pynput httpx pillow` (system-wide)
 - One shared Electron runtime for source-app catalogs
-- A persistent interactive user session and a healthy 1920×1080 display
+- A persistent, non-Session-0 user session with Explorer owned by that same user
+- A primary display of at least 1920×1080 with 96–240 DPI
+- At least 10 GiB free on the worker output volume
+- Innervision Desktop whose product or file version exactly matches `0.3.5`
 - No special permissions needed (unlike macOS Accessibility)
 
 ### VNC vs RDP
@@ -102,8 +105,8 @@ The consistent `appId` means macOS accessibility permissions only need to be gra
 ## Windows 24/7 Catalog Worker
 
 Catalog enrichment happens once, before deployment. The running endpoint uses
-finalized JSON, local Electron, and the Python orchestrator; it makes no LLM
-calls.
+finalized JSON, local Electron, and the Python orchestrator. Its deployed
+default is deterministic local playback and makes no runtime LLM calls.
 
 ```powershell
 # Generate on a trusted build host. GEMINI_API_KEY is read from the environment,
@@ -128,16 +131,81 @@ powershell -ExecutionPolicy Bypass -File scripts\windows-synth-24x7.ps1 `
   -MaxRotationMinutes 10
 ```
 
-The worker validates manifest and source hashes before launch, avoids recently
-used variants, supervises the Electron/orchestrator process tree, and restarts
-Innervision Desktop 0.3.5 if needed. It uses the workflow's catalog seed for
-reproducible human-like mouse paths, typing cadence, pauses, and distraction
-choices.
+The worker fails closed before reading the catalog manifest or starting a
+rotation. A successful gate appends `preflight_passed` to `state.jsonl` with
+only non-secret measurements: free GiB, session/process IDs, display geometry
+and DPI, exact Desktop version metadata, Desktop process stability, HTTP status
+codes, playback mode, and optional model capability.
+
+The preflight parameters and defaults are:
+
+- `-MinimumFreeDiskGB 10.0` measures the volume containing `-OutputRoot`.
+- `-MinimumPrimaryDisplayWidth 1920` and
+  `-MinimumPrimaryDisplayHeight 1080` gate the primary display.
+- `-MinimumDisplayDpi 96` and `-MaximumDisplayDpi 240` bound both display DPI
+  axes; differing X/Y DPI by more than one also fails.
+- `-RequiredDesktopVersion 0.3.5` requires an exact `ProductVersion` or
+  `FileVersion` metadata match. `0.3.5.0`, build suffixes, and prerelease
+  suffixes do not match `0.3.5`.
+- `-DesktopStabilitySeconds 10` launches or reuses the exact `-DesktopExe` in
+  the worker session and requires a continuously healthy matching process for
+  the full interval.
+- `-PreflightHttpTimeoutSeconds 15` bounds each optional HTTP metadata probe.
+- `-TargetAuthProbeUrl ''` disables the target-auth probe by default. When set,
+  it must be an absolute HTTPS URL without user info, query, or fragment.
+- `-TargetAuthTokenEnvironmentVariable SYNTH_TARGET_AUTH_TOKEN` names the
+  process environment variable read for the target bearer credential. It is an
+  environment-variable name, never a token value.
+- `-PlaybackMode deterministic` preserves local deterministic playback.
+  `verified` requires an explicit `-GeminiModel`.
+- `-GeminiModel ''` is unused in deterministic mode. Verified mode accepts a
+  model ID such as `gemini-3.5-flash-lite` and performs a metadata-only
+  capability probe before launch.
+
+Configure optional credentials only in the process environment:
+
+```powershell
+# Optional target-auth check. The URL is non-secret; the bearer value is not argv.
+$env:SYNTH_TARGET_AUTH_TOKEN = '<dedicated-synthetic-token>'
+powershell -ExecutionPolicy Bypass -File scripts\windows-synth-24x7.ps1 `
+  -CatalogRoot C:\qa\synth-catalog `
+  -TargetAuthProbeUrl https://stage.example.internal/api/synthetic/health `
+  -TargetAuthTokenEnvironmentVariable SYNTH_TARGET_AUTH_TOKEN
+
+# Optional verified playback. Deterministic mode does not probe or require Gemini.
+$env:GEMINI_API_KEY = '<gemini-api-key>'
+powershell -ExecutionPolicy Bypass -File scripts\windows-synth-24x7.ps1 `
+  -CatalogRoot C:\qa\synth-catalog `
+  -PlaybackMode verified `
+  -GeminiModel gemini-3.5-flash-lite
+```
+
+The target credential is sent only as `Authorization: Bearer ...`; the Gemini
+credential is sent only as `x-goog-api-key`. Redirects are rejected, probe
+response bodies are never logged, and HTTP exception/state messages are
+sanitized. The target credential is never inherited by Desktop or generated
+apps. Deterministic apps inherit no credential-like environment variables;
+verified apps inherit only `GEMINI_API_KEY`, which the orchestrator requires,
+and never receive it in argv.
+
+After the gates pass, the worker validates manifest and source hashes, avoids
+recently used variants, supervises the Electron/orchestrator process tree, and
+restarts Innervision Desktop 0.3.5 if needed. It uses the workflow's catalog
+seed for reproducible human-like mouse paths, typing cadence, pauses, and
+distraction choices.
+
+Run the parser, source-contract, and pure-helper checks on Windows with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File scripts\windows-synth-24x7.Tests.ps1
+```
 
 Runtime metadata is stored under `rotator-output/`:
 
 - `heartbeat.jsonl` — liveness, variant, process IDs, and deadline
-- `state.jsonl` — catalog load, rotation, restart, and fatal-error events
+- `state.jsonl` — preflight, catalog load, rotation, restart, and sanitized
+  fatal-error events
 - `runs/` — bounded per-rotation logs and orchestrator artifacts
 - `STOP` — operator-created marker for a graceful stop
 

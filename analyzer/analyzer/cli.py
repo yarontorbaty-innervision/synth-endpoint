@@ -23,6 +23,124 @@ def main():
 
 @main.command()
 @click.option(
+    "--disk-path",
+    type=click.Path(path_type=Path),
+    default=".",
+    show_default=True,
+    help="Filesystem path whose free space must be checked.",
+)
+@click.option(
+    "--min-free-gb",
+    type=click.FloatRange(min=0.0),
+    default=10.0,
+    show_default=True,
+    help="Required free disk space in GiB.",
+)
+@click.option(
+    "--min-display-width",
+    type=click.IntRange(min=1),
+    default=1920,
+    show_default=True,
+    help="Required primary-display width in pixels.",
+)
+@click.option(
+    "--min-display-height",
+    type=click.IntRange(min=1),
+    default=1080,
+    show_default=True,
+    help="Required primary-display height in pixels.",
+)
+@click.option(
+    "--desktop-executable",
+    type=click.Path(path_type=Path),
+    envvar="SYNTH_DESKTOP_EXECUTABLE",
+    help="Innervision Desktop executable (or set SYNTH_DESKTOP_EXECUTABLE).",
+)
+@click.option(
+    "--target-auth-url",
+    type=str,
+    envvar="SYNTH_TARGET_AUTH_URL",
+    help="Optional HTTPS auth probe URL (or set SYNTH_TARGET_AUTH_URL).",
+)
+@click.option(
+    "--target-auth-token-env",
+    type=str,
+    default="SYNTH_TARGET_AUTH_TOKEN",
+    show_default=True,
+    help="Name of the environment variable containing the target bearer token.",
+)
+@click.option(
+    "--provider",
+    type=click.Choice(["ollama", "openai", "gemini"]),
+    default=None,
+    help="Optional provider whose model availability must be checked.",
+)
+@click.option(
+    "--model",
+    type=str,
+    default=None,
+    help="Provider model to check (defaults to the provider's supported default).",
+)
+@click.option(
+    "--ollama-host",
+    type=str,
+    envvar="OLLAMA_HOST",
+    default=None,
+    help="Optional Ollama host URL (or set OLLAMA_HOST).",
+)
+@click.option(
+    "--timeout",
+    "timeout_seconds",
+    type=click.FloatRange(min=0.1),
+    default=5.0,
+    show_default=True,
+    help="HTTP probe timeout in seconds.",
+)
+@click.option("--json", "json_output", is_flag=True, help="Emit machine-readable JSON.")
+def preflight(
+    disk_path: Path,
+    min_free_gb: float,
+    min_display_width: int,
+    min_display_height: int,
+    desktop_executable: Path | None,
+    target_auth_url: str | None,
+    target_auth_token_env: str,
+    provider: str | None,
+    model: str | None,
+    ollama_host: str | None,
+    timeout_seconds: float,
+    json_output: bool,
+):
+    """Fail closed unless required host, auth, and provider probes pass."""
+    from analyzer.preflight import (
+        PreflightConfig,
+        Provider,
+        format_human_report,
+        run_preflight,
+    )
+
+    report = run_preflight(
+        PreflightConfig(
+            disk_path=disk_path,
+            minimum_free_gb=min_free_gb,
+            minimum_display_width=min_display_width,
+            minimum_display_height=min_display_height,
+            desktop_executable=desktop_executable,
+            target_auth_url=target_auth_url,
+            target_auth_token_env=target_auth_token_env,
+            provider=Provider(provider) if provider else None,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            ollama_host=ollama_host,
+        )
+    )
+    click.echo(report.to_json() if json_output else format_human_report(report))
+    if not report.passed:
+        raise click.exceptions.Exit(1)
+
+
+@main.command()
+@click.option(
     "--input", "-i",
     type=click.Path(exists=True, path_type=Path),
     required=True,
@@ -186,12 +304,6 @@ def validate(workflow: Path):
     )
 )
 @click.option(
-    "--api-key", "-k",
-    type=str,
-    default=None,
-    help="API key for cloud providers (or set OPENAI_API_KEY / GEMINI_API_KEY env var)"
-)
-@click.option(
     "--frame-interval", "-f",
     type=float,
     default=None,
@@ -230,7 +342,6 @@ def analyze_vlm(
     output: Path,
     provider: str,
     model: Optional[str],
-    api_key: Optional[str],
     frame_interval: Optional[float],
     fps: float,
     save_frames: Optional[Path],
@@ -267,18 +378,24 @@ def analyze_vlm(
         vlm_config = VLMConfig.local(model)
         
     elif provider == "openai":
-        api_key = api_key or os.environ.get("OPENAI_API_KEY")
+        api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
-            click.echo("❌ OpenAI API key required. Set --api-key or OPENAI_API_KEY env var", err=True)
+            click.echo(
+                "❌ OpenAI API key required. Set OPENAI_API_KEY in the environment.",
+                err=True,
+            )
             raise SystemExit(1)
         model = model or "gpt-4o"
         click.echo(f"   Using OpenAI: {model}")
         vlm_config = VLMConfig.openai(api_key, model)
         
     elif provider == "gemini":
-        api_key = api_key or os.environ.get("GEMINI_API_KEY")
+        api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
-            click.echo("❌ Gemini API key required. Set --api-key or GEMINI_API_KEY env var", err=True)
+            click.echo(
+                "❌ Gemini API key required. Set GEMINI_API_KEY in the environment.",
+                err=True,
+            )
             raise SystemExit(1)
         model = model or "gemini-3.5-flash-lite"
         click.echo(f"   Using Gemini: {model}")
@@ -424,19 +541,12 @@ def check_vlm():
     is_flag=True,
     help="Don't include breaks between iterations"
 )
-@click.option(
-    "--gemini-key", "-k",
-    type=str,
-    default=None,
-    help="Gemini API key for LLM-powered data generation (or set GEMINI_API_KEY)"
-)
 def extend(
     workflow: Path,
     output: Path,
     duration: float,
     variation: float,
     no_breaks: bool,
-    gemini_key: Optional[str]
 ):
     """
     Extend a base workflow into a multi-hour session.
@@ -444,13 +554,13 @@ def extend(
     Takes an existing workflow and creates an extended session by repeating
     the workflow with variations - different data, timing, etc.
     
-    With --gemini-key, uses LLM to generate contextual mock data that matches
+    With GEMINI_API_KEY in the environment, uses contextual mock data that matches
     the workflow's business context (e.g., restaurant-related vendors for
     a restaurant supply workflow).
     
     Example:
         analyzer extend -w credit-card-workflow.json -o 8h-session.json -d 8
-        analyzer extend -w workflow.json -o session.json -d 4 -k $GEMINI_API_KEY
+        GEMINI_API_KEY=... analyzer extend -w workflow.json -o session.json -d 4
     """
     from analyzer.session_generator import WorkflowExtender, LLMDataGenerator
     import json
@@ -466,13 +576,16 @@ def extend(
     click.echo(f"   Actions: {len(base.get('actions', []))}")
     
     # Setup LLM generator if key provided
-    gemini_key = gemini_key or os.environ.get("GEMINI_API_KEY")
+    gemini_key = os.environ.get("GEMINI_API_KEY")
     llm = None
     if gemini_key:
         llm = LLMDataGenerator(api_key=gemini_key)
         click.echo(f"\n🤖 Using Gemini for contextual data generation")
     else:
-        click.echo(f"\n📊 Using static data generation (add --gemini-key for AI-powered data)")
+        click.echo(
+            "\n📊 Using static data generation "
+            "(set GEMINI_API_KEY in the environment for AI-powered data)"
+        )
     
     click.echo(f"\n⏱️  Generating {duration}h extended session...")
     click.echo(f"   Variation level: {variation:.0%}")
@@ -526,12 +639,6 @@ def extend(
     help="UI style: dos/80s, windows-95/98, sap/2000s, web/modern (default: modern)"
 )
 @click.option(
-    "--gemini-key", "-k",
-    type=str,
-    default=None,
-    help="Gemini API key for LLM-powered generation (or set GEMINI_API_KEY)"
-)
-@click.option(
     "--llm-structure",
     is_flag=True,
     help="Use LLM to design the entire workflow structure (not just data)"
@@ -553,7 +660,6 @@ def from_prompt(
     name: str,
     iterations: int,
     style: str,
-    gemini_key: Optional[str],
     llm_structure: bool,
     generate_app: bool,
     app_output: Optional[Path]
@@ -564,7 +670,7 @@ def from_prompt(
     No video needed - describe what workflow you want and get a complete
     workflow definition with realistic mock data.
     
-    With --gemini-key, uses LLM for contextual data generation.
+    With GEMINI_API_KEY in the environment, uses LLM for contextual data generation.
     With --llm-structure, the LLM also designs the workflow screens and actions.
     
     Examples:
@@ -574,7 +680,7 @@ def from_prompt(
             -o payment.json --generate-app
         
         analyzer from-prompt -p "Restaurant supply ordering with vendor lookup" \\
-            -o restaurant.json -k $GEMINI_API_KEY --llm-structure
+            -o restaurant.json --llm-structure
     """
     from analyzer.session_generator import PromptWorkflowGenerator, LLMDataGenerator
     import json
@@ -586,13 +692,16 @@ def from_prompt(
     click.echo(f"   Style: {style}")
     
     # Setup LLM generator if key provided
-    gemini_key = gemini_key or os.environ.get("GEMINI_API_KEY")
+    gemini_key = os.environ.get("GEMINI_API_KEY")
     llm = None
     if gemini_key:
         llm = LLMDataGenerator(api_key=gemini_key)
         click.echo(f"   🤖 Using Gemini for {'workflow structure + ' if llm_structure else ''}data generation")
     else:
-        click.echo(f"   📊 Using template-based generation (add --gemini-key for AI-powered)")
+        click.echo(
+            "   📊 Using template-based generation "
+            "(set GEMINI_API_KEY in the environment for AI-powered generation)"
+        )
     
     async def run_generation():
         generator = PromptWorkflowGenerator(llm_generator=llm)
@@ -677,12 +786,6 @@ def from_prompt(
     help="Model name for VLM"
 )
 @click.option(
-    "--api-key", "-k",
-    type=str,
-    default=None,
-    help="API key for cloud providers"
-)
-@click.option(
     "--generate-app", "-g",
     is_flag=True,
     help="Also generate an Electron app"
@@ -694,7 +797,6 @@ def extend_video(
     variation: float,
     provider: str,
     model: Optional[str],
-    api_key: Optional[str],
     generate_app: bool
 ):
     """
@@ -726,17 +828,23 @@ def extend_video(
         click.echo(f"   Using local model: {model}")
         
     elif provider == "openai":
-        api_key = api_key or os.environ.get("OPENAI_API_KEY")
+        api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
-            click.echo("❌ OpenAI API key required", err=True)
+            click.echo(
+                "❌ OpenAI API key required. Set OPENAI_API_KEY in the environment.",
+                err=True,
+            )
             raise SystemExit(1)
         model = model or "gpt-4o"
         config = VLMConfig.openai(api_key, model)
         
     elif provider == "gemini":
-        api_key = api_key or os.environ.get("GEMINI_API_KEY")
+        api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
-            click.echo("❌ Gemini API key required", err=True)
+            click.echo(
+                "❌ Gemini API key required. Set GEMINI_API_KEY in the environment.",
+                err=True,
+            )
             raise SystemExit(1)
         model = model or "gemini-3.5-flash-lite"
         config = VLMConfig.gemini(api_key, model)

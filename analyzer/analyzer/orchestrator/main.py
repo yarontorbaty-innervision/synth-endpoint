@@ -1,11 +1,23 @@
 # =============================================================================
 # Main
 # =============================================================================
+import argparse
+import asyncio
+import json
+import os
+import sys
+import time
+
+
 async def run(args):
     os.environ["SYNTH_GEMINI_MODEL"] = args.gemini_model
     os.environ["SYNTH_VLM_SAMPLE_RATE"] = str(args.verify_sample_rate)
     if args.llm_usage_path:
         os.environ["SYNTH_LLM_USAGE_PATH"] = args.llm_usage_path
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if ((args.verify and args.provider == "gemini") or args.smart_distractions) and not api_key:
+        print("❌ Gemini API key required. Set GEMINI_API_KEY in the environment.")
+        return False
 
     print(f"🎮 Synth Endpoint Orchestrator")
     print(f"   Workflow: {args.workflow}")
@@ -51,7 +63,7 @@ async def run(args):
         if args.verify:
             player = VerifiedOrchestrator(
                 workflow, args.app_url, args.speed,
-                args.provider, args.api_key, args.retries, screenshots_dir,
+                args.provider, api_key, args.retries, screenshots_dir,
                 args.distractions, args.distraction_freq, args.smart_distractions,
                 behavior_profile=behavior_profile,
                 behavior_seed=behavior_seed,
@@ -60,7 +72,7 @@ async def run(args):
         else:
             player = SimplePlayer(
                 workflow, args.app_url, args.speed,
-                args.distractions, args.distraction_freq, args.smart_distractions, args.api_key,
+                args.distractions, args.distraction_freq, args.smart_distractions, api_key,
                 screenshots_dir,
                 behavior_profile=behavior_profile,
                 behavior_seed=behavior_seed,
@@ -105,13 +117,27 @@ async def run(args):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description='Synth Orchestrator with VLM Verification & Distractions')
+    class EnvironmentOnlyArgumentParser(argparse.ArgumentParser):
+        def parse_known_args(self, args=None, namespace=None):
+            arguments = list(sys.argv[1:] if args is None else args)
+            if any(
+                argument.startswith(("--api-key", "--gemini-key", "-k"))
+                for argument in arguments
+            ):
+                self.error(
+                    "API key arguments are not supported; "
+                    "set GEMINI_API_KEY in the environment"
+                )
+            return super().parse_known_args(arguments, namespace)
+
+    parser = EnvironmentOnlyArgumentParser(
+        description='Synth Orchestrator with VLM Verification & Distractions'
+    )
     parser.add_argument('--workflow', '-w', required=True, help='Workflow JSON file')
     parser.add_argument('--app-url', '-u', default='http://localhost:9876')
     parser.add_argument('--speed', '-s', type=float, default=1.0)
     parser.add_argument('--verify', '-v', action='store_true', help='Enable VLM verification')
     parser.add_argument('--provider', '-p', choices=['local', 'gemini'], default='local')
-    parser.add_argument('--api-key', '-k', help='Gemini API key')
     parser.add_argument('--gemini-model', default='gemini-3.5-flash-lite', help='Gemini model used for verification')
     parser.add_argument('--verify-sample-rate', type=float, default=1.0, help='Fraction of verification calls sent to the VLM')
     parser.add_argument('--llm-usage-path', default=None, help='Append per-call token and cost records to this JSONL file')

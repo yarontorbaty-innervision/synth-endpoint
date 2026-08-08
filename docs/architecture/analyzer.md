@@ -68,24 +68,39 @@ Default: 1 FPS. Configurable from 0.2 to 10 FPS via CLI or Studio UI.
 
 ```bash
 # Video analysis
-analyzer analyze-vlm -i video.mov -o workflow.json -p gemini --fps 1.0 --save-frames ./frames
+GEMINI_API_KEY=... analyzer analyze-vlm -i video.mov -o workflow.json -p gemini --fps 1.0 --save-frames ./frames
 
 # Frame extraction
 analyzer extract-frames -i video.mov -o frames/ --fps 1.0
 
 # Extend workflow
-analyzer extend -w base.json -o session.json -d 8 -V 0.4 -k $GEMINI_KEY
+GEMINI_API_KEY=... analyzer extend -w base.json -o session.json -d 8 -V 0.4
 
 # Generate from prompt
-analyzer from-prompt -p "Login, process payment" -o workflow.json -n "Payment" -s sap -g
+GEMINI_API_KEY=... analyzer from-prompt -p "Login, process payment" -o workflow.json -n "Payment" -s sap -g
 
 # Analyze + extend in one step
 analyzer extend-video -v recording.mov -o session.json -d 4 -g
 
-# Status checks
+# Fail-closed worker viability check
+SYNTH_TARGET_AUTH_TOKEN=... GEMINI_API_KEY=... analyzer preflight \
+  --desktop-executable "/Applications/Innervision Desktop.app/Contents/MacOS/Innervision Desktop" \
+  --target-auth-url https://stage.example.test/api/auth/check \
+  --provider gemini \
+  --model gemini-3.5-flash-lite
+
+# Other status checks
 analyzer check-vlm
 analyzer check-playback
 ```
+
+## Fail-Closed Preflight
+
+`analyzer.preflight` exposes typed JSON-serializable results for free disk, an interactive Windows/macOS GUI and primary-display dimensions, the Innervision Desktop executable, target authentication, and Ollama/OpenAI/Gemini model availability. `analyzer preflight` prints a human report by default or a single JSON document with `--json`. It exits nonzero whenever a required probe fails.
+
+Disk, display, and Desktop executable probes are always required. The target-auth probe becomes required when `--target-auth-url` or `SYNTH_TARGET_AUTH_URL` is set. The provider/model probe becomes required when `--provider` is set; if `--model` is omitted, the supported provider default is checked. Provider probes use only model-list or model-metadata endpoints and never run inference. Target auth permits HTTPS and loopback HTTP, rejects URL credentials/query strings, and does not follow redirects.
+
+`--target-auth-token-env` configures the name of the bearer-token environment variable and defaults to `SYNTH_TARGET_AUTH_TOKEN`; it never accepts the token itself. Cloud credentials come only from `OPENAI_API_KEY` and `GEMINI_API_KEY`. Credentials are sent only in request headers and are excluded from URLs, results, and controlled error messages. The analyzer commands reject the removed `--api-key`, `--gemini-key`, and `-k` credential arguments.
 
 ## Session Logging
 
@@ -112,6 +127,9 @@ Only visible workflow, screen, element, option, and action-value strings may cha
 | `GEMINI_API_KEY` | Gemini API key |
 | `OPENAI_API_KEY` | OpenAI API key |
 | `OLLAMA_HOST` | Ollama URL (default: `localhost:11434`) |
+| `SYNTH_DESKTOP_EXECUTABLE` | Optional preflight override for the Desktop executable |
+| `SYNTH_TARGET_AUTH_URL` | Optional target-auth preflight URL |
+| `SYNTH_TARGET_AUTH_TOKEN` | Default target-auth bearer token |
 | `SYNTH_PROJECT_PATH` | Project root override for packaged app |
 | `SYNTH_NODE_PATH` | Bundled Node.js location |
 | `SYNTH_NPM_PATH` | Bundled npm location |
