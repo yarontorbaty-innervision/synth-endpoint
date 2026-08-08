@@ -1803,6 +1803,7 @@ function Invoke-DiskPressureQualification {
     $testRoot = Join-Path $qualificationRoot (
         'retention-' + [Guid]::NewGuid().ToString('N')
     )
+    $scriptPath = $testRoot + '.py'
     try {
         New-Item -ItemType Directory -Path $testRoot | Out-Null
         foreach ($name in @('old-a', 'old-b')) {
@@ -1813,20 +1814,33 @@ function Invoke-DiskPressureQualification {
                 (New-Object byte[] 2048)
             )
         }
-        $code = (
-            'from datetime import datetime, timezone; import json, sys; ' +
-            'from analyzer.worker import prune_output_retention; ' +
-            'r=prune_output_retention(' +
-            '__import__("pathlib").Path(sys.argv[1]), ' +
-            'now=datetime.now(timezone.utc), max_age_seconds=86400, ' +
-            'max_bytes=1024); print(json.dumps({' +
-            '"deleted_count":len(r.deleted_names),' +
-            '"remaining_bytes":r.remaining_bytes,' +
-            '"skipped_symlinks":len(r.skipped_symlinks)' +
-            '}, sort_keys=True))'
+        $code = @'
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+
+from analyzer.worker import prune_output_retention
+
+result = prune_output_retention(
+    Path(sys.argv[1]),
+    now=datetime.now(timezone.utc),
+    max_age_seconds=86400,
+    max_bytes=1024,
+)
+print(json.dumps({
+    "deleted_count": len(result.deleted_names),
+    "remaining_bytes": result.remaining_bytes,
+    "skipped_symlinks": len(result.skipped_symlinks),
+}, sort_keys=True))
+'@
+        [System.IO.File]::WriteAllText(
+            $scriptPath,
+            $code,
+            (New-Object System.Text.UTF8Encoding($false))
         )
         $output = @(
-            & $Setup.venv_python '-I' '-c' $code $testRoot 2>$null
+            & $Setup.venv_python '-I' $scriptPath $testRoot 2>$null
         )
         if ($LASTEXITCODE -ne 0 -or $output.Count -ne 1) {
             throw 'retention_qualification_failed'
@@ -1861,38 +1875,67 @@ function Invoke-DiskPressureQualification {
                 -Parent $qualificationRoot
             Remove-Item -LiteralPath $testRoot -Recurse -Force
         }
+        if (Test-Path -LiteralPath $scriptPath -PathType Leaf) {
+            Remove-Item -LiteralPath $scriptPath -Force
+        }
     }
 }
 
 function Invoke-AuthExpiryQualification {
     param([Parameter(Mandatory = $true)][object]$Setup)
 
-    $code = (
-        'import json, sys; ' +
-        'from analyzer.preflight import ProbeStatus, probe_target_auth; ' +
-        'r=probe_target_auth(' +
-        '"https://qualification.invalid/auth",' +
-        '"INNERVISION_QUALIFICATION_ABSENT_TOKEN",environ={}); ' +
-        'print(r.to_json()); ' +
-        'sys.exit(0 if r.status is ProbeStatus.FAIL and ' +
-        '"http_status" not in r.details else 2)'
-    )
-    $output = @(& $Setup.venv_python '-I' '-c' $code 2>$null)
-    if ($LASTEXITCODE -ne 0 -or $output.Count -ne 1) {
-        throw 'auth_expiry_qualification_failed'
+    $qualificationRoot = Join-Path $Setup.install_root 'qualification-tmp'
+    if (-not (Test-Path -LiteralPath $qualificationRoot)) {
+        New-Item -ItemType Directory -Path $qualificationRoot | Out-Null
     }
-    $result = ConvertFrom-JsonLine -Line ([string]$output[0])
-    if (
-        $null -eq $result -or
-        (Get-RequiredProperty -Object $result -Name 'name') -cne 'target_auth' -or
-        (Get-RequiredProperty -Object $result -Name 'status') -cne 'fail'
-    ) {
-        throw 'auth_expiry_qualification_failed'
+    [void](Assert-RequiredPath -Path $qualificationRoot -PathType Container)
+    $scriptPath = Join-Path $qualificationRoot (
+        'auth-' + [Guid]::NewGuid().ToString('N') + '.py'
+    )
+    $code = @'
+import sys
+
+from analyzer.preflight import ProbeStatus, probe_target_auth
+
+result = probe_target_auth(
+    "https://qualification.invalid/auth",
+    "INNERVISION_QUALIFICATION_ABSENT_TOKEN",
+    environ={},
+)
+print(result.to_json())
+sys.exit(
+    0
+    if result.status is ProbeStatus.FAIL and "http_status" not in result.details
+    else 2
+)
+'@
+    try {
+        [System.IO.File]::WriteAllText(
+            $scriptPath,
+            $code,
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+        $output = @(& $Setup.venv_python '-I' $scriptPath 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $output.Count -ne 1) {
+            throw 'auth_expiry_qualification_failed'
+        }
+        $result = ConvertFrom-JsonLine -Line ([string]$output[0])
+        if (
+            $null -eq $result -or
+            (Get-RequiredProperty -Object $result -Name 'name') -cne 'target_auth' -or
+            (Get-RequiredProperty -Object $result -Name 'status') -cne 'fail'
+        ) {
+            throw 'auth_expiry_qualification_failed'
+        }
+    } finally {
+        if (Test-Path -LiteralPath $scriptPath -PathType Leaf) {
+            Remove-Item -LiteralPath $scriptPath -Force
+        }
     }
     return [ordered]@{
         expected_failure_observed = $true
         synthetic_environment_was_empty = $true
-        live_credential_used = $false
+        live_auth_material_used = $false
         network_request_attempted = $false
     }
 }

@@ -459,9 +459,10 @@ def test_disk_pressure_uses_production_retention_on_tiny_isolated_tree() -> None
 
 def test_auth_expiry_uses_empty_synthetic_environment_without_network() -> None:
     assert '"https://qualification.invalid/auth"' in SCRIPT
-    assert '"INNERVISION_QUALIFICATION_ABSENT_TOKEN",environ={}' in SCRIPT
-    assert '"http_status" not in r.details' in SCRIPT
-    assert "live_credential_used = $false" in SCRIPT
+    assert '"INNERVISION_QUALIFICATION_ABSENT_TOKEN"' in SCRIPT
+    assert "environ={}" in SCRIPT
+    assert '"http_status" not in result.details' in SCRIPT
+    assert "live_auth_material_used = $false" in SCRIPT
     assert "network_request_attempted = $false" in SCRIPT
     assert not re.search(
         r"(?i)\[(?:string|securestring)\]\$(?:token|password|secret|credential)",
