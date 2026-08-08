@@ -142,6 +142,7 @@ try {
         -TaskName $OldTaskName |
             Out-Null
     Start-ScheduledTask -TaskPath '\' -TaskName $OldTaskName
+    # The display-recovery task is intentionally retained for legacy playback.
     Write-Host 'Legacy worker rollback completed successfully.'
 } finally {
     if ($mutexAcquired) {

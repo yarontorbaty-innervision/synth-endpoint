@@ -53,6 +53,9 @@ $bootstrap = Read-ScriptContract -Path (
 $rollback = Read-ScriptContract -Path (
     Join-Path $PSScriptRoot 'windows-worker-rollback.ps1'
 )
+$qualifier = Read-ScriptContract -Path (
+    Join-Path $PSScriptRoot 'windows-worker-qualify.ps1'
+)
 
 $launcherRequiredParameters = @(
     'CatalogRoot',
@@ -80,7 +83,8 @@ foreach ($name in (
     $launcher.ParameterNames +
     $register.ParameterNames +
     $bootstrap.ParameterNames +
-    $rollback.ParameterNames
+    $rollback.ParameterNames +
+    $qualifier.ParameterNames
 )) {
     Assert-True (-not ($name -match (
         '(?i)(password|secret|credential|api.?key|token|bearer)'
@@ -269,6 +273,7 @@ foreach ($name in @(
     'DesktopExecutable',
     'TargetUser',
     'TaskName',
+    'DisplayRecoveryTaskName',
     'OldTaskName',
     'TargetEnvironment'
 )) {
@@ -285,6 +290,9 @@ Assert-True ($bootstrapSource.Contains(
 Assert-True ($bootstrapSource.Contains(
     '[string]$TargetUser = "$env:COMPUTERNAME\qaadmin"'
 )) 'bootstrap defaults to the local qaadmin account'
+Assert-True ($bootstrapSource.Contains(
+    "[string]`$DisplayRecoveryTaskName = 'Innervision Display Recovery'"
+)) 'bootstrap names the retained display recovery task'
 Assert-True ($bootstrapSource.Contains(
     "[string]`$TargetEnvironment = 'stage'"
 )) 'bootstrap defaults to the explicit stage environment'
@@ -309,8 +317,8 @@ Assert-True ($firstExtractionCall -gt $catalogHashCall) (
 foreach ($safetyContract in @(
     'function Assert-SafeZipEntryName',
     'ZIP archive contains a traversal entry.',
-    'ZIP archive contains a symbolic link.',
-    'ZIP archive contains duplicate ZIP paths.',
+    '$Description contains a symbolic link.',
+    '$Description contains duplicate ZIP paths.',
     '$maximumArchiveEntries',
     '$maximumArchiveBytes'
 )) {
@@ -335,6 +343,12 @@ Assert-True ($bootstrapSource.Contains(
 Assert-True ($bootstrapSource.Contains(
     'One same-volume rename promotes source, catalog, venv, and scripts together.'
 )) 'bootstrap documents the atomic bundle boundary'
+Assert-True ($bootstrapSource.Contains("'windows-worker-qualify.ps1'")) (
+    'bootstrap stages the committed qualification harness'
+)
+Assert-True ($bootstrapSource.Contains("'scripts\summarize-worker-soak.py'")) (
+    'bootstrap requires the committed soak summary in the source bundle'
+)
 Assert-True ($bootstrapSource.Contains(
     "'-I', '-m', 'venv', '--copies', `$stageVenv"
 )) 'bootstrap creates an isolated staged virtual environment'
@@ -369,6 +383,42 @@ Assert-True ($bootstrapSource.Contains(
     'Invoke-CatalogValidation'
 )) 'bootstrap validates both staged and promoted catalog content'
 
+$displayRegistrationFunction = $bootstrap.Ast.Find(
+    {
+        param($node)
+        return (
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Register-DisplayRecoveryTask'
+        )
+    },
+    $true
+)
+Assert-True ($null -ne $displayRegistrationFunction) (
+    'bootstrap display recovery task registration function exists'
+)
+$displayRegistrationSource = $displayRegistrationFunction.Extent.Text
+Assert-True ($displayRegistrationSource.Contains(
+    '-Execute $DisplaySwitchExecutable'
+)) 'display task runs the qualified system DisplaySwitch executable'
+Assert-True ($displayRegistrationSource.Contains(
+    "-Argument '/external'"
+)) 'display task selects the external display'
+Assert-True ($displayRegistrationSource.Contains(
+    "New-ScheduledTaskTrigger -AtLogOn -User `$UserName"
+)) 'display recovery task has a target-user at-logon trigger'
+Assert-True ($displayRegistrationSource.Contains(
+    '-UserId $UserName'
+)) 'display recovery task uses the resolved target-user principal'
+Assert-True ($displayRegistrationSource.Contains(
+    '-LogonType Interactive'
+)) 'display recovery task uses an interactive token'
+Assert-True ($displayRegistrationSource.Contains(
+    '-RunLevel Limited'
+)) 'display recovery task runs without elevation'
+Assert-True (-not ($displayRegistrationSource -match '(?i)-Password\b')) (
+    'display recovery task never supplies a password'
+)
+
 $bootstrapRegistrationFunction = $bootstrap.Ast.Find(
     {
         param($node)
@@ -386,6 +436,9 @@ $bootstrapRegistrationSource = $bootstrapRegistrationFunction.Extent.Text
 Assert-True ($bootstrapRegistrationSource.Contains(
     "New-ScheduledTaskTrigger -AtLogOn -User `$UserName"
 )) 'bootstrap task has a target-user at-logon trigger'
+Assert-True ($bootstrapRegistrationSource.Contains(
+    "`$trigger.Delay = 'PT30S'"
+)) 'bootstrap delays worker logon startup by thirty seconds'
 Assert-True ($bootstrapRegistrationSource.Contains(
     '-UserId $UserName'
 )) 'bootstrap registers the resolved target user principal'
@@ -434,6 +487,31 @@ Assert-True ($bootstrapSource.Contains(
 Assert-True ($bootstrapSource.Contains(
     'Start-AndVerifyWorkerTask -Name $TaskName'
 )) 'bootstrap starts and verifies the new interactive task'
+Assert-True ($bootstrapSource.Contains(
+    'Start-AndVerifyDisplayRecoveryTask -Name $DisplayRecoveryTaskName'
+)) 'bootstrap runs and verifies display recovery before worker startup'
+$displayRegistrationCall = $bootstrapSource.IndexOf('Register-DisplayRecoveryTask `')
+$displayStartCall = $bootstrapSource.IndexOf(
+    'Start-AndVerifyDisplayRecoveryTask',
+    $displayRegistrationCall
+)
+$workerRegistrationCall = $bootstrapSource.IndexOf(
+    'Register-WorkerTask `',
+    $displayRegistrationCall
+)
+$workerStartCall = $bootstrapSource.IndexOf(
+    'Start-AndVerifyWorkerTask',
+    $workerRegistrationCall
+)
+Assert-True (
+    $displayRegistrationCall -ge 0 -and
+    $displayStartCall -gt $displayRegistrationCall -and
+    $workerRegistrationCall -gt $displayStartCall -and
+    $workerStartCall -gt $workerRegistrationCall
+) 'bootstrap registers/runs display recovery before registering/starting worker'
+Assert-True ($bootstrapSource.Contains(
+    'Start-Sleep -Seconds $workerTriggerDelaySeconds'
+)) 'bootstrap also delays its immediate worker start after display selection'
 Assert-True (-not ($bootstrapSource -match 'Unregister-ScheduledTask')) (
     'bootstrap retains both scheduled task definitions'
 )
@@ -449,6 +527,12 @@ Assert-True ($bootstrapSource.Contains(
 Assert-True ($bootstrapSource.Contains(
     "playback_mode = 'deterministic'"
 )) 'setup JSON records deterministic mode'
+Assert-True ($bootstrapSource.Contains(
+    'display_recovery_task_name = $DisplayRecoveryTaskName'
+)) 'setup JSON records the display recovery task name'
+Assert-True ($bootstrapSource.Contains(
+    'worker_trigger_delay_seconds = $workerTriggerDelaySeconds'
+)) 'setup JSON records the worker logon trigger delay'
 Assert-True (-not ($bootstrapSource -match (
     '(?im)^\s*(source|catalog)_archive_path\s*='
 ))) 'setup JSON excludes local archive paths'
@@ -477,6 +561,171 @@ Assert-True (-not ($rollbackSource -match '(?i)-Password\b')) (
 Assert-True (-not ($rollbackSource -match 'Unregister-ScheduledTask')) (
     'rollback retains both scheduled task definitions'
 )
+Assert-True ($rollbackSource.Contains(
+    'display-recovery task is intentionally retained for legacy playback'
+)) 'rollback explicitly retains display recovery for the legacy player'
+
+$qualifierSource = $qualifier.Source
+Assert-True ($qualifier.ParameterNames.Count -eq 2) (
+    'qualification harness exposes only mode and bounded network duration'
+)
+foreach ($name in @('Mode', 'NetworkOutageSeconds')) {
+    Assert-True ($qualifier.ParameterNames -contains $name) (
+        "qualification parameter $name exists"
+    )
+}
+foreach ($mode in @(
+    'Snapshot',
+    'WorkerCrash',
+    'SynthCrash',
+    'DesktopCrash',
+    'RdpDisconnect',
+    'NetworkOutage',
+    'DiskPressure',
+    'AuthExpiry'
+)) {
+    Assert-True ($qualifierSource.Contains("'$mode'")) (
+        "qualification ValidateSet contains $mode"
+    )
+}
+Assert-True ($qualifierSource.Contains(
+    "[ValidateRange(1, 60)]"
+)) 'network outage duration is capped at sixty seconds'
+Assert-True ($qualifierSource.Contains(
+    "`$installRoot = 'C:\qa\phase0-v3'"
+)) 'qualification targets only the committed Phase 0 install root'
+Assert-True ($qualifierSource.Contains(
+    'Global\InnervisionPhase0WorkerBootstrap'
+)) 'qualification excludes concurrent bootstrap and rollback mutations'
+Assert-True ($qualifierSource.Contains(
+    "function Get-ExpectedTaskArguments"
+)) 'qualification reconstructs the exact committed task action'
+Assert-True ($qualifierSource.Contains(
+    'function Test-ProcessRole'
+)) 'qualification validates exact executable and command-line roles'
+Assert-True (-not ($qualifierSource -match '(?i)Get-Process\s+-(Name|ProcessName)')) (
+    'qualification never kills a process by broad image name'
+)
+Assert-True (-not ($qualifierSource -match '(?i)\btaskkill\b')) (
+    'qualification never uses an unqualified taskkill target'
+)
+Assert-True ($qualifierSource.Contains(
+    '$recoveryTimeoutSeconds = 119'
+)) 'crash recovery deadline is strictly below two minutes'
+Assert-True ($qualifierSource.Contains(
+    'Stop-Process -Id $ProcessId -Force'
+)) 'fault injection kills only a revalidated exact PID'
+Assert-True ($qualifierSource.Contains(
+    "System32\tscon.exe"
+)) 'RDP qualification transfers the target session to the console'
+Assert-True ($qualifierSource.Contains(
+    "'/dest:console'"
+)) 'RDP qualification names the console destination explicitly'
+Assert-True (-not ($qualifierSource.Contains(
+    "System32\tsdiscon.exe"
+))) 'RDP qualification does not abandon the target session as disconnected'
+Assert-True (-not ($qualifierSource -match '(?i)\blogoff(?:\.exe)?\b')) (
+    'RDP qualification never logs off the worker session'
+)
+Assert-True ($qualifierSource.Contains(
+    "function Get-QualifiedDisplayRecoveryTask"
+)) 'qualification validates the exact retained display task'
+Assert-True ($qualifierSource.Contains(
+    "System32\DisplaySwitch.exe"
+)) 'qualification pins display recovery to the system executable'
+Assert-True ($qualifierSource.Contains(
+    "[string]`$actions[0].Arguments -cne '/external'"
+)) 'qualification requires the external-display action'
+Assert-True ($qualifierSource.Contains(
+    "`$workerTriggerDelayIso8601 = 'PT30S'"
+)) 'qualification requires the delayed worker trigger'
+Assert-True ($qualifierSource.Contains(
+    'function Wait-ForInteractive1920x1080Preflight'
+)) 'RDP qualification has a bounded interactive display preflight'
+Assert-True ($qualifierSource.Contains(
+    'from analyzer.preflight import probe_gui_display'
+)) 'RDP qualification reuses the production fail-closed GUI probe'
+Assert-True ($qualifierSource.Contains(
+    '$qualifiedDisplayWidth = 1920'
+)) 'RDP qualification requires 1920 display width'
+Assert-True ($qualifierSource.Contains(
+    '$qualifiedDisplayHeight = 1080'
+)) 'RDP qualification requires 1080 display height'
+Assert-True ($qualifierSource.Contains(
+    '[int]$Snapshot.active_console_session_id -eq $SessionId'
+)) 'display preflight requires ownership of the active console'
+Assert-True ($qualifierSource.Contains(
+    '[int]$Snapshot.monitor_count -eq 1'
+)) 'display preflight requires exactly one active display'
+$rdpBlockStart = $qualifierSource.IndexOf("'RdpDisconnect' {")
+$rdpBlockEnd = $qualifierSource.IndexOf("'NetworkOutage' {", $rdpBlockStart)
+$rdpBlock = $qualifierSource.Substring(
+    $rdpBlockStart,
+    $rdpBlockEnd - $rdpBlockStart
+)
+$tsconCall = $rdpBlock.IndexOf('$null = & $tscon')
+$consoleTransferWait = $rdpBlock.IndexOf('Wait-ForConsoleSessionTransfer')
+$displayRecoveryCall = $rdpBlock.IndexOf('Invoke-DisplayRecoveryTask')
+$displayPreflightCall = $rdpBlock.IndexOf(
+    'Wait-ForInteractive1920x1080Preflight'
+)
+$continuityCall = $rdpBlock.IndexOf('Wait-ForContinuity')
+Assert-True (
+    $tsconCall -ge 0 -and
+    $consoleTransferWait -gt $tsconCall -and
+    $displayRecoveryCall -gt $consoleTransferWait -and
+    $displayPreflightCall -gt $displayRecoveryCall -and
+    $continuityCall -gt $displayPreflightCall
+) 'RDP qualification restores console/display before judging continuity'
+Assert-True ($rdpBlock.Contains(
+    '-AfterUtc $continuityAfterUtc'
+)) 'RDP continuity evidence must be newer than display preflight'
+Assert-True ($qualifierSource.Contains(
+    'function Get-UsbmmiddDiagnosticRecommendation'
+)) 'qualification reports a usbmmidd monitor-count recommendation'
+Assert-True ($qualifierSource.Contains(
+    'deviceinstaller64.exe enableidd 0 manually'
+)) 'qualification recommends manual usbmmidd reduction only'
+foreach ($startupSource in @(
+    $launcher.Source,
+    $register.Source,
+    $bootstrapSource,
+    $rollbackSource
+)) {
+    Assert-True (-not ($startupSource.Contains('deviceinstaller64'))) (
+        'normal startup and rollback never mutate usbmmidd displays'
+    )
+}
+Assert-True (-not ($qualifierSource -match (
+    '(?im)^\s*(?:&|Start-Process)\s+.*deviceinstaller'
+))) 'qualification reports but never executes usbmmidd mutation commands'
+Assert-True ($qualifierSource.Contains(
+    '-Program $setup.desktop_executable'
+)) 'network rule is scoped to the qualified Desktop executable'
+Assert-True ($qualifierSource.Contains(
+    "`$firewallPolicyStore = 'PersistentStore'"
+)) 'network rule uses a writable store with explicit removal'
+Assert-True ($qualifierSource.Contains(
+    '-PolicyStore ActiveStore'
+)) 'network qualification verifies effective policy activation and cleanup'
+Assert-True ($qualifierSource.Contains(
+    'Remove-NetFirewallRule'
+)) 'network rule has explicit cleanup'
+Assert-True ($qualifierSource.Contains(
+    'from analyzer.worker import prune_output_retention'
+)) 'disk qualification invokes production worker retention'
+Assert-True ($qualifierSource.Contains(
+    '(New-Object byte[] 2048)'
+)) 'disk qualification creates only tiny bounded fixtures'
+Assert-True ($qualifierSource.Contains(
+    '"INNERVISION_QUALIFICATION_ABSENT_TOKEN",environ={}'
+)) 'auth qualification supplies an explicitly empty synthetic environment'
+Assert-True ($qualifierSource.Contains(
+    "`$qualificationSchema = 'innervision-phase0-windows-qualification/v1'"
+)) 'qualification telemetry has a versioned non-secret schema'
+Assert-True ($qualifierSource.Contains(
+    '[System.IO.FileMode]::Append'
+)) 'qualification telemetry is append-only JSONL'
 
 Write-Host (
     "windows-worker static tests passed ($assertionCount assertions)."

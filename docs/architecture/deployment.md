@@ -85,6 +85,7 @@ The consistent `appId` means macOS accessibility permissions only need to be gra
 - One shared Electron runtime for source-app catalogs
 - A persistent, non-Session-0 user session with Explorer owned by that same user
 - A primary display of at least 1920×1080 with 96–240 DPI
+- Exactly one active 1920×1080 display for the Phase 0 RDP-disconnect qualification
 - At least 10 GiB free on the worker output volume
 - Innervision Desktop whose product or file version exactly matches `0.3.5`
 - No special permissions needed (unlike macOS Accessibility)
@@ -234,6 +235,7 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
   -DesktopExecutable 'C:\Users\qaadmin\AppData\Local\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe' `
   -TargetUser "$env:COMPUTERNAME\qaadmin" `
   -TaskName 'Innervision Synth Worker' `
+  -DisplayRecoveryTaskName 'Innervision Display Recovery' `
   -TargetEnvironment stage
 ```
 
@@ -254,9 +256,9 @@ C:\qa\phase0-v3\
   setup.json
 ```
 
-`source`, `catalog`, `venv`, and `scripts` are promoted together by one same-volume directory rename. The output root is stable across releases. Before promotion, the script verifies that `output\STOP` is absent. It then stops and disables—but does not delete—`InnervisionSynth24x7`, promotes the bundle, repeats import and catalog validation from the promoted paths, and registers `Innervision Synth Worker` for the target user's interactive token. The action pins deterministic playback, contains no secret, runs without a duration limit, and restarts after failures at one-minute intervals. Because an interactive token must already exist, inability to reach the task's running state is a failed deployment, not a deferred Session 0 launch.
+`source`, `catalog`, `venv`, and `scripts` are promoted together by one same-volume directory rename. The output root is stable across releases. Before promotion, the script verifies that `output\STOP` is absent. It then stops and disables—but does not delete—`InnervisionSynth24x7`, promotes the bundle, repeats import and catalog validation from the promoted paths, and registers `Innervision Display Recovery` for the target user's interactive token. That at-logon task runs the exact action `%SystemRoot%\System32\DisplaySwitch.exe /external`. After running and verifying display recovery, bootstrap registers `Innervision Synth Worker` for the same user with a 30-second at-logon trigger delay (`PT30S`) and waits the same 30 seconds before its immediate cutover start. The delay lets display selection settle before the worker's fail-closed GUI preflight. The worker action pins deterministic playback, contains no secret, runs without a duration limit, and restarts after failures at one-minute intervals. Because an interactive token must already exist, inability to run display recovery or reach the worker task's running state is a failed deployment, not a deferred Session 0 launch.
 
-`setup.json` is written atomically and contains only non-secret deployment metadata; the bootstrap also emits the same record as compact JSON on standard output for extension status collection. It does not record archive download locations, an argv transcript, process environment values, or extension settings. Any failure after cutover begins stops and disables the new task, restores the prior `current` bundle if one existed, and re-enables and starts the retained legacy task.
+`setup.json` is written atomically and contains only non-secret deployment metadata, including `display_recovery_task_name` and `worker_trigger_delay_seconds`; the bootstrap also emits the same record as compact JSON on standard output for extension status collection. It does not record archive download locations, an argv transcript, process environment values, or extension settings. Any failure after cutover begins stops and disables the new worker, restores the prior `current` bundle if one existed, and re-enables and starts the retained legacy task. The display-recovery task remains registered because it also protects legacy playback after reboot.
 
 For an explicit rollback after a successful cutover:
 
@@ -266,7 +268,51 @@ C:\qa\phase0-v3\current\scripts\windows-worker-rollback.ps1 `
   -OldTaskName InnervisionSynth24x7
 ```
 
-The rollback script retains both task definitions and all deployment artifacts. It stops and disables the new task before enabling and starting `InnervisionSynth24x7`, preventing both workers from being launched at the next logon.
+The rollback script retains the worker, legacy, and display-recovery task definitions and all deployment artifacts. It stops and disables the new worker before enabling and starting `InnervisionSynth24x7`, preventing both workers from being launched at the next logon while preserving display recovery for legacy playback.
+
+### Windows Phase 0 qualification
+
+The promoted bundle includes `windows-worker-qualify.ps1`. Run it as the configured target user in the same interactive desktop session as the worker:
+
+First use `Snapshot` or Windows Display Settings to verify one active 1920×1080 monitor. If extra displays are confirmed usbmmidd virtual monitors, run `.\deviceinstaller64.exe enableidd 0` manually from the usbmmidd directory once per known extra monitor, inspecting the display topology after each command and stopping at one. If that leaves none, run `.\deviceinstaller64.exe enableidd 1` once. Do not disable unknown or physical displays, and do not automate `enableidd 0` in normal startup: bootstrap and the worker never remove monitors, while qualification only emits a diagnostic recommendation.
+
+```powershell
+$qualify = 'C:\qa\phase0-v3\current\scripts\windows-worker-qualify.ps1'
+& $qualify -Mode Snapshot
+& $qualify -Mode WorkerCrash
+& $qualify -Mode SynthCrash
+& $qualify -Mode DesktopCrash
+& $qualify -Mode RdpDisconnect
+& $qualify -Mode NetworkOutage -NetworkOutageSeconds 30
+& $qualify -Mode DiskPressure
+& $qualify -Mode AuthExpiry
+```
+
+The harness has no root, task-name, PID, executable, URL, or credential-value input. It accepts only the closed mode set and a 1–60 second network duration. Before any fault it validates the installed setup schema, exact `C:\qa\phase0-v3\current` paths, qualified Desktop 0.3.5 executable, scheduled-task principal, and complete task action. Worker and Synth processes must additionally match exact executable and command-line path contracts; Desktop termination uses only the PID published by the worker heartbeat after exact executable/session revalidation.
+
+Each mode is bounded and repeatable:
+
+- `Snapshot` records state without injecting a fault.
+- `WorkerCrash`, `SynthCrash`, and `DesktopCrash` terminate one exact PID and require a new exact-role process plus a post-fault heartbeat in less than 120 seconds. Worker task restart is attempted from the already-validated task definition.
+- `RdpDisconnect` must run elevated in the qaadmin RDP session. It invokes `tscon <session-id> /dest:console`, verifies that the same still-live session owns the active console, starts the exact retained display-recovery task, and then requires the production GUI probe, input desktop, Explorer, one active monitor, and exact 1920×1080 dimensions. Only heartbeat, exact Desktop-process, and capture artifacts newer than that preflight count toward continuity, all within the original 119-second bound. No session is logged off.
+- `NetworkOutage` creates one temporary persistent-policy outbound block for only the qualified Desktop executable, verifies that it reached ActiveStore, waits at most 60 seconds, and removes it from both effective and persistent policy in `finally`.
+- `DiskPressure` creates only 4 KiB under a unique `qualification-tmp` tree, invokes `analyzer.worker.prune_output_retention` with a 1 KiB limit, and removes the tree in `finally`. It never consumes free space to simulate a full drive.
+- `AuthExpiry` calls the production target-auth probe with an explicitly empty environment and a reserved `.invalid` synthetic URL. The expected missing-credential failure occurs before networking and no live credential is read.
+
+Every attempt appends a compact non-secret `innervision-phase0-windows-qualification/v1` record to `C:\qa\phase0-v3\output\qualification.jsonl`. The record includes before/after UTC timestamps, task state and last result, exact-role PIDs, display/session measurements, heartbeat/outcome/state deltas, recovery seconds, cleanup state, and a best-effort count of files in Desktop failed-upload directories. It never records command lines, environment contents, bearer values, URLs, HTTP bodies, or exception text.
+
+Evaluate a fixed UTC interval with `scripts/summarize-worker-soak.py`:
+
+```powershell
+C:\qa\phase0-v3\current\venv\Scripts\python.exe -I `
+  C:\qa\phase0-v3\current\source\scripts\summarize-worker-soak.py `
+  --output-root C:\qa\phase0-v3\output `
+  --start 2026-08-08T00:00:00Z `
+  --end 2026-08-11T00:00:00Z `
+  --pretty
+```
+
+The versioned JSON summary covers heartbeat, outcomes, state, and qualification streams. Phase 0 passes at 99% or greater process availability, a 45-second or smaller maximum heartbeat gap, one or more rotations, 95% or greater action and capture success, every observed crash recovery strictly below 120 seconds, and zero fatal events, qualification failures, or JSONL parse errors. A missing crash qualification is reported as unevaluated rather than fabricated as a recovery; run all crash modes inside the reporting window before treating the soak as fully qualified.
 
 `scripts/windows-synth-24x7.ps1` remains a compatibility path for already-deployed scheduled tasks until their CLI cutover. The current artifact deliberately reads algorithm-v3 manifests only, including their explicit entry environment allowlists, finite positive duration/weight fields, and bound catalog identity. An old-catalog rollback must restore its matching old script artifact. Do not use the compatibility path for new deployments; migrate each task to the launcher, verify its checkpoint and JSONL output, then retire the old action.
 

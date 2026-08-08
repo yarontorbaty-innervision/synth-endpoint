@@ -77,7 +77,7 @@ The task runs at that user's logon with the ScheduledTasks `Interactive` logon t
 
 `windows-worker-bootstrap.ps1` is the production cutover path for a Windows VM that already has Python 3.12, Electron, Innervision Desktop, the local interactive user, and the legacy `InnervisionSynth24x7` task. It accepts only local source and catalog ZIP paths. Azure Custom Script Extension should download the two archives and the bootstrap script first, then invoke the script with those local filenames. Keep private download URLs in the extension's protected settings or use managed identity; never put a SAS value in `commandToExecute`.
 
-Publish the expected SHA-256 values through a trusted channel. Do not calculate the "expected" values from the files after they arrive on the VM. The source ZIP must contain this repository revision, including `analyzer/` and the four `scripts/windows-worker-*.ps1` runtime files. The catalog ZIP must contain exactly one materialized algorithm-v3 catalog root.
+Publish the expected SHA-256 values through a trusted channel. Do not calculate the "expected" values from the files after they arrive on the VM. The source ZIP must contain this repository revision, including `analyzer/` and the five `scripts/windows-worker-*.ps1` runtime files. The catalog ZIP must contain exactly one materialized algorithm-v3 catalog root.
 
 Run locally from an elevated Windows PowerShell prompt, or use the same command as the Custom Script Extension `commandToExecute`:
 
@@ -91,14 +91,15 @@ Run locally from an elevated Windows PowerShell prompt, or use the same command 
   -DesktopExecutable 'C:\Users\qaadmin\AppData\Local\InnervisionDesktop\app-0.3.5\Innervision Desktop.exe' `
   -TargetUser "$env:COMPUTERNAME\qaadmin" `
   -TaskName 'Innervision Synth Worker' `
+  -DisplayRecoveryTaskName 'Innervision Display Recovery' `
   -TargetEnvironment stage
 ```
 
-Custom Script Extension runs as LocalSystem in Session 0. The bootstrap does not run the worker there: it registers the task for the specified local account with an interactive-token, at-logon principal, then asks Task Scheduler to start it in that user's existing desktop session. The target user must therefore be logged on during deployment. No password is accepted or stored.
+Custom Script Extension runs as LocalSystem in Session 0. The bootstrap does not run GUI work there. It first registers and runs `Innervision Display Recovery` for the specified local account with an interactive-token, at-logon principal; its exact action is `%SystemRoot%\System32\DisplaySwitch.exe /external`. It then registers the Python worker for the same interactive user with an at-logon trigger delay of 30 seconds (`PT30S`). During cutover it also waits 30 seconds after the display task completes before starting the worker, so the worker's fail-closed GUI preflight observes the selected display. The target user must therefore be logged on during deployment. No password is accepted or stored.
 
 Both archive hashes are checked before extraction. The script uses traversal-safe extraction, creates a venv with `C:\Python312\python.exe`, installs the analyzer and the minimal Windows worker runtime from the public credential-free PyPI index, validates the catalog through `analyzer.worker.load_catalog_entries`, and stages `source`, `catalog`, `venv`, and `scripts` under `C:\qa\phase0-v3`. A single same-volume rename promotes the complete bundle to `current`; `output` remains outside the bundle so checkpoints and JSONL state survive upgrades.
 
-Only after staging succeeds does the bootstrap stop and disable `InnervisionSynth24x7`. The legacy task is retained. The new task is deterministic-only, has an unlimited execution duration and one-minute restart policy, and contains no API key, SAS, bearer token, or other credential in its action. `C:\qa\phase0-v3\setup.json` records non-secret deployment paths, archive hashes, package requirements, target identity, catalog count, and task names; the same compact JSON record is emitted to standard output for extension status collection. A cutover failure stops the new task, restores the previous `current` bundle when present, and re-enables and starts the legacy task.
+Only after staging succeeds does the bootstrap stop and disable `InnervisionSynth24x7`. The legacy task and display-recovery task are retained. The new worker is deterministic-only, has an unlimited execution duration and one-minute restart policy, and contains no API key, SAS, bearer token, or other credential in its action. `C:\qa\phase0-v3\setup.json` records non-secret deployment paths, archive hashes, package requirements, target identity, catalog count, `display_recovery_task_name`, and `worker_trigger_delay_seconds`; the same compact JSON record is emitted to standard output for extension status collection. A cutover failure stops the new worker, restores the previous `current` bundle when present, and re-enables and starts the legacy task without removing display recovery.
 
 To roll back an otherwise successful deployment, run:
 
@@ -108,7 +109,41 @@ C:\qa\phase0-v3\current\scripts\windows-worker-rollback.ps1 `
   -OldTaskName InnervisionSynth24x7
 ```
 
-Rollback stops and disables the new task, then re-enables and starts the retained legacy task. It intentionally keeps both task definitions and all Phase 0 v3 artifacts for diagnosis or roll-forward.
+Rollback stops and disables the new worker, then re-enables and starts the retained legacy task. It intentionally keeps the worker, legacy, and display-recovery task definitions and all Phase 0 v3 artifacts for diagnosis or roll-forward. Display recovery remains useful to legacy playback after reboot.
+
+### Windows qualification and soak summary
+
+Run the deployed qualification harness only from the target user's interactive session. It reads `C:\qa\phase0-v3\setup.json`, reconstructs and verifies the exact committed scheduled-task action, and refuses arbitrary root, task, process, or executable parameters.
+
+Before qualification, use `Snapshot` or Windows Display Settings to verify that exactly one 1920×1080 display is active. When extra displays are known to be usbmmidd virtual monitors, an administrator can run `.\deviceinstaller64.exe enableidd 0` manually once per known extra monitor, checking after each invocation and stopping when one remains. If no usbmmidd display remains, run `.\deviceinstaller64.exe enableidd 1` once. Never disable an unknown or physical display, and never place `enableidd 0` in a normal startup, bootstrap, worker, or display-recovery task; the qualification harness reports this recommendation but does not execute it.
+
+```powershell
+$qualify = 'C:\qa\phase0-v3\current\scripts\windows-worker-qualify.ps1'
+& $qualify -Mode Snapshot
+& $qualify -Mode WorkerCrash
+& $qualify -Mode SynthCrash
+& $qualify -Mode DesktopCrash
+& $qualify -Mode RdpDisconnect
+& $qualify -Mode NetworkOutage -NetworkOutageSeconds 30
+& $qualify -Mode DiskPressure
+& $qualify -Mode AuthExpiry
+```
+
+Crash recovery is required in less than 120 seconds. Run `RdpDisconnect` from an elevated qaadmin RDP session. It uses `tscon <session-id> /dest:console` to transfer that still-live session to the console, starts the validated display-recovery task, and requires the production GUI probe plus console ownership, input desktop, Explorer, exactly one active monitor, and exact 1920×1080 dimensions before it starts judging new heartbeat, exact Desktop-process, and capture-artifact evidence. It never logs off the session. The outbound firewall fault is scoped to the qualified Desktop executable for at most 60 seconds and is removed in `finally`. Disk qualification runs production retention against 4 KiB in a unique tree under the install root. Auth expiry passes an explicitly empty environment to the production target-auth probe and cannot contact a live endpoint.
+
+Every invocation appends `output\qualification.jsonl` using schema `innervision-phase0-windows-qualification/v1`. Records contain task results, exact-role PIDs, display/session measurements, telemetry deltas, recovery time, cleanup state, and a best-effort failed-upload count; they exclude command lines, environment values, credentials, URLs, and response bodies.
+
+Summarize an explicit window with the deployed source artifact:
+
+```powershell
+C:\qa\phase0-v3\current\venv\Scripts\python.exe -I `
+  C:\qa\phase0-v3\current\source\scripts\summarize-worker-soak.py `
+  --output-root C:\qa\phase0-v3\output `
+  --window-hours 72 `
+  --pretty
+```
+
+The summary exits nonzero on failure. Phase 0 defaults require at least 99% process availability, a maximum 45-second heartbeat gap, at least one rotation, at least 95% action and capture success, every observed crash recovery below 120 seconds, and zero fatal events, failed qualifications, or malformed telemetry records. Crash recovery is marked unevaluated when no crash qualification falls inside the requested window.
 
 `windows-synth-24x7.ps1` remains only for existing legacy actions, but this branch's artifact intentionally accepts algorithm-v3 manifests only. Rolling back to an older catalog requires rolling back to its matching older script artifact; do not pair an old catalog with the v3 reader.
 

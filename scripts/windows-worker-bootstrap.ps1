@@ -34,6 +34,9 @@ param(
     [string]$TaskName = 'Innervision Synth Worker',
 
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$')]
+    [string]$DisplayRecoveryTaskName = 'Innervision Display Recovery',
+
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$')]
     [string]$OldTaskName = 'InnervisionSynth24x7',
 
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
@@ -59,10 +62,12 @@ $runtimeScriptNames = @(
     'windows-worker-run.ps1',
     'windows-worker-register.ps1',
     'windows-worker-bootstrap.ps1',
-    'windows-worker-rollback.ps1'
+    'windows-worker-rollback.ps1',
+    'windows-worker-qualify.ps1'
 )
 $setupSchema = 'innervision-phase0-windows-setup/v1'
 $oldTaskPath = '\'
+$workerTriggerDelaySeconds = 30
 $maximumArchiveEntries = 100000
 $maximumArchiveBytes = 16GB
 
@@ -451,7 +456,9 @@ function Get-SourceRepositoryRoot {
             (Join-Path $repositoryRoot 'scripts\windows-worker-run.ps1'),
             (Join-Path $repositoryRoot 'scripts\windows-worker-register.ps1'),
             (Join-Path $repositoryRoot 'scripts\windows-worker-bootstrap.ps1'),
-            (Join-Path $repositoryRoot 'scripts\windows-worker-rollback.ps1')
+            (Join-Path $repositoryRoot 'scripts\windows-worker-rollback.ps1'),
+            (Join-Path $repositoryRoot 'scripts\windows-worker-qualify.ps1'),
+            (Join-Path $repositoryRoot 'scripts\summarize-worker-soak.py')
         )
         $complete = $true
         foreach ($requiredPath in $requiredPaths) {
@@ -830,6 +837,47 @@ function Stop-CanonicalWorkerProcesses {
     return $stopped
 }
 
+function Register-DisplayRecoveryTask {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [Parameter(Mandatory = $true)]
+        [string]$UserName,
+        [Parameter(Mandatory = $true)]
+        [string]$DisplaySwitchExecutable
+    )
+
+    $action = New-ScheduledTaskAction `
+        -Execute $DisplaySwitchExecutable `
+        -Argument '/external' `
+        -WorkingDirectory (Split-Path -Parent $DisplaySwitchExecutable)
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName
+    $principal = New-ScheduledTaskPrincipal `
+        -UserId $UserName `
+        -LogonType Interactive `
+        -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 1) `
+        -MultipleInstances IgnoreNew
+    $task = New-ScheduledTask `
+        -Action $action `
+        -Trigger $trigger `
+        -Principal $principal `
+        -Settings $settings `
+        -Description (
+            'Restores the target user console to the external display at logon.'
+        )
+    Register-ScheduledTask `
+        -TaskPath $oldTaskPath `
+        -TaskName $Name `
+        -InputObject $task `
+        -Force |
+            Out-Null
+}
+
 function Register-WorkerTask {
     param(
         [Parameter(Mandatory = $true)]
@@ -883,6 +931,7 @@ function Register-WorkerTask {
         -Argument $actionArgumentLine `
         -WorkingDirectory (Split-Path -Parent $LauncherPath)
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName
+    $trigger.Delay = 'PT30S'
     $principal = New-ScheduledTaskPrincipal `
         -UserId $UserName `
         -LogonType Interactive `
@@ -907,6 +956,32 @@ function Register-WorkerTask {
         -InputObject $task `
         -Force |
             Out-Null
+}
+
+function Start-AndVerifyDisplayRecoveryTask {
+    param([Parameter(Mandatory = $true)][string]$Name)
+
+    [void](Get-RootTask -Name $Name -Required)
+    $startedAfter = [DateTime]::Now.AddSeconds(-2)
+    Start-ScheduledTask -TaskPath $oldTaskPath -TaskName $Name
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 250
+        $task = Get-RootTask -Name $Name -Required
+        $info = Get-ScheduledTaskInfo `
+            -TaskPath $oldTaskPath `
+            -TaskName $Name
+        if (
+            [DateTime]$info.LastRunTime -ge $startedAfter -and
+            $task.State -ne 'Running'
+        ) {
+            if ([int64]$info.LastTaskResult -ne 0) {
+                throw 'Display recovery task returned a nonzero result.'
+            }
+            return
+        }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Display recovery task did not complete in time.'
 }
 
 function Start-AndVerifyWorkerTask {
@@ -1004,6 +1079,7 @@ $catalogEntryCount = 0
 $resolvedPython = ''
 $resolvedElectron = ''
 $resolvedDesktop = ''
+$resolvedDisplaySwitch = ''
 $targetAccount = $null
 $cutoverStarted = $false
 $currentBackedUp = $false
@@ -1018,16 +1094,24 @@ try {
     Assert-Administrator
     if (
         $TaskName -cne $TaskName.Trim() -or
+        $DisplayRecoveryTaskName -cne $DisplayRecoveryTaskName.Trim() -or
         $OldTaskName -cne $OldTaskName.Trim() -or
         $TargetUser -cne $TargetUser.Trim()
     ) {
         throw 'Task and target user names cannot have surrounding whitespace.'
     }
-    if ($TaskName.Equals(
-        $OldTaskName,
-        [System.StringComparison]::OrdinalIgnoreCase
-    )) {
-        throw 'New and old scheduled task names must differ.'
+    $taskNames = @($TaskName, $DisplayRecoveryTaskName, $OldTaskName)
+    for ($left = 0; $left -lt $taskNames.Count; $left += 1) {
+        for ($right = $left + 1; $right -lt $taskNames.Count; $right += 1) {
+            if ($taskNames[$left].Equals(
+                $taskNames[$right],
+                [System.StringComparison]::OrdinalIgnoreCase
+            )) {
+                throw (
+                    'Worker, display recovery, and legacy task names must differ.'
+                )
+            }
+        }
     }
 
     $mutex = New-Object System.Threading.Mutex(
@@ -1075,6 +1159,10 @@ try {
     $resolvedDesktop = Resolve-RequiredFile `
         -Path $DesktopExecutable `
         -Description 'Desktop executable' `
+        -RequiredExtension '.exe'
+    $resolvedDisplaySwitch = Resolve-RequiredFile `
+        -Path (Join-Path $env:SystemRoot 'System32\DisplaySwitch.exe') `
+        -Description 'DisplaySwitch executable' `
         -RequiredExtension '.exe'
     $targetAccount = Resolve-LocalTargetUser -UserName $TargetUser
 
@@ -1261,7 +1349,14 @@ try {
         throw 'Promoted catalog entry count changed unexpectedly.'
     }
 
-    $phase = 'task registration'
+    $phase = 'display recovery task registration'
+    Register-DisplayRecoveryTask `
+        -Name $DisplayRecoveryTaskName `
+        -UserName $targetAccount.Name `
+        -DisplaySwitchExecutable $resolvedDisplaySwitch
+    Start-AndVerifyDisplayRecoveryTask -Name $DisplayRecoveryTaskName
+
+    $phase = 'worker task registration'
     $currentLauncher = Join-Path $currentPath 'scripts\windows-worker-run.ps1'
     Register-WorkerTask `
         -Name $TaskName `
@@ -1275,6 +1370,7 @@ try {
         -EnvironmentName $TargetEnvironment `
         -VenvPython $currentVenvPython `
         -AnalyzerSourceRoot (Join-Path $currentPath 'source\analyzer')
+    Start-Sleep -Seconds $workerTriggerDelaySeconds
     Start-AndVerifyWorkerTask -Name $TaskName
 
     $phase = 'setup record'
@@ -1300,6 +1396,8 @@ try {
         target_user = $targetAccount.Name
         target_user_sid = $targetAccount.SidValue
         task_name = $TaskName
+        display_recovery_task_name = $DisplayRecoveryTaskName
+        worker_trigger_delay_seconds = $workerTriggerDelaySeconds
         old_task_name = $OldTaskName
         target_environment = $TargetEnvironment
         playback_mode = 'deterministic'
@@ -1411,6 +1509,8 @@ try {
                 source_archive_sha256 = $sourceHash
                 catalog_archive_sha256 = $catalogHash
                 task_name = $TaskName
+                display_recovery_task_name = $DisplayRecoveryTaskName
+                worker_trigger_delay_seconds = $workerTriggerDelaySeconds
                 old_task_name = $OldTaskName
                 target_environment = $TargetEnvironment
                 playback_mode = 'deterministic'
