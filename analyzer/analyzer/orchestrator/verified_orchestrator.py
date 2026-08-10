@@ -168,15 +168,34 @@ class VerifiedOrchestrator:
             return self._scroll_down_sign * magnitude
         return -self._scroll_down_sign * magnitude
 
+    async def _discovery_scroll(self, direction: str) -> tuple[int, int]:
+        """Page-sized scroll used when hunting for clipped targets.
+
+        Humanized wheel ticks move only a few CSS pixels on Windows/Electron, so
+        element discovery uses PageDown/PageUp (with a raw wheel fallback).
+        """
+        scroll_before = await self._get_scroll_info()
+        sy_before = int(scroll_before.get('scrollY', 0) or 0)
+        self.os.page_scroll(direction)
+        await asyncio.sleep(0.2)
+        scroll_after = await self._get_scroll_info()
+        sy_after = int(scroll_after.get('scrollY', 0) or 0)
+        if sy_after == sy_before:
+            self.os.scroll_raw(self._scroll_amount(direction, magnitude=20))
+            await asyncio.sleep(0.2)
+            scroll_after = await self._get_scroll_info()
+            sy_after = int(scroll_after.get('scrollY', 0) or 0)
+        return sy_before, sy_after
+
     async def ensure_element_visible(self, element_id: str, elements: dict) -> dict:
-        """Scroll with the mouse wheel until the target element is within the visible viewport.
+        """Scroll until the target element is within the visible viewport.
         
         The safe zone excludes the fixed control panel at the bottom (~60px).
         Log panel starts hidden so we only reserve space for the control bar.
         Returns the refreshed elements dict after any scrolling.
         """
         safe_bottom = self.control_panel_top
-        max_scrolls = 10
+        max_scrolls = 12
         for scroll_num in range(max_scrolls):
             elem = elements.get(element_id)
             if not elem:
@@ -184,28 +203,20 @@ class VerifiedOrchestrator:
             cy = elem['centerY']
             if 0 <= cy <= safe_bottom:
                 return elements
-            # Anchor inside content padding before wheel input; never leave the
+            # Anchor inside content padding before page/wheel input; never leave the
             # pointer over sidebar chrome or form controls.
             if not await self._defocus():
                 return elements
             direction = 'down' if cy > safe_bottom else 'up'
-            scroll_before = await self._get_scroll_info()
-            sy_before = scroll_before.get('scrollY', 0)
-            self.os.scroll(self._scroll_amount(direction))
-            await asyncio.sleep(0.2)
-            scroll_after = await self._get_scroll_info()
-            sy_after = scroll_after.get('scrollY', 0)
+            sy_before, sy_after = await self._discovery_scroll(direction)
             # Auto-calibrate: if scroll went the wrong way, flip sign and retry
             went_wrong = (direction == 'down' and sy_after < sy_before) or \
                          (direction == 'up' and sy_after > sy_before)
             if went_wrong and sy_before != sy_after:
                 self._scroll_down_sign *= -1
                 print(f"   🔄 Scroll direction inverted (natural scrolling detected)")
-                self.os.scroll(self._scroll_amount(direction))
-                await asyncio.sleep(0.2)
-                scroll_after = await self._get_scroll_info()
-                sy_after = scroll_after.get('scrollY', 0)
-            active = scroll_after.get('activeElement', '?')
+                sy_before, sy_after = await self._discovery_scroll(direction)
+            active = (await self._get_scroll_info()).get('activeElement', '?')
             print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom}) "
                   f"scrollY: {sy_before}→{sy_after} active={active}")
             self.session_log.append({
@@ -366,27 +377,21 @@ class VerifiedOrchestrator:
                     x = self.window_offset[0] + elem['centerX']
                     y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
             elif target and target not in elements:
-                # Element clipped out of viewport entirely — defocus, scroll down, re-query
+                # Element clipped out of viewport entirely — defocus, page-scroll, re-query
                 scroll_info = await self._get_scroll_info()
                 print(f"   🔍 [{target}] not in elements (have {len(elements)}) "
                       f"scrollY={scroll_info.get('scrollY', '?')} scrollable={scroll_info.get('scrollable', '?')} "
                       f"scrollH={scroll_info.get('scrollHeight', '?')} clientH={scroll_info.get('clientHeight', '?')}")
-                for scroll_try in range(5):
+                for scroll_try in range(12):
                     if not await self._defocus():
                         break
-                    sy_before = (await self._get_scroll_info()).get('scrollY', 0)
-                    self.os.scroll(self._scroll_amount('down'))
-                    await asyncio.sleep(0.2)
-                    scroll_after = await self._get_scroll_info()
-                    sy_after = scroll_after.get('scrollY', 0)
+                    sy_before, sy_after = await self._discovery_scroll('down')
                     if sy_after < sy_before and sy_before != sy_after:
                         self._scroll_down_sign *= -1
                         print(f"   🔄 Scroll direction inverted (natural scrolling detected)")
-                        self.os.scroll(self._scroll_amount('down'))
-                        await asyncio.sleep(0.2)
-                        sy_after = (await self._get_scroll_info()).get('scrollY', 0)
-                    active = scroll_after.get('activeElement', '?')
-                    print(f"   🔍 scroll-to-find [{target}] try {scroll_try+1}/5: "
+                        sy_before, sy_after = await self._discovery_scroll('down')
+                    active = (await self._get_scroll_info()).get('activeElement', '?')
+                    print(f"   🔍 scroll-to-find [{target}] try {scroll_try+1}/12: "
                           f"scrollY {sy_before}→{sy_after} active={active}")
                     state = await self.get_elements()
                     elements = state.get('elements', {})

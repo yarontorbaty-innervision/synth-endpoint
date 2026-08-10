@@ -73,8 +73,11 @@ class FakeKey:
     backspace = "backspace"
     delete = "delete"
     home = "home"
+    end = "end"
     down = "down"
     up = "up"
+    page_down = "page_down"
+    page_up = "page_up"
 
 
 class FakePyAutoGUI:
@@ -378,6 +381,21 @@ def test_os_controller_clear_field_uses_platform_select_all(
     assert fake.hotkeys[0][1] == "a"
     assert controller.keyboard.pressed == ["backspace"]
     assert sleeps == [pytest.approx(0.05)]
+
+
+def test_os_controller_page_scroll_and_scroll_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _install_fake_os(monkeypatch)
+    behavior = HumanBehavior("deterministic", seed=3, sleep_fn=lambda _: None)
+    controller = os_controller_module.OSController(1.0, behavior)
+
+    controller.page_scroll("down")
+    controller.page_scroll("up")
+    controller.scroll_raw(-20)
+
+    assert controller.keyboard.pressed == ["page_down", "page_up"]
+    assert fake.scrolls == [-20]
 
 
 def test_humanized_os_controller_executes_curved_scroll_and_typing(

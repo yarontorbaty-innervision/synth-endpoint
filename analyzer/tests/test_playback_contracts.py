@@ -527,6 +527,47 @@ def test_navigation_target_helpers_prefer_target_then_next(
     )
 
 
+def test_discovery_scroll_uses_page_keys_then_raw_wheel_fallback(
+    bundled_orchestrator,
+) -> None:
+    class FakeOS:
+        def __init__(self) -> None:
+            self.events: list[tuple] = []
+
+        def page_scroll(self, direction: str) -> None:
+            self.events.append(("page", direction))
+
+        def scroll_raw(self, ticks: int) -> None:
+            self.events.append(("raw", ticks))
+
+    scroll_readings = iter(
+        [
+            {"scrollY": 10},
+            {"scrollY": 10},  # page key no-op
+            {"scrollY": 410},  # raw wheel moved
+        ]
+    )
+
+    async def get_scroll_info() -> dict:
+        return next(scroll_readings)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    player = bundled_orchestrator.SimplePlayer.__new__(
+        bundled_orchestrator.SimplePlayer
+    )
+    player.os = FakeOS()
+    player._scroll_down_sign = -1
+    player._get_scroll_info = get_scroll_info
+    bundled_orchestrator.asyncio = types.SimpleNamespace(sleep=no_sleep)
+
+    before, after = asyncio.run(player._discovery_scroll("down"))
+
+    assert (before, after) == (10, 410)
+    assert player.os.events == [("page", "down"), ("raw", -20)]
+
+
 def test_simple_player_fails_navigation_click_when_screen_does_not_change(
     bundled_orchestrator,
 ) -> None:
