@@ -328,6 +328,358 @@ def test_native_select_navigation_accounts_for_placeholder(
     assert keys == ["home", "down", "down", "enter"]
 
 
+def test_clear_field_selects_all_then_deletes(bundled_orchestrator) -> None:
+    hotkeys: list[tuple] = []
+    keys: list[str] = []
+    sleeps: list[float] = []
+
+    controller = bundled_orchestrator.OSController.__new__(bundled_orchestrator.OSController)
+    controller.speed = 1.0
+    controller.behavior = types.SimpleNamespace(enabled=False, sleep_fn=sleeps.append)
+    controller.press_key = keys.append
+    controller._without_global_pause = lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    bundled_orchestrator.pyautogui.hotkey = lambda *args: hotkeys.append(args)
+
+    controller.clear_field()
+
+    assert len(hotkeys) == 1
+    assert hotkeys[0][0] in {"ctrl", "command"}
+    assert hotkeys[0][1] == "a"
+    assert keys == ["backspace"]
+    assert sleeps == [pytest.approx(0.05)]
+
+
+@pytest.mark.parametrize("class_name", ["SimplePlayer", "VerifiedOrchestrator"])
+def test_type_and_capture_clears_before_typing_and_validates_value(
+    bundled_orchestrator,
+    class_name: str,
+) -> None:
+    class FakeOS:
+        def __init__(self) -> None:
+            self.events: list[tuple] = []
+
+        def clear_field(self) -> None:
+            self.events.append(("clear",))
+
+        def type_text(self, text: str, typing_speed=None, password: bool = False) -> None:
+            self.events.append(("type", text, password, typing_speed))
+
+        def press_key(self, key: str) -> None:
+            self.events.append(("key", key))
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    async def ground_truth() -> dict:
+        return {"elements": [{"id": "customer-name", "type": "text", "value": "Ada"}]}
+
+    player_class = getattr(bundled_orchestrator, class_name)
+    player = player_class.__new__(player_class)
+    player.os = FakeOS()
+    player.speed = 1.0
+    player.get_screen_text = ground_truth
+    bundled_orchestrator.asyncio = types.SimpleNamespace(sleep=no_sleep)
+
+    _, captured, success = asyncio.run(
+        player._type_and_capture(
+            "Ada",
+            {"typing_speed": 40},
+            target="customer-name",
+            pre_type_ground_truth={
+                "elements": [{"id": "customer-name", "value": "Old Name"}]
+            },
+        )
+    )
+
+    assert success is True
+    assert captured["elements"][0]["value"] == "Ada"
+    assert player.os.events[0] == ("clear",)
+    assert player.os.events[1][0] == "type"
+    assert player.os.events[1][1] == "Ada"
+    assert ("key", "tab") in player.os.events
+
+
+def test_simple_player_logs_failed_type_when_ground_truth_mismatches(
+    bundled_orchestrator,
+) -> None:
+    action = {
+        "id": "type-customer-name",
+        "type": "type",
+        "screen_id": "page",
+        "element_id": "customer-name",
+        "value": "Ada",
+    }
+    workflow = {
+        "screens": [
+            {
+                "id": "page",
+                "name": "Page",
+                "elements": [{"id": "customer-name", "type": "text"}],
+            }
+        ],
+        "actions": [action],
+    }
+    player = bundled_orchestrator.SimplePlayer.__new__(
+        bundled_orchestrator.SimplePlayer
+    )
+    player.workflow = workflow
+    player.distractor = None
+    player.session_log = []
+    player.window_offset = (0, 0)
+    player.title_bar_height = 28
+    player.screen_width = 1920
+    player.screen_height = 1080
+    player.screenshots_dir = ""
+
+    class FakeOS:
+        @staticmethod
+        def check_bounds(_x: int, _y: int) -> str:
+            return "inside"
+
+    player.os = FakeOS()
+    element = {
+        "x": 300,
+        "y": 100,
+        "width": 200,
+        "height": 40,
+        "centerX": 400,
+        "centerY": 120,
+        "visible": True,
+    }
+
+    async def get_elements() -> dict:
+        return {"screen": "page", "elements": {"customer-name": element}}
+
+    async def get_screen_text() -> dict:
+        return {
+            "elements": [{"id": "customer-name", "value": "Old NameAda"}],
+        }
+
+    async def ensure_visible(_target: str, elements: dict) -> dict:
+        return elements
+
+    async def no_action(*_args, **_kwargs) -> None:
+        return None
+
+    async def click_capture() -> tuple[str, dict]:
+        return "click-time", {
+            "elements": [{"id": "customer-name", "value": "Old Name"}],
+        }
+
+    async def mismatched_type(*_args, **_kwargs) -> tuple[str, dict, bool]:
+        return "type-time", await get_screen_text(), False
+
+    player.get_elements = get_elements
+    player.get_screen_text = get_screen_text
+    player.ensure_element_visible = ensure_visible
+    player._before_action = no_action
+    player._move_for_action = no_action
+    player._click_and_capture = click_capture
+    player._type_and_capture = mismatched_type
+    player._save_session_log = lambda: None
+    bundled_orchestrator._capture_screenshot = lambda *_args: (None, None)
+    bundled_orchestrator.check_pause = no_action
+
+    asyncio.run(player.play())
+
+    action_events = [
+        event for event in player.session_log if event["event"] == "action"
+    ]
+    assert [event["action_type"] for event in action_events] == ["CLICK", "type"]
+    assert action_events[1]["success"] is False
+    assert action_events[1]["value"] == "Ada"
+    assert action_events[1]["ground_truth_text"]["elements"][0]["value"] == "Old NameAda"
+
+
+def test_field_existing_value_helpers(bundled_orchestrator) -> None:
+    gt = {"elements": [{"id": "name", "value": "Ada"}]}
+    assert bundled_orchestrator._ground_truth_element_value(gt, "name") == "Ada"
+    assert bundled_orchestrator._field_has_existing_value(gt, "name") is True
+    assert bundled_orchestrator._field_has_existing_value(
+        {"elements": [{"id": "name", "value": "  "}]},
+        "name",
+    ) is False
+    assert bundled_orchestrator._ground_truth_has_value(gt, "name", "Ada") is True
+    assert bundled_orchestrator._ground_truth_has_value(gt, "name", "Bob") is False
+
+
+def test_navigation_target_helpers_prefer_target_then_next(
+    bundled_orchestrator,
+) -> None:
+    assert (
+        bundled_orchestrator._action_navigation_target(
+            {"target_screen_id": "b", "next_screen_id": "c"}
+        )
+        == "b"
+    )
+    assert (
+        bundled_orchestrator._action_navigation_target({"next_screen_id": "c"})
+        == "c"
+    )
+    assert bundled_orchestrator._action_navigation_target({"type": "click"}) is None
+    assert bundled_orchestrator._navigation_click_succeeded(
+        {"screen": "b"},
+        "b",
+    )
+    assert not bundled_orchestrator._navigation_click_succeeded(
+        {"screen": "a"},
+        "b",
+    )
+
+
+def test_simple_player_fails_navigation_click_when_screen_does_not_change(
+    bundled_orchestrator,
+) -> None:
+    action = {
+        "id": "click-next",
+        "type": "click",
+        "screen_id": "page-a",
+        "element_id": "next-btn",
+        "next_screen_id": "page-b",
+    }
+    workflow = {
+        "screens": [
+            {
+                "id": "page-a",
+                "name": "Page A",
+                "elements": [{"id": "next-btn", "type": "button", "label": "Next"}],
+            }
+        ],
+        "actions": [action],
+    }
+    player = bundled_orchestrator.SimplePlayer.__new__(
+        bundled_orchestrator.SimplePlayer
+    )
+    player.workflow = workflow
+    player.distractor = None
+    player.session_log = []
+    player.window_offset = (0, 0)
+    player.title_bar_height = 28
+    player.screen_width = 1920
+    player.screen_height = 1080
+    player.screenshots_dir = ""
+    player.speed = 1.0
+
+    class FakeOS:
+        @staticmethod
+        def check_bounds(_x: int, _y: int) -> str:
+            return "inside"
+
+    player.os = FakeOS()
+    element = {
+        "x": 300,
+        "y": 100,
+        "width": 120,
+        "height": 40,
+        "centerX": 360,
+        "centerY": 120,
+        "visible": True,
+    }
+
+    async def get_elements() -> dict:
+        return {"screen": "page-a", "elements": {"next-btn": element}}
+
+    async def get_screen_text() -> dict:
+        return {"screen": "page-a", "elements": [{"id": "next-btn", "value": "Next"}]}
+
+    async def ensure_visible(_target: str, elements: dict) -> dict:
+        return elements
+
+    async def no_action(*_args, **_kwargs) -> None:
+        return None
+
+    async def click_capture() -> tuple[str, dict]:
+        return "click-time", await get_screen_text()
+
+    player.get_elements = get_elements
+    player.get_screen_text = get_screen_text
+    player.ensure_element_visible = ensure_visible
+    player._before_action = no_action
+    player._move_for_action = no_action
+    player._click_and_capture = click_capture
+    player._save_session_log = lambda: None
+    bundled_orchestrator._capture_screenshot = lambda *_args: (None, None)
+    bundled_orchestrator.check_pause = no_action
+    bundled_orchestrator.asyncio = types.SimpleNamespace(sleep=no_action)
+
+    asyncio.run(player.play())
+
+    action_events = [
+        event for event in player.session_log if event["event"] == "action"
+    ]
+    assert len(action_events) == 1
+    assert action_events[0]["action_type"] == "click"
+    assert action_events[0]["success"] is False
+    assert action_events[0]["workflow_action_id"] == "click-next"
+
+
+def test_verified_player_fails_navigation_click_when_screen_does_not_change(
+    bundled_orchestrator,
+) -> None:
+    action = {
+        "id": "click-save",
+        "type": "submit",
+        "screen_id": "page-a",
+        "element_id": "save-btn",
+        "target_screen_id": "page-b",
+    }
+    player = bundled_orchestrator.VerifiedOrchestrator.__new__(
+        bundled_orchestrator.VerifiedOrchestrator
+    )
+    player.workflow = {"actions": [action]}
+    player.max_retries = 0
+    player.stats = {
+        "total": 0,
+        "success": 0,
+        "failed": 0,
+        "retried": 0,
+        "distractions": 0,
+    }
+    player.window_offset = (0, 0)
+    player.title_bar_height = 28
+    player.speed = 1.0
+
+    class FakeOS:
+        @staticmethod
+        def check_bounds(_x: int, _y: int) -> str:
+            return "inside"
+
+    player.os = FakeOS()
+
+    async def ensure_visible(_target: str, elements: dict) -> dict:
+        return elements
+
+    async def no_action(*_args, **_kwargs) -> None:
+        return None
+
+    async def get_screen_text() -> dict:
+        return {"screen": "page-a", "elements": [{"id": "save-btn", "value": "Save"}]}
+
+    async def click_capture() -> tuple[str, dict]:
+        return "click-time", await get_screen_text()
+
+    player.ensure_element_visible = ensure_visible
+    player._before_action = no_action
+    player._move_for_action = no_action
+    player.get_screen_text = get_screen_text
+    player._click_and_capture = click_capture
+    bundled_orchestrator.asyncio = types.SimpleNamespace(sleep=no_action)
+
+    success, events = asyncio.run(
+        player.execute_verified(
+            action,
+            {"save-btn": {"centerX": 400, "centerY": 120}},
+        )
+    )
+
+    assert success is False
+    assert events[0]["action_type"] == "submit"
+    assert events[0]["value"] == "page-b"
+    assert events[0]["ground_truth_text"]["screen"] == "page-a"
+    assert player.stats["failed"] == 1
+    assert player.stats["success"] == 0
+
+
 def test_simple_player_logs_failed_type_when_target_is_missing(
     bundled_orchestrator,
 ) -> None:
@@ -457,8 +809,8 @@ def test_simple_player_click_and_type_events_share_logical_action_id(
     async def click_capture() -> tuple[str, dict]:
         return "click-time", await get_screen_text()
 
-    async def type_capture(*_args, **_kwargs) -> tuple[str, dict]:
-        return "type-time", await get_screen_text()
+    async def type_capture(*_args, **_kwargs) -> tuple[str, dict, bool]:
+        return "type-time", await get_screen_text(), True
 
     player.get_elements = get_elements
     player.get_screen_text = get_screen_text
@@ -531,8 +883,8 @@ def test_verified_click_and_type_events_share_logical_action_id(
     async def click_capture() -> tuple[str, dict]:
         return "click-time", {"elements": []}
 
-    async def type_capture(*_args, **_kwargs) -> tuple[str, dict]:
-        return "type-time", {"elements": []}
+    async def type_capture(*_args, **_kwargs) -> tuple[str, dict, bool]:
+        return "type-time", {"elements": []}, True
 
     player.ensure_element_visible = ensure_visible
     player._before_action = no_action

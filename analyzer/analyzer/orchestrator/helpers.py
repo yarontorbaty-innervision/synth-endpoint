@@ -50,13 +50,55 @@ def _select_action_details(workflow: dict, action: dict, element_id: str):
     return requested_value, option_values.index(requested_value), None
 
 
-def _ground_truth_has_value(ground_truth: dict, element_id: str, expected: str) -> bool:
-    """Check the renderer ground-truth contract for an exact element value."""
+def _ground_truth_element_value(ground_truth: dict, element_id: str):
+    """Return the renderer ground-truth value for ``element_id``, or None if absent."""
     for element in ground_truth.get("elements") or []:
         if str(element.get("id") or "") != element_id:
             continue
-        return str(element.get("value") or "") == expected
-    return False
+        value = element.get("value")
+        if value is None:
+            return None
+        return str(value)
+    return None
+
+
+def _ground_truth_has_value(ground_truth: dict, element_id: str, expected: str) -> bool:
+    """Check the renderer ground-truth contract for an exact element value."""
+    current = _ground_truth_element_value(ground_truth, element_id)
+    if current is None:
+        return False
+    return current == expected
+
+
+def _field_has_existing_value(ground_truth: dict, element_id: str) -> bool:
+    """True when ground truth reports a non-empty value already in the field."""
+    current = _ground_truth_element_value(ground_truth, element_id)
+    return bool(current and current.strip())
+
+
+def _action_navigation_target(action: dict):
+    """Return the screen a click/submit action should navigate to, if any."""
+    raw = action.get("target_screen_id")
+    if raw is None:
+        raw = action.get("next_screen_id")
+    if raw is None:
+        return None
+    target = str(raw).strip()
+    return target or None
+
+
+def _ground_truth_screen_id(ground_truth: dict):
+    """Return the renderer ground-truth screen id, or None when absent."""
+    raw = ground_truth.get("screen")
+    if raw is None:
+        return None
+    screen_id = str(raw).strip()
+    return screen_id or None
+
+
+def _navigation_click_succeeded(ground_truth: dict, expected_screen_id: str) -> bool:
+    """True when ground truth shows the expected post-click screen."""
+    return _ground_truth_screen_id(ground_truth) == expected_screen_id
 
 
 def _content_scroll_anchor(

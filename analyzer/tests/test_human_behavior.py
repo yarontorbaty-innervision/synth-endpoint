@@ -71,6 +71,7 @@ class FakeKey:
     enter = "enter"
     esc = "escape"
     backspace = "backspace"
+    delete = "delete"
     home = "home"
     down = "down"
     up = "up"
@@ -85,6 +86,7 @@ class FakePyAutoGUI:
         self.writes: list[str] = []
         self.scrolls: list[int] = []
         self.clicks: list[tuple[object, object]] = []
+        self.hotkeys: list[tuple] = []
         self._position = (10, 10)
 
     def size(self):
@@ -108,6 +110,9 @@ class FakePyAutoGUI:
 
     def click(self, x=None, y=None):
         self.clicks.append((x, y))
+
+    def hotkey(self, *args, _pause=True):
+        self.hotkeys.append(args)
 
     def mouseDown(self):  # noqa: N802
         return None
@@ -356,6 +361,23 @@ def test_profile_off_preserves_single_move_and_type_calls(
     assert fake.typed == [("legacy", 0.025)]
     assert fake.writes == []
     assert fake.scrolls == [-3]
+
+
+def test_os_controller_clear_field_uses_platform_select_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _install_fake_os(monkeypatch)
+    sleeps: list[float] = []
+    behavior = HumanBehavior("off", seed=1, sleep_fn=sleeps.append)
+    controller = os_controller_module.OSController(1.0, behavior)
+
+    controller.clear_field()
+
+    assert len(fake.hotkeys) == 1
+    assert fake.hotkeys[0][0] in {"ctrl", "command"}
+    assert fake.hotkeys[0][1] == "a"
+    assert controller.keyboard.pressed == ["backspace"]
+    assert sleeps == [pytest.approx(0.05)]
 
 
 def test_humanized_os_controller_executes_curved_scroll_and_typing(

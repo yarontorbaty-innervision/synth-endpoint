@@ -242,14 +242,29 @@ class SimplePlayer:
         action: dict,
         *,
         password: bool = False,
-    ) -> tuple[str, dict]:
-        """Type text and capture (timestamp, ground_truth) after typing completes.
+        target: str = "",
+        pre_type_ground_truth: dict | None = None,
+    ) -> tuple[str, dict, bool]:
+        """Clear, type text, and capture (timestamp, ground_truth, success).
 
-        Captures post-type screen state so GT matches what the frame recorder
-        sees (keyboard frames are captured during/after keystrokes).
+        Always clears the focused field first so existing values are replaced
+        rather than appended. When ``target`` is set, success requires the
+        renderer ground-truth value to equal the typed text exactly.
         """
+        expected = str(text)
+        if target and pre_type_ground_truth is not None and _field_has_existing_value(
+            pre_type_ground_truth,
+            target,
+        ):
+            existing = _ground_truth_element_value(pre_type_ground_truth, target)
+            print(
+                f"   🧹 Clearing existing value {existing!r} before typing "
+                f"{'<password>' if password else expected!r}"
+            )
+        self.os.clear_field()
+        await asyncio.sleep(0.05 / max(self.speed, 0.01))
         self.os.type_text(
-            str(text),
+            expected,
             typing_speed=action.get('typing_speed'),
             password=password,
         )
@@ -258,7 +273,9 @@ class SimplePlayer:
         ts = datetime.now().isoformat()
         gt = await self.get_screen_text()
         await asyncio.sleep(0.5 / self.speed)
-        return ts, gt
+        if not target:
+            return ts, gt, True
+        return ts, gt, _ground_truth_has_value(gt, target, expected)
 
     async def _select_and_capture(
         self,
@@ -536,11 +553,19 @@ class SimplePlayer:
                                 "target": target or "input",
                                 "workflow_action_id": workflow_action_id,
                             })
-                            type_ts, type_gt = await self._type_and_capture(
+                            type_ts, type_gt, type_ok = await self._type_and_capture(
                                 text,
                                 action,
                                 password=password,
+                                target=target or "",
+                                pre_type_ground_truth=click_gt,
                             )
+                            if not type_ok:
+                                action_success = False
+                                print(
+                                    f"   ⚠️  Type ground truth did not equal "
+                                    f"{'<password>' if password else text!r}"
+                                )
                             action_events.append({
                                 "timestamp": type_ts,
                                 "ground_truth_text": type_gt,
@@ -587,7 +612,7 @@ class SimplePlayer:
                         ground_truth_text = await self.get_screen_text()
 
                     elif x is not None and y is not None:
-                        if action_type in ('click', 'button_click'):
+                        if action_type in ('click', 'button_click', 'submit'):
                             print(f"   🖱️  Click at ({x},{y})")
                             await self._move_for_action(
                                 x,
@@ -596,6 +621,27 @@ class SimplePlayer:
                                 before_click=True,
                             )
                             action_timestamp, ground_truth_text = await self._click_and_capture()
+                            expected_screen = _action_navigation_target(action)
+                            if expected_screen:
+                                # Renderer navigates ~160ms after a successful control click.
+                                await asyncio.sleep(0.25 / max(self.speed, 0.01))
+                                ground_truth_text = await self.get_screen_text()
+                                action_timestamp = datetime.now().isoformat()
+                                if not _navigation_click_succeeded(
+                                    ground_truth_text,
+                                    expected_screen,
+                                ):
+                                    action_success = False
+                                    current_screen = _ground_truth_screen_id(
+                                        ground_truth_text
+                                    )
+                                    print(
+                                        "   ⚠️  Navigation click did not reach "
+                                        f"{expected_screen!r} "
+                                        f"(still on {current_screen!r})"
+                                    )
+                                else:
+                                    print(f"   ✅ Navigated to {expected_screen!r}")
                         
                         await asyncio.sleep(0.3 / self.speed)
                         
