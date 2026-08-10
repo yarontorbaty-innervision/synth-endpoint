@@ -530,18 +530,21 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     return {{ success: false, error: 'Cannot read workflow: ' + err.message }};
   }}
 
-  // Find orchestrator - check multiple locations for dev vs packaged
+  // Find orchestrator - prefer the live worker-provided dir, then packaged/dev copies
   let orchestratorDir;
   let bundledExe;
 
   // Check if we're running in a packaged app (Resources folder exists)
   const resourcesPath = process.resourcesPath || path.join(__dirname, '../../..');
+  const liveOrchDir = process.env.SYNTH_ORCHESTRATOR_DIR || '';
   const packagedOrchDir = path.join(resourcesPath, 'orchestrator');
   const devOrchDir = path.join(__dirname, '../../orchestrator');
 
-  console.log('Looking for orchestrator in:', packagedOrchDir, 'or', devOrchDir);
+  console.log('Looking for orchestrator in:', liveOrchDir || '(unset)', packagedOrchDir, 'or', devOrchDir);
 
-  if (fs.existsSync(packagedOrchDir)) {{
+  if (liveOrchDir && fs.existsSync(path.join(liveOrchDir, 'orchestrator_bundle.py'))) {{
+    orchestratorDir = liveOrchDir;
+  }} else if (fs.existsSync(packagedOrchDir)) {{
     orchestratorDir = packagedOrchDir;
   }} else {{
     orchestratorDir = devOrchDir;

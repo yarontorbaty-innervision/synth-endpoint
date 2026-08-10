@@ -1826,6 +1826,10 @@ def test_verified_worker_passes_only_gemini_credential(tmp_path: Path) -> None:
     assert "GEMINI_API_KEY" not in desktop_environment
     assert electron_environment["GEMINI_API_KEY"] == "gemini-secret"
     assert electron_environment["SYNTH_PYTHON_EXECUTABLE"] == sys.executable
+    assert electron_environment["SYNTH_ORCHESTRATOR_DIR"].endswith("orchestrator-live")
+    assert (
+        Path(electron_environment["SYNTH_ORCHESTRATOR_DIR"]) / "orchestrator_bundle.py"
+    ).is_file()
     assert "SYNTH_TARGET_AUTH_TOKEN" not in electron_environment
     assert "AWS_SECRET_ACCESS_KEY" not in electron_environment
     electron_command = next(

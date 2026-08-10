@@ -30,6 +30,7 @@ from typing import BinaryIO, Literal, Protocol
 
 from PIL import Image, ImageStat, UnidentifiedImageError
 
+from analyzer.orchestrator.bundler import bundle as bundle_orchestrator
 from analyzer.preflight import PreflightConfig, Provider, run_preflight
 from analyzer.variation_catalog import (
     CATALOG_FORMAT,
@@ -2445,6 +2446,33 @@ class Worker:
         if app_unsafe:
             raise WorkerError("catalog_symlink_rejected")
 
+    def _ensure_live_orchestrator_dir(self) -> Path:
+        """Materialize the installed orchestrator modules for Electron playback.
+
+        Catalog apps historically ship a baked ``orchestrator_bundle.py``. The
+        worker also exposes a live bundle directory via
+        ``SYNTH_ORCHESTRATOR_DIR`` so source cutovers take effect without waiting
+        for a catalog rebuild (apps that honor the env var) and so bootstrap can
+        refresh baked copies from the same artifact.
+        """
+        live_dir = self.config.catalog_root.parent / "orchestrator-live"
+        if _path_has_symlink_component(live_dir.parent):
+            raise WorkerError("orchestrator_live_invalid")
+        live_dir.mkdir(parents=True, exist_ok=True)
+        if _path_has_symlink_component(live_dir):
+            raise WorkerError("orchestrator_live_invalid")
+        target = live_dir / "orchestrator_bundle.py"
+        try:
+            bundle_orchestrator(target)
+        except OSError as error:
+            raise WorkerError(
+                "orchestrator_bundle_failed",
+                redact_message(error, self.dependencies.environ),
+            ) from error
+        if not target.is_file():
+            raise WorkerError("orchestrator_bundle_missing")
+        return live_dir
+
     def _verify_entry_for_launch(self, entry: CatalogEntry) -> None:
         self._validate_entry_symlink_safety(entry)
         try:
@@ -2883,6 +2911,9 @@ class Worker:
                 self.config.playback_mode,
             )
             environment["SYNTH_PYTHON_EXECUTABLE"] = sys.executable
+            environment["SYNTH_ORCHESTRATOR_DIR"] = str(
+                self._ensure_live_orchestrator_dir()
+            )
             command = self._build_electron_command(entry, attempt_output)
             if "--loop" in command:
                 raise WorkerError("loop_argument_forbidden")
