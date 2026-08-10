@@ -168,20 +168,48 @@ class VerifiedOrchestrator:
             return self._scroll_down_sign * magnitude
         return -self._scroll_down_sign * magnitude
 
-    async def _discovery_scroll(self, direction: str) -> tuple[int, int]:
-        """Page-sized scroll used when hunting for clipped targets.
+    async def _scroll_into_view(self, element_id: str) -> bool:
+        """Ask the renderer to scroll ``element_id`` into view via DOM API."""
+        try:
+            resp = await self.client.post(
+                f"{self.app_url}/scroll-into-view/{element_id}",
+                timeout=2.0,
+            )
+            data = resp.json()
+            return bool(data.get("ok"))
+        except Exception:
+            return False
 
-        Humanized wheel ticks move only a few CSS pixels on Windows/Electron, so
-        element discovery uses PageDown/PageUp (with a raw wheel fallback).
+    async def _fill_element(self, element_id: str, value: str) -> bool:
+        """Set an input value through the control API (used for date fields)."""
+        try:
+            resp = await self.client.post(
+                f"{self.app_url}/fill/{element_id}",
+                json={"value": value},
+                timeout=2.0,
+            )
+            data = resp.json()
+            return bool(data.get("ok"))
+        except Exception:
+            return False
+
+    async def _discovery_scroll(self, direction: str) -> tuple[int, int]:
+        """Fractional viewport scroll used when hunting for clipped targets.
+
+        Full PageDown/PageUp can jump past mid-page controls on short pages
+        (scrollY 0→max in one step). Prefer a raw wheel burst sized from
+        clientHeight, then fall back to page keys if nothing moved.
         """
         scroll_before = await self._get_scroll_info()
         sy_before = int(scroll_before.get('scrollY', 0) or 0)
-        self.os.page_scroll(direction)
+        client_h = int(scroll_before.get('clientHeight', 800) or 800)
+        magnitude = max(4, min(12, max(1, client_h // 100)))
+        self.os.scroll_raw(self._scroll_amount(direction, magnitude=magnitude))
         await asyncio.sleep(0.2)
         scroll_after = await self._get_scroll_info()
         sy_after = int(scroll_after.get('scrollY', 0) or 0)
         if sy_after == sy_before:
-            self.os.scroll_raw(self._scroll_amount(direction, magnitude=20))
+            self.os.page_scroll(direction)
             await asyncio.sleep(0.2)
             scroll_after = await self._get_scroll_info()
             sy_after = int(scroll_after.get('scrollY', 0) or 0)
@@ -299,8 +327,20 @@ class VerifiedOrchestrator:
         Always clears the focused field first so existing values are replaced
         rather than appended. When ``target`` is set, success requires the
         renderer ground-truth value to equal the typed text exactly.
+        Native date inputs are filled via the control API because OS typing
+        into Chromium ``input[type=date]`` is unreliable.
         """
         expected = str(text)
+        if target and is_date_action(getattr(self, "workflow", {}) or {}, action, target):
+            print(f"   📅 Filling date control {target!r} with {expected!r}")
+            filled = await self._fill_element(target, expected)
+            self.os.press_key('tab')
+            await asyncio.sleep(0.15)
+            ts = datetime.now().isoformat()
+            gt = await self.get_screen_text()
+            await asyncio.sleep(0.5 / self.speed)
+            ok = filled and _ground_truth_has_value(gt, target, expected)
+            return ts, gt, ok
         if target and pre_type_ground_truth is not None and _field_has_existing_value(
             pre_type_ground_truth,
             target,
@@ -377,22 +417,38 @@ class VerifiedOrchestrator:
                     x = self.window_offset[0] + elem['centerX']
                     y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
             elif target and target not in elements:
-                # Element clipped out of viewport entirely — defocus, page-scroll, re-query
+                # Element clipped out of viewport entirely — DOM scrollIntoView, then hunt
                 scroll_info = await self._get_scroll_info()
                 print(f"   🔍 [{target}] not in elements (have {len(elements)}) "
                       f"scrollY={scroll_info.get('scrollY', '?')} scrollable={scroll_info.get('scrollable', '?')} "
                       f"scrollH={scroll_info.get('scrollHeight', '?')} clientH={scroll_info.get('clientHeight', '?')}")
+                if await self._scroll_into_view(target):
+                    await asyncio.sleep(0.15)
+                    state = await self.get_elements()
+                    elements = state.get('elements', {})
+                    if target in elements:
+                        elements = await self.ensure_element_visible(target, elements)
+                        if target in elements:
+                            elem = elements[target]
+                            x = self.window_offset[0] + elem['centerX']
+                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                            print(f"   📜 Found {target} via scroll-into-view")
+                direction = 'down'
                 for scroll_try in range(12):
+                    if x is not None:
+                        break
                     if not await self._defocus():
                         break
-                    sy_before, sy_after = await self._discovery_scroll('down')
-                    if sy_after < sy_before and sy_before != sy_after:
+                    sy_before, sy_after = await self._discovery_scroll(direction)
+                    if direction == 'down' and sy_after < sy_before and sy_before != sy_after:
                         self._scroll_down_sign *= -1
                         print(f"   🔄 Scroll direction inverted (natural scrolling detected)")
-                        sy_before, sy_after = await self._discovery_scroll('down')
+                        sy_before, sy_after = await self._discovery_scroll(direction)
+                    if sy_after == sy_before:
+                        direction = 'up' if direction == 'down' else 'down'
                     active = (await self._get_scroll_info()).get('activeElement', '?')
                     print(f"   🔍 scroll-to-find [{target}] try {scroll_try+1}/12: "
-                          f"scrollY {sy_before}→{sy_after} active={active}")
+                          f"scrollY {sy_before}→{sy_after} dir={direction} active={active}")
                     state = await self.get_elements()
                     elements = state.get('elements', {})
                     if target in elements:

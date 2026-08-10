@@ -109,6 +109,47 @@ def is_password_action(
     return False
 
 
+def is_date_action(
+    workflow: Mapping[str, Any],
+    action: Mapping[str, Any],
+    target: str | None = None,
+) -> bool:
+    """Return whether a typing action targets a native date control."""
+    declared_type = str(
+        action.get("element_type")
+        or action.get("input_type")
+        or action.get("target_type")
+        or ""
+    ).lower()
+    if declared_type in {"date", "date_picker"}:
+        return True
+
+    target_id = str(
+        target
+        or action.get("target_element_id")
+        or action.get("element_id")
+        or ""
+    )
+    action_screen_id = action.get("screen_id") or action.get("screen")
+    for screen in workflow.get("screens") or []:
+        if not isinstance(screen, Mapping):
+            continue
+        screen_id = screen.get("id") or screen.get("screen_id")
+        if action_screen_id and screen_id != action_screen_id:
+            continue
+        for element in screen.get("elements") or []:
+            if not isinstance(element, Mapping):
+                continue
+            element_id = str(element.get("id") or element.get("element_id") or "")
+            if element_id != target_id:
+                continue
+            element_type = str(
+                element.get("type") or element.get("element_type") or ""
+            ).lower()
+            return element_type in {"date", "date_picker"}
+    return False
+
+
 class HumanBehavior:
     """Plans reproducible mouse, keyboard, pause, and scroll behavior."""
 

@@ -473,6 +473,33 @@ function startControlServer() {{
       mainWindow.webContents.send('get-scroll-position', id);
       return;
     }}
+    if (req.method === 'POST' && url.pathname.startsWith('/scroll-into-view/')) {{
+      const elementId = decodeURIComponent(url.pathname.replace('/scroll-into-view/', ''));
+      const id = ++responseId;
+      const timeout = setTimeout(() => {{ pendingResponses.delete(id); res.end(JSON.stringify({{ ok: false, reason: 'timeout' }})); }}, 2000);
+      pendingResponses.set(id, {{ resolve: (d) => res.end(JSON.stringify(d)), timeout }});
+      mainWindow.webContents.send('scroll-into-view', id, elementId);
+      return;
+    }}
+    if (req.method === 'POST' && url.pathname.startsWith('/fill/')) {{
+      const elementId = decodeURIComponent(url.pathname.replace('/fill/', ''));
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      let value = '';
+      if (chunks.length) {{
+        try {{
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (body && body.value !== undefined && body.value !== null) value = String(body.value);
+        }} catch (_) {{
+          value = '';
+        }}
+      }}
+      const id = ++responseId;
+      const timeout = setTimeout(() => {{ pendingResponses.delete(id); res.end(JSON.stringify({{ ok: false, reason: 'timeout' }})); }}, 2000);
+      pendingResponses.set(id, {{ resolve: (d) => res.end(JSON.stringify(d)), timeout }});
+      mainWindow.webContents.send('fill-element', id, elementId, value);
+      return;
+    }}
     res.statusCode = 404;
     res.end(JSON.stringify({{ error: 'Not found' }}));
   }});
@@ -488,6 +515,14 @@ ipcMain.on('screen-text-response', (event, id, data) => {{
   if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
 }});
 ipcMain.on('scroll-position-response', (event, id, data) => {{
+  const p = pendingResponses.get(id);
+  if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
+}});
+ipcMain.on('scroll-into-view-response', (event, id, data) => {{
+  const p = pendingResponses.get(id);
+  if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
+}});
+ipcMain.on('fill-element-response', (event, id, data) => {{
   const p = pendingResponses.get(id);
   if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
 }});
@@ -1358,6 +1393,38 @@ ipcRenderer.on('get-scroll-position', (event, id) => {
       : null,
     scrollable: document.body.scrollHeight > document.documentElement.clientHeight,
   });
+});
+ipcRenderer.on('scroll-into-view', (event, id, elementId) => {
+  const expectedId = toText(elementId);
+  const el = Array.from(document.querySelectorAll('[data-element-id]'))
+    .find((candidate) => candidate.dataset.elementId === expectedId);
+  if (el) {
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }
+  ipcRenderer.send('scroll-into-view-response', id, {
+    ok: Boolean(el),
+    found: Boolean(el),
+    scrollY: window.scrollY,
+  });
+});
+ipcRenderer.on('fill-element', (event, id, elementId, value) => {
+  const expectedId = toText(elementId);
+  const el = Array.from(document.querySelectorAll('[data-element-id]'))
+    .find((candidate) => candidate.dataset.elementId === expectedId);
+  if (!el) {
+    ipcRenderer.send('fill-element-response', id, { ok: false, reason: 'missing' });
+    return;
+  }
+  const next = value === undefined || value === null ? '' : String(value);
+  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+    el.focus();
+    el.value = next;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    ipcRenderer.send('fill-element-response', id, { ok: true, value: el.value });
+    return;
+  }
+  ipcRenderer.send('fill-element-response', id, { ok: false, reason: 'unsupported' });
 });
 
 let lastWheelTimestamp = 0;

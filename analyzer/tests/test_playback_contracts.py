@@ -527,7 +527,7 @@ def test_navigation_target_helpers_prefer_target_then_next(
     )
 
 
-def test_discovery_scroll_uses_page_keys_then_raw_wheel_fallback(
+def test_discovery_scroll_uses_raw_wheel_then_page_key_fallback(
     bundled_orchestrator,
 ) -> None:
     class FakeOS:
@@ -542,9 +542,9 @@ def test_discovery_scroll_uses_page_keys_then_raw_wheel_fallback(
 
     scroll_readings = iter(
         [
-            {"scrollY": 10},
-            {"scrollY": 10},  # page key no-op
-            {"scrollY": 410},  # raw wheel moved
+            {"scrollY": 10, "clientHeight": 800},
+            {"scrollY": 10},  # raw wheel no-op
+            {"scrollY": 410},  # page key moved
         ]
     )
 
@@ -565,7 +565,31 @@ def test_discovery_scroll_uses_page_keys_then_raw_wheel_fallback(
     before, after = asyncio.run(player._discovery_scroll("down"))
 
     assert (before, after) == (10, 410)
-    assert player.os.events == [("page", "down"), ("raw", -20)]
+    assert player.os.events == [("raw", -8), ("page", "down")]
+
+
+def test_is_date_action_detects_date_picker(bundled_orchestrator) -> None:
+    workflow = {
+        "screens": [
+            {
+                "id": "s1",
+                "elements": [
+                    {"id": "input_02_16", "type": "date_picker"},
+                    {"id": "input_02_12", "type": "text_input"},
+                ],
+            }
+        ]
+    }
+    assert bundled_orchestrator.is_date_action(
+        workflow,
+        {"screen_id": "s1", "type": "type"},
+        "input_02_16",
+    )
+    assert not bundled_orchestrator.is_date_action(
+        workflow,
+        {"screen_id": "s1", "type": "type"},
+        "input_02_12",
+    )
 
 
 def test_simple_player_fails_navigation_click_when_screen_does_not_change(
