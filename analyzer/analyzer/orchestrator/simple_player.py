@@ -5,17 +5,26 @@ class SimplePlayer:
     def __init__(self, workflow: dict, app_url: str, speed: float = 1.0,
                  distractions: bool = False, distraction_freq: float = 0.2,
                  smart_distractions: bool = False, api_key: str = None,
-                 screenshots_dir: str = None):
+                 screenshots_dir: str = None, behavior_profile: str = None,
+                 behavior_seed=None, no_typos: bool = False):
         self.workflow = workflow
         self.app_url = app_url.rstrip('/')
-        self.speed = speed
-        self.os = OSController(speed)
+        self.behavior = HumanBehavior.from_workflow(
+            workflow,
+            profile=behavior_profile,
+            seed=behavior_seed,
+            speed=speed,
+            no_typos=no_typos,
+        )
+        self.speed = self.behavior.speed
+        self.os = OSController(self.speed, self.behavior)
         self.client = httpx.AsyncClient(timeout=10.0)
         self.window_offset = (0, 0)
         self.title_bar_height = 28  # Default, will be updated from app
         self.viewport_width = 1200   # Default, will be updated from app
         self.viewport_height = 800   # Default, will be updated from app
         self.control_panel_top = self.viewport_height  # Default: bottom of viewport
+        self.content_bounds = None
         self.screen_width, self.screen_height = pyautogui.size()
         self.session_log = []
         self.session_start = datetime.now().isoformat()
@@ -32,7 +41,8 @@ class SimplePlayer:
             vlm = VLMVerifier("gemini", api_key) if smart_distractions and api_key else None
             self.distractor = DistractionAgent(
                 self.os, frequency=distraction_freq,
-                smart=smart_distractions, vlm=vlm
+                smart=smart_distractions, vlm=vlm,
+                seed=derive_behavior_seed(self.behavior.seed, "distractions"),
             )
     
     async def connect(self, max_retries: int = 10, delay: float = 1.0):
@@ -66,6 +76,30 @@ class SimplePlayer:
             if elem.get('visible', True)
         ]
 
+    async def _before_action(self, action: dict):
+        delay = self.behavior.before_action_delay(action)
+        if delay:
+            await asyncio.sleep(delay)
+
+    async def _move_for_action(
+        self,
+        x: int,
+        y: int,
+        action: dict,
+        *,
+        before_click: bool = False,
+    ):
+        self.os.move_to(
+            x,
+            y,
+            0.3,
+            mouse_speed=action.get('mouse_speed'),
+        )
+        if before_click:
+            hover_delay = self.behavior.hover_delay()
+            if hover_delay:
+                await asyncio.sleep(hover_delay)
+
     async def focus_window(self):
         await self.client.post(f"{self.app_url}/focus-window")
         await asyncio.sleep(0.3)
@@ -80,6 +114,7 @@ class SimplePlayer:
             self.viewport_width = data['window'].get('innerWidth', self.viewport_width)
             self.viewport_height = data['window'].get('innerHeight', self.viewport_height)
             self.control_panel_top = data['window'].get('controlPanelTop', self.viewport_height)
+            self.content_bounds = data['window'].get('contentBounds')
             self.os.set_bounds(
                 self.window_offset, self.title_bar_height,
                 self.viewport_width, self.viewport_height,
@@ -101,16 +136,21 @@ class SimplePlayer:
             return {}
 
     async def _defocus(self):
-        """Click the left margin of the viewport to defocus any active form element.
-
-        The left margin (5px from edge) is always on <main>'s padding, never on a
-        form input, and works regardless of scroll position (unlike the header
-        which may be scrolled off-screen).
-        """
-        margin_x = self.window_offset[0] + 5
-        margin_y = self.window_offset[1] + self.title_bar_height + self.control_panel_top // 2
-        self.os.click(margin_x, margin_y)
+        """Defocus at a renderer-reported point inside the content pane."""
+        anchor = _content_scroll_anchor(
+            self.window_offset,
+            self.title_bar_height,
+            self.viewport_width,
+            self.control_panel_top,
+            self.content_bounds,
+        )
+        if anchor is None:
+            print("   ⚠️  Cannot scroll: live content-pane bounds are unavailable")
+            return False
+        anchor_x, anchor_y = anchor
+        self.os.click(anchor_x, anchor_y)
         await asyncio.sleep(0.1)
+        return True
 
     def _scroll_amount(self, direction: str, magnitude: int = 3) -> int:
         """Return the pyautogui.scroll() argument for the given direction."""
@@ -134,11 +174,12 @@ class SimplePlayer:
             cy = elem['centerY']
             if 0 <= cy <= safe_bottom:
                 return elements
-            await self._defocus()
+            if not await self._defocus():
+                return elements
             direction = 'down' if cy > safe_bottom else 'up'
             scroll_before = await self._get_scroll_info()
             sy_before = scroll_before.get('scrollY', 0)
-            pyautogui.scroll(self._scroll_amount(direction))
+            self.os.scroll(self._scroll_amount(direction))
             await asyncio.sleep(0.2)
             scroll_after = await self._get_scroll_info()
             sy_after = scroll_after.get('scrollY', 0)
@@ -147,7 +188,7 @@ class SimplePlayer:
             if went_wrong and sy_before != sy_after:
                 self._scroll_down_sign *= -1
                 print(f"   🔄 Scroll direction inverted (natural scrolling detected)")
-                pyautogui.scroll(self._scroll_amount(direction))
+                self.os.scroll(self._scroll_amount(direction))
                 await asyncio.sleep(0.2)
                 scroll_after = await self._get_scroll_info()
                 sy_after = scroll_after.get('scrollY', 0)
@@ -190,19 +231,45 @@ class SimplePlayer:
         gt = await self.get_screen_text()
         return ts, gt
 
-    async def _type_and_capture(self, text: str) -> tuple[str, dict]:
+    async def _type_and_capture(
+        self,
+        text: str,
+        action: dict,
+        *,
+        password: bool = False,
+    ) -> tuple[str, dict]:
         """Type text and capture (timestamp, ground_truth) after typing completes.
 
         Captures post-type screen state so GT matches what the frame recorder
         sees (keyboard frames are captured during/after keystrokes).
         """
-        self.os.type_text(str(text))
+        self.os.type_text(
+            str(text),
+            typing_speed=action.get('typing_speed'),
+            password=password,
+        )
         self.os.press_key('tab')
         await asyncio.sleep(0.15)
         ts = datetime.now().isoformat()
         gt = await self.get_screen_text()
         await asyncio.sleep(0.5 / self.speed)
         return ts, gt
+
+    async def _select_and_capture(
+        self,
+        target: str,
+        expected_value: str,
+        option_index: int,
+    ) -> tuple[str, dict, bool]:
+        """Select by native option index and confirm the renderer's exact value."""
+        self.os.click()
+        await asyncio.sleep(0.1)
+        self.os.select_option(option_index)
+        self.os.press_key('tab')
+        await asyncio.sleep(0.15)
+        ts = datetime.now().isoformat()
+        gt = await self.get_screen_text()
+        return ts, gt, _ground_truth_has_value(gt, target, expected_value)
 
     def _save_session_log(self) -> Optional[str]:
         """Write session log to JSON alongside screenshots. Returns path or None."""
@@ -283,6 +350,7 @@ class SimplePlayer:
                 for action in screen_actions:
                     # Check for pause (cross-platform)
                     await check_pause()
+                    await self._before_action(action)
                     
                     action_type = (action.get('type') or '').lower()
                     target = action.get('target_element_id') or action.get('element_id')
@@ -303,16 +371,17 @@ class SimplePlayer:
                               f"scrollY={scroll_info.get('scrollY', '?')} scrollable={scroll_info.get('scrollable', '?')} "
                               f"scrollH={scroll_info.get('scrollHeight', '?')} clientH={scroll_info.get('clientHeight', '?')}")
                         for scroll_try in range(5):
-                            await self._defocus()
+                            if not await self._defocus():
+                                break
                             sy_before = (await self._get_scroll_info()).get('scrollY', 0)
-                            pyautogui.scroll(self._scroll_amount('down'))
+                            self.os.scroll(self._scroll_amount('down'))
                             await asyncio.sleep(0.2)
                             scroll_after = await self._get_scroll_info()
                             sy_after = scroll_after.get('scrollY', 0)
                             if sy_after < sy_before and sy_before != sy_after:
                                 self._scroll_down_sign *= -1
                                 print(f"   🔄 Scroll direction inverted (natural scrolling detected)")
-                                pyautogui.scroll(self._scroll_amount('down'))
+                                self.os.scroll(self._scroll_amount('down'))
                                 await asyncio.sleep(0.2)
                                 sy_after = (await self._get_scroll_info()).get('scrollY', 0)
                             active = scroll_after.get('activeElement', '?')
@@ -365,7 +434,13 @@ class SimplePlayer:
                     # Handle wait (auto-success)
                     if action_type == 'wait':
                         duration_ms = action.get('duration') or 1000
-                        await asyncio.sleep(duration_ms / 1000.0)
+                        wait_seconds = duration_ms / 1000.0
+                        if self.behavior.enabled:
+                            # Declared waits keep their full duration (speed-scaled
+                            # only). Do not apply the short humanization cap used
+                            # for micro-pauses between actions.
+                            wait_seconds = self.behavior.scale_delay(wait_seconds)
+                        await asyncio.sleep(wait_seconds)
                         print(f"   ⏳ Waiting {duration_ms}ms")
                         action_timestamp = datetime.now().isoformat()
                         ground_truth_text = await self.get_screen_text()
@@ -383,23 +458,85 @@ class SimplePlayer:
                         else:
                             print(f"   ⚠️  Navigate with no target_screen_id")
                             action_success = False
+                    # Handle explicit wheel actions without requiring coordinates
+                    elif action_type == 'scroll':
+                        if not await self._defocus():
+                            action_success = False
+                        else:
+                            ticks = self.behavior.normalize_scroll_amount(action)
+                            print(f"   📜 Scrolling {ticks:+d} wheel tick(s)")
+                            self.os.scroll(ticks)
+                            await asyncio.sleep(
+                                self.behavior.bounded_delay(0.15, 0.3)
+                            )
+                        action_timestamp = datetime.now().isoformat()
+                        ground_truth_text = await self.get_screen_text()
+                    elif action_type == 'select':
+                        value, option_index, select_error = _select_action_details(
+                            self.workflow,
+                            action,
+                            target or "",
+                        )
+                        if select_error:
+                            print(f"   ⚠️  Cannot select: {select_error}")
+                            action_success = False
+                            action_timestamp = datetime.now().isoformat()
+                            ground_truth_text = await self.get_screen_text()
+                        elif x is None or y is None:
+                            print(f"   ⚠️  Cannot select: target '{target}' not found")
+                            action_success = False
+                            action_timestamp = datetime.now().isoformat()
+                            ground_truth_text = await self.get_screen_text()
+                        else:
+                            print(f"   ▾ Selecting {value!r} at ({x},{y})")
+                            await self._move_for_action(
+                                x,
+                                y,
+                                action,
+                                before_click=True,
+                            )
+                            action_timestamp, ground_truth_text, action_success = (
+                                await self._select_and_capture(
+                                    target or "",
+                                    value,
+                                    option_index,
+                                )
+                            )
+                            if action_success:
+                                print(f"   ✅ Selected {value!r}")
+                            else:
+                                print(
+                                    f"   ⚠️  Select ground truth did not equal {value!r}"
+                                )
                     # Handle type actions — emit click event + type event when focus click present
                     elif action_type in ('type', 'input', 'text_input'):
                         text = action.get('value') or action.get('text', 'test')
+                        password = is_password_action(self.workflow, action, target)
                         action_events = []
                         if x is not None and y is not None:
-                            self.os.move_to(x, y, 0.3)
+                            await self._move_for_action(
+                                x,
+                                y,
+                                action,
+                                before_click=True,
+                            )
                             click_ts, click_gt = await self._click_and_capture()
-                            print(f"   ⌨️  Typing at ({x},{y}): {text}")
+                            display_text = "<password>" if password else text
+                            print(f"   ⌨️  Typing at ({x},{y}): {display_text}")
                             action_events.append({"timestamp": click_ts, "ground_truth_text": click_gt, "action_type": "CLICK", "target": target or "input"})
                         else:
-                            print(f"   ⚠️  Cannot type '{text}': target '{target}' not found")
+                            display_text = "<password>" if password else text
+                            print(f"   ⚠️  Cannot type '{display_text}': target '{target}' not found")
                             action_success = False
                             action_timestamp = datetime.now().isoformat()
                             ground_truth_text = await self.get_screen_text()
                             action_events = None
                             continue
-                        type_ts, type_gt = await self._type_and_capture(text)
+                        type_ts, type_gt = await self._type_and_capture(
+                            text,
+                            action,
+                            password=password,
+                        )
                         action_events.append({"timestamp": type_ts, "ground_truth_text": type_gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text})
                         
                         if self.distractor and self.distractor.should_distract():
@@ -408,7 +545,7 @@ class SimplePlayer:
                     
                     elif action_type == 'hover' and x is not None and y is not None:
                         print(f"   👆 Hover at ({x},{y})")
-                        self.os.move_to(x, y, 0.3)
+                        await self._move_for_action(x, y, action)
                         await asyncio.sleep(0.5 / self.speed)
                         action_timestamp = datetime.now().isoformat()
                         ground_truth_text = await self.get_screen_text()
@@ -416,11 +553,16 @@ class SimplePlayer:
                     elif action_type == 'drag' and x is not None and y is not None:
                         value = action.get('value') or '75'
                         print(f"   ↔️  Drag at ({x},{y}) to value {value}")
-                        self.os.move_to(x, y, 0.3)
+                        await self._move_for_action(x, y, action)
                         await asyncio.sleep(0.1)
                         drag_offset = int(float(value)) - 50
                         self.os.mouse_down()
-                        self.os.move_to(x + drag_offset, y, 0.3)
+                        self.os.move_to(
+                            x + drag_offset,
+                            y,
+                            0.3,
+                            mouse_speed=action.get('mouse_speed'),
+                        )
                         self.os.mouse_up()
                         await asyncio.sleep(0.2)
                         action_timestamp = datetime.now().isoformat()
@@ -429,7 +571,12 @@ class SimplePlayer:
                     elif x is not None and y is not None:
                         if action_type in ('click', 'button_click'):
                             print(f"   🖱️  Click at ({x},{y})")
-                            self.os.move_to(x, y, 0.3)
+                            await self._move_for_action(
+                                x,
+                                y,
+                                action,
+                                before_click=True,
+                            )
                             action_timestamp, ground_truth_text = await self._click_and_capture()
                         
                         await asyncio.sleep(0.3 / self.speed)
@@ -477,19 +624,28 @@ class SimplePlayer:
                         }
                         if target and target in elements:
                             action_entry.update(self._normalize_bbox(elements[target]))
+                        if action_type == 'select':
+                            action_entry["value"] = action.get("value")
                         action_entry["elements"] = self._visible_elements_list(elements)
                         self.session_log.append(action_entry)
                 
                 if not screen_actions:
                     for elem_id, elem in elements.items():
                         if 'btn' in elem_id or 'button' in elem_id:
+                            fallback_action = {'type': 'click', 'element_id': elem_id}
+                            await self._before_action(fallback_action)
                             # Scroll element into view with mouse wheel
                             elements = await self.ensure_element_visible(elem_id, elements)
                             if elem_id in elements:
                                 elem = elements[elem_id]
                             x = self.window_offset[0] + elem['centerX']
                             y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
-                            self.os.move_to(x, y, 0.3)
+                            await self._move_for_action(
+                                x,
+                                y,
+                                fallback_action,
+                                before_click=True,
+                            )
                             click_ts, ground_truth_text = await self._click_and_capture()
                             fallback_entry = {
                                 "timestamp": click_ts,

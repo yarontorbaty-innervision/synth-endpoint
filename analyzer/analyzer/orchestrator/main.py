@@ -22,8 +22,13 @@ async def run(args):
     with open(args.workflow) as f:
         workflow = json.load(f)
 
+    behavior_profile = resolve_behavior_profile(workflow, args.behavior_profile)
+    behavior_seed = resolve_behavior_seed(workflow, args.behavior_seed)
     print(f"\n📋 {workflow.get('name', 'Workflow')}")
     print(f"   Screens: {len(workflow.get('screens', []))}")
+    print(f"   Human behavior: {behavior_profile} (seed {behavior_seed})")
+    if args.no_typos:
+        print("   Typo simulation: disabled")
 
     # Resolve output directory: --output takes priority, then --screenshots, then temp
     if args.output:
@@ -47,13 +52,19 @@ async def run(args):
             player = VerifiedOrchestrator(
                 workflow, args.app_url, args.speed,
                 args.provider, args.api_key, args.retries, screenshots_dir,
-                args.distractions, args.distraction_freq, args.smart_distractions
+                args.distractions, args.distraction_freq, args.smart_distractions,
+                behavior_profile=behavior_profile,
+                behavior_seed=behavior_seed,
+                no_typos=args.no_typos,
             )
         else:
             player = SimplePlayer(
                 workflow, args.app_url, args.speed,
                 args.distractions, args.distraction_freq, args.smart_distractions, args.api_key,
-                screenshots_dir
+                screenshots_dir,
+                behavior_profile=behavior_profile,
+                behavior_seed=behavior_seed,
+                no_typos=args.no_typos,
             )
 
         print("\n🔌 Connecting...")
@@ -93,7 +104,7 @@ async def run(args):
     return True
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description='Synth Orchestrator with VLM Verification & Distractions')
     parser.add_argument('--workflow', '-w', required=True, help='Workflow JSON file')
     parser.add_argument('--app-url', '-u', default='http://localhost:9876')
@@ -113,9 +124,30 @@ def main():
     parser.add_argument('--distractions', '-d', action='store_true', help='Enable random distractions')
     parser.add_argument('--distraction-freq', '-f', type=float, default=0.2, help='Distraction frequency 0.0-1.0')
     parser.add_argument('--smart-distractions', action='store_true', help='Use LLM for context-aware distractions')
+    # Human input behavior
+    parser.add_argument(
+        '--behavior-profile',
+        choices=BEHAVIOR_PROFILES,
+        default=None,
+        help='Human input profile (default: infer normal when workflow enables humanization)',
+    )
+    parser.add_argument(
+        '--behavior-seed',
+        default=None,
+        help='Seed override (default: catalog variation_seed or workflow id)',
+    )
+    parser.add_argument(
+        '--no-typos',
+        action='store_true',
+        help='Disable corrected typo simulation in normal/careful profiles',
+    )
     # Cross-platform pause support
     parser.add_argument('--pause-flag', default=None, help='Path to pause flag file (for Windows pause/resume)')
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
 
     # Setup cross-platform pause if flag path provided
     if args.pause_flag:

@@ -68,6 +68,10 @@
 | `icon` | Icon display | |
 | `table` | Data table | |
 
+### Layout Hints
+
+No additional layout fields are required. The app generator treats `menu_item` as a sidebar hint and renders `link` and `tab` as content navigation controls; all other elements remain in the content pane. A screen ID or name containing login, sign-in, sign-on, or authentication selects the minimal shell. Element `bounds` remain automation/source metadata and do not absolutely position controls in the responsive shell.
+
 ## Action Definition
 
 ```json
@@ -95,6 +99,20 @@
 | `hover` | Mouse hover | `element_id` or `x, y` |
 | `drag` | Drag operation | source + target coords |
 
+### Playback Timing Hints
+
+| Field | Meaning |
+|-------|---------|
+| `delay_before` | Delay before a humanized action. Values greater than 10 are milliseconds; values up to 10 are seconds. Runtime normalization and speed scaling cap the combined pre-action delay at 3.5 seconds. |
+| `typing_speed` | Typing rate for `type` actions. Values above 20 are treated as words per minute (catalog values are 35–65 WPM), converted to characters per second, and clamped to a profile-specific human range. |
+| `mouse_speed` | Relative pointer speed multiplier for mouse actions, clamped to `0.5`–`2.0`. |
+| `value` / `amount` / `delta` | Scroll magnitude. Pixel-like values are converted to at most eight pyautogui wheel ticks per action. |
+| `direction` | Optional `up` or `down` override for a scroll action. |
+
+`settings.humanize_behavior: true` opts the workflow into the `normal` profile when no CLI profile is provided. Runtime profile overrides are `off`, `normal`, `careful`, and `deterministic`. `catalog.variation_seed` seeds human behavior when no `--behavior-seed` is present; a stable workflow-ID seed is the final fallback. Password elements (`password` or `password_input`) never receive typo simulation.
+
+A `select` action value must exactly match one option on the target control from the same `screen_id`; playback rejects missing or cross-screen matches and confirms the resulting renderer ground truth. Optional catalog enrichment limits values for `type`, `input`, and `text_input` actions to printable ASCII because the current cross-platform OS keyboard backend does not guarantee arbitrary Unicode entry.
+
 ### Coordinate Resolution Priority
 
 1. `element_id` → lookup in `/elements` API response
@@ -120,3 +138,11 @@ Screens with `is_error_screen: true` represent application errors:
 ```
 
 Error screens are triggered ~15-20% of the time after submit/save actions.
+
+## Variation Catalog Guarantees
+
+The variation catalog adds a `catalog` metadata object with explicit provenance (`content_origin: generated`, `customer_input_pii_sourced: false`, and `real_entity_non_collision_guaranteed: false`), the deterministic variation seed/index, source-template hash, and business profile. Common generated names can coincide with real entities. The legacy `fake_data_only: true` field is deprecated and means only that content was generated without sourcing customer or input PII; it does not guarantee globally fictional identity. Workflows set `settings.humanize_behavior: true`, so playback infers the normal profile and uses `catalog.variation_seed` unless the caller overrides either value. Optional generation-time realism enrichment is reported in the catalog manifest rather than as runtime workflow configuration.
+
+Enrichment may replace only top-level visible names/descriptions/application names, screen names/descriptions, element labels/text/placeholders/string values/options, and string action values. It preserves every ID, screen/element/action topology, bounds, wait duration, action type, target, and transition. Select current values and `select` action values are linked to their option replacement, typed action values are printable ASCII, and the final workflow must pass `validate_workflow_integrity`.
+
+Generated catalogs may therefore be replayed without a model client or credential. See [Catalog Realism Enrichment](catalog-enrichment.md).

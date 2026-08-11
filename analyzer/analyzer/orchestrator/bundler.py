@@ -14,6 +14,7 @@ MODULE_ORDER = [
     "pause.py",
     "helpers.py",
     "recovery.py",
+    "human_behavior.py",
     "os_controller.py",
     "vlm_verifier.py",
     "distraction_agent.py",
@@ -28,6 +29,8 @@ _IMPORT_RE = re.compile(r"^(?:import |from (?!\.))")
 def bundle(output: Path) -> None:
     """Concatenate all orchestrator modules into *output*."""
     src_dir = Path(__file__).parent
+    future_imports: list[str] = []
+    future_import_set: set[str] = set()
     seen_imports: list[str] = []
     seen_import_set: set[str] = set()
     bodies: list[str] = []
@@ -38,7 +41,11 @@ def bundle(output: Path) -> None:
         for line in lines:
             if line.startswith("#!"):
                 continue
-            if _IMPORT_RE.match(line):
+            if line.startswith("from __future__ import "):
+                if line not in future_import_set:
+                    future_import_set.add(line)
+                    future_imports.append(line)
+            elif _IMPORT_RE.match(line):
                 if line not in seen_import_set:
                     seen_import_set.add(line)
                     seen_imports.append(line)
@@ -46,9 +53,25 @@ def bundle(output: Path) -> None:
                 body_lines.append(line)
         bodies.append("\n".join(body_lines))
 
-    header = '#!/usr/bin/env python3\n"""\nSynth Endpoint Orchestrator - Self-healing workflow playback\nFeatures: VLM verification, intelligent recovery, audit reports\nCross-platform: macOS and Windows\n\nRequirements: pip install pyautogui pynput httpx pillow\n"""\n\n'
+    header = (
+        '#!/usr/bin/env python3\n"""\n'
+        "Synth Endpoint Orchestrator - Self-healing workflow playback\n"
+        "Features: VLM verification, intelligent recovery, audit reports\n"
+        "Cross-platform: macOS and Windows\n\n"
+        "Requirements: pip install pyautogui pynput httpx pillow\n"
+        '"""\n\n'
+    )
+    future_block = "\n".join(future_imports)
     imports_block = "\n".join(seen_imports) + "\n"
-    combined = header + imports_block + "\n" + "\n\n".join(bodies) + "\n"
+    combined = (
+        header
+        + future_block
+        + ("\n\n" if future_block else "")
+        + imports_block
+        + "\n"
+        + "\n\n".join(bodies)
+        + "\n"
+    )
     output.write_text(combined, encoding="utf-8")
 
 

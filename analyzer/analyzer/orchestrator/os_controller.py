@@ -2,8 +2,9 @@
 # OS Controller
 # =============================================================================
 class OSController:
-    def __init__(self, speed: float = 1.0):
-        self.speed = speed
+    def __init__(self, speed: float = 1.0, behavior: 'HumanBehavior' = None):
+        self.behavior = behavior or HumanBehavior("off", speed=speed)
+        self.speed = self.behavior.speed
         self.keyboard = KeyboardController()
         pyautogui.FAILSAFE = False  # Disable fail-safe for headless/RDP environments
         pyautogui.PAUSE = 0.05
@@ -74,25 +75,96 @@ class OSController:
             return 'outside_window'
         return 'ok'
     
-    def move_to(self, x: int, y: int, duration: float = 0.5):
+    @staticmethod
+    def _without_global_pause(callable_obj, *args, **kwargs):
+        """Call a pyautogui function without its implicit global pause."""
+        try:
+            return callable_obj(*args, _pause=False, **kwargs)
+        except TypeError:
+            return callable_obj(*args, **kwargs)
+
+    def move_to(self, x: int, y: int, duration: float = 0.5, mouse_speed=None):
         x, y = self._clamp(x, y)
-        pyautogui.moveTo(x, y, duration=duration / self.speed)
+        if not self.behavior.enabled:
+            pyautogui.moveTo(x, y, duration=duration / self.speed)
+            return
+
+        start = pyautogui.position()
+        for path_x, path_y, step_duration in self.behavior.mouse_path(
+            (int(start[0]), int(start[1])),
+            (x, y),
+            duration=duration,
+            mouse_speed=mouse_speed,
+        ):
+            path_x, path_y = self._clamp(path_x, path_y)
+            self._without_global_pause(
+                pyautogui.moveTo,
+                path_x,
+                path_y,
+                duration=step_duration,
+            )
     
     def click(self, x: int = None, y: int = None):
-        if x and y:
+        if x is not None and y is not None:
             x, y = self._clamp(x, y)
             pyautogui.click(x, y)
         else:
             pyautogui.click()
     
-    def type_text(self, text: str, interval: float = 0.05):
-        pyautogui.typewrite(text, interval=interval / self.speed)
+    def type_text(
+        self,
+        text: str,
+        interval: float = 0.05,
+        typing_speed=None,
+        password: bool = False,
+    ):
+        if not self.behavior.enabled:
+            pyautogui.typewrite(text, interval=interval / self.speed)
+            return
+
+        writer = getattr(pyautogui, "write", pyautogui.typewrite)
+
+        def write(value: str):
+            self._without_global_pause(writer, value)
+
+        self.behavior.type_text(
+            text,
+            typing_speed=typing_speed,
+            password=password,
+            write=write,
+            backspace=lambda: self.press_key("backspace"),
+        )
     
     def press_key(self, key: str):
-        key_map = {'tab': Key.tab, 'enter': Key.enter, 'escape': Key.esc}
+        key_map = {
+            'tab': Key.tab,
+            'enter': Key.enter,
+            'escape': Key.esc,
+            'backspace': Key.backspace,
+            'home': Key.home,
+            'down': Key.down,
+            'up': Key.up,
+        }
         k = key_map.get(key.lower(), key)
         self.keyboard.press(k)
         self.keyboard.release(k)
+
+    def select_option(self, option_index: int, has_placeholder: bool = True):
+        """Choose a native select option by index without typing its label."""
+        self.press_key('home')
+        steps = max(0, int(option_index)) + (1 if has_placeholder else 0)
+        for _ in range(steps):
+            self.press_key('down')
+        self.press_key('enter')
+
+    def scroll(self, ticks: int):
+        for amount, pause in self.behavior.scroll_plan(ticks):
+            if self.behavior.enabled:
+                self._without_global_pause(pyautogui.scroll, amount)
+            else:
+                pyautogui.scroll(amount)
+            if pause:
+                self.behavior.sleep_fn(pause)
 
     def mouse_down(self, x: int = None, y: int = None):
         if x is not None and y is not None:

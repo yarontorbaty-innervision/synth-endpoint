@@ -1,6 +1,9 @@
 # =============================================================================
 # Distraction Agent
 # =============================================================================
+import random
+
+
 class DistractionAgent:
     """Generates realistic workplace distractions to simulate real user behavior."""
     
@@ -33,12 +36,14 @@ class DistractionAgent:
         ],
     }
     
-    def __init__(self, os_ctrl: 'OSController', frequency: float = 0.2, 
-                 smart: bool = False, vlm: 'VLMVerifier' = None):
+    def __init__(self, os_ctrl: 'OSController', frequency: float = 0.2,
+                 smart: bool = False, vlm: 'VLMVerifier' = None,
+                 seed=None, rng=None):
         self.os = os_ctrl
         self.frequency = frequency  # Probability of distraction after each action
         self.smart = smart  # Use LLM for context-aware distractions
         self.vlm = vlm
+        self.rng = rng or random.Random(seed)
         self.distractions_performed = []
         self.workflow_context = ""
         self.generated_distractions = []
@@ -57,13 +62,10 @@ class DistractionAgent:
     
     def should_distract(self) -> bool:
         """Randomly decide if we should perform a distraction."""
-        import random
-        return random.random() < self.frequency
+        return self.rng.random() < self.frequency
     
     def get_next_distraction(self) -> dict:
         """Get next distraction (smart or random template)."""
-        import random
-        
         if self.smart and self.generated_distractions:
             # Use LLM-generated distractions
             if self.distraction_index < len(self.generated_distractions):
@@ -72,8 +74,8 @@ class DistractionAgent:
                 return d
         
         # Fall back to random template
-        dist_type = random.choice(list(self.TEMPLATES.keys()))
-        template = random.choice(self.TEMPLATES[dist_type])
+        dist_type = self.rng.choice(list(self.TEMPLATES.keys()))
+        template = self.rng.choice(self.TEMPLATES[dist_type])
         return {"type": dist_type, **template}
     
     async def perform_distraction(self, distraction: dict = None) -> bool:
@@ -144,8 +146,7 @@ class DistractionAgent:
         pdfs = glob.glob(os.path.expanduser("~/Downloads/*.pdf")) + \
                glob.glob(os.path.expanduser("~/Documents/*.pdf"))
         if pdfs:
-            import random
-            pdf = random.choice(pdfs)
+            pdf = self.rng.choice(pdfs)
             
             if IS_WIN:
                 os.startfile(pdf)
@@ -193,7 +194,6 @@ class DistractionAgent:
     async def _use_calculator(self, d: dict):
         duration = d.get("duration", 5)
         import subprocess
-        import random
         
         if IS_WIN:
             subprocess.Popen(["calc.exe"])
@@ -205,12 +205,12 @@ class DistractionAgent:
         await asyncio.sleep(1)
         
         # Type some numbers
-        nums = [str(random.randint(1, 999)) for _ in range(3)]
+        nums = [str(self.rng.randint(1, 999)) for _ in range(3)]
         ops = ["+", "-", "*"]
         for i, num in enumerate(nums):
             pyautogui.typewrite(num)
             if i < len(nums) - 1:
-                pyautogui.press(random.choice(ops))
+                pyautogui.press(self.rng.choice(ops))
         pyautogui.press("enter")
         
         await asyncio.sleep(duration)

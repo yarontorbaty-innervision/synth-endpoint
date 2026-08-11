@@ -180,7 +180,10 @@ def validate(workflow: Path):
     "--model", "-m",
     type=str,
     default=None,
-    help="Model name (default: llava:13b for ollama, gpt-4o for openai, gemini-2.0-flash for gemini)"
+    help=(
+        "Model name (default: llava:13b for ollama, gpt-4o for openai, "
+        "gemini-3.5-flash-lite for gemini)"
+    )
 )
 @click.option(
     "--api-key", "-k",
@@ -277,7 +280,7 @@ def analyze_vlm(
         if not api_key:
             click.echo("❌ Gemini API key required. Set --api-key or GEMINI_API_KEY env var", err=True)
             raise SystemExit(1)
-        model = model or "gemini-2.0-flash"
+        model = model or "gemini-3.5-flash-lite"
         click.echo(f"   Using Gemini: {model}")
         vlm_config = VLMConfig.gemini(api_key, model)
     
@@ -735,7 +738,7 @@ def extend_video(
         if not api_key:
             click.echo("❌ Gemini API key required", err=True)
             raise SystemExit(1)
-        model = model or "gemini-2.0-flash"
+        model = model or "gemini-3.5-flash-lite"
         config = VLMConfig.gemini(api_key, model)
     
     # Extract and analyze

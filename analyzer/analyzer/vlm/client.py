@@ -47,7 +47,7 @@ class VLMConfig:
         return cls(provider=VLMProvider.OPENAI, model=model, api_key=api_key)
     
     @classmethod
-    def gemini(cls, api_key: str, model: str = "gemini-2.0-flash") -> VLMConfig:
+    def gemini(cls, api_key: str, model: str = "gemini-3.5-flash-lite") -> VLMConfig:
         """Create config for Google Gemini."""
         return cls(provider=VLMProvider.GEMINI, model=model, api_key=api_key)
 

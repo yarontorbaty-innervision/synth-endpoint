@@ -14,6 +14,7 @@
 | `mappers/` | `workflow_mapper.py` | Detections → workflow JSON |
 | `models/` | `workflow.py`, `frame.py`, `detection.py` | Pydantic data models |
 | `playback/` | `os_controller.py`, `workflow_player.py`, `coordinated_player.py`, `verified_orchestrator.py` | OS-level automation |
+| Catalog | `variation_catalog.py`, `catalog_enrichment.py` | Seeded variations and optional offline realism enrichment |
 
 ## VLM Integration (`vlm/`)
 
@@ -21,7 +22,7 @@
 
 | Provider | Models | Use Case |
 |----------|--------|----------|
-| **Gemini** | `gemini-2.0-flash`, `gemini-1.5-pro` | Recommended for production |
+| **Gemini** | `gemini-3.5-flash-lite`, `gemini-3.5-flash` | Supported Gemini defaults |
 | **OpenAI** | `gpt-4o`, `gpt-4-vision` | Alternative cloud provider |
 | **Ollama** | `moondream`, `llava`, `bakllava` | Local/offline usage |
 
@@ -97,6 +98,12 @@ Nathan implemented comprehensive session logging that captures:
 - Screen-entry screenshots with bbox overlays
 
 Log output: `session_log.json` in the output directory.
+
+## Offline Catalog Enrichment
+
+Variation catalogs are deterministic and local by default. `generate-variation-catalog.py --enrich` optionally invokes the structured-output Gemini client while the catalog is being built. The pass is bounded by slots, requests, per-request cost, and catalog USD; it uses a content-addressed disk cache and writes token/cost accounting to `enrichment-usage.jsonl`.
+
+Only visible workflow, screen, element, option, and action-value strings may change. IDs, topology, bounds, waits, transitions, and action targets are immutable, and the completed copy must pass `validate_workflow_integrity`. Cache/model failures use a deterministic local fallback. Playback imports neither the client nor its credential and makes no enrichment calls. See [Catalog Realism Enrichment](catalog-enrichment.md).
 
 ## Environment Variables
 
