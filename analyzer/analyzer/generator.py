@@ -82,7 +82,7 @@ def _is_login_screen(screen: dict[str, Any]) -> bool:
 
 
 
-def find_npm() -> str | None:
+def find_npm() -> str:
     """Find npm executable - prefer bundled Node.js version."""
     import platform
     is_win = platform.system() == 'Windows'
@@ -174,7 +174,7 @@ def generate_electron_app(
     return output_dir
 
 
-def find_pyinstaller() -> str | None:
+def find_pyinstaller() -> str:
     """Find pyinstaller executable - prefer bundled Python's version."""
     import platform
     is_win = platform.system() == 'Windows'
@@ -335,13 +335,19 @@ class PythonAppGenerator:
 
         (self.output_dir / "package.json").write_text(json.dumps(pkg, indent=2), encoding='utf-8')
 
+    def _product_display_name(self) -> str:
+        """Visible product title: prefer source_application over workflow catalog name."""
+        return (
+            _as_text(self.workflow.get("source_application"), "")
+            or _as_text(self.workflow.get("name"), "App")
+            or "App"
+        )
+
     def _write_main_js(self) -> None:
         start_screen = self.workflow.get("start_screen_id") or \
                        (_screen_id(self.workflow["screens"][0]) if self.workflow.get("screens") else "screen_1")
         start_screen_js = _javascript_literal(_as_text(start_screen))
-        window_title_js = _javascript_literal(
-            _as_text(self.workflow.get("name"), "App") or "App"
-        )
+        window_title_js = _javascript_literal(self._product_display_name())
 
         code = f'''const {{ app, BrowserWindow, ipcMain }} = require('electron');
 const {{ spawn }} = require('child_process');
@@ -383,12 +389,18 @@ const autoRunOptions = {{
   distractionFreq: parseFloat(getArgValue('--distraction-freq') || '0.2'),
   cleanup: !hasArg('--no-cleanup'),
   loop: hasArg('--loop'),
-  verifySampleRate: parseFloat(getArgValue('--verify-sample-rate') || '1.0'),
+  verifySampleRate: parseFloat(getArgValue('--verify-sample-rate') || '0.10'),
   geminiModel: getArgValue('--gemini-model') || 'gemini-3.5-flash-lite',
   behaviorProfile,
   behaviorSeed: getArgValue('--behavior-seed'),
   noTypos: hasArg('--no-typos'),
 }};
+let autoRunExitStarted = false;
+function exitAutoRun(code) {{
+  if (!autoRun || autoRunExitStarted) return;
+  autoRunExitStarted = true;
+  app.exit(Number.isInteger(code) ? code : 1);
+}}
 console.log('[Args]', process.argv.join(' '));
 console.log('[auto-run]', autoRun, '[options]', JSON.stringify(autoRunOptions), '[output]', getArgValue('--output'));
 
@@ -467,6 +479,33 @@ function startControlServer() {{
       mainWindow.webContents.send('get-scroll-position', id);
       return;
     }}
+    if (req.method === 'POST' && url.pathname.startsWith('/scroll-into-view/')) {{
+      const elementId = decodeURIComponent(url.pathname.replace('/scroll-into-view/', ''));
+      const id = ++responseId;
+      const timeout = setTimeout(() => {{ pendingResponses.delete(id); res.end(JSON.stringify({{ ok: false, reason: 'timeout' }})); }}, 2000);
+      pendingResponses.set(id, {{ resolve: (d) => res.end(JSON.stringify(d)), timeout }});
+      mainWindow.webContents.send('scroll-into-view', id, elementId);
+      return;
+    }}
+    if (req.method === 'POST' && url.pathname.startsWith('/fill/')) {{
+      const elementId = decodeURIComponent(url.pathname.replace('/fill/', ''));
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      let value = '';
+      if (chunks.length) {{
+        try {{
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (body && body.value !== undefined && body.value !== null) value = String(body.value);
+        }} catch (_) {{
+          value = '';
+        }}
+      }}
+      const id = ++responseId;
+      const timeout = setTimeout(() => {{ pendingResponses.delete(id); res.end(JSON.stringify({{ ok: false, reason: 'timeout' }})); }}, 2000);
+      pendingResponses.set(id, {{ resolve: (d) => res.end(JSON.stringify(d)), timeout }});
+      mainWindow.webContents.send('fill-element', id, elementId, value);
+      return;
+    }}
     res.statusCode = 404;
     res.end(JSON.stringify({{ error: 'Not found' }}));
   }});
@@ -485,6 +524,14 @@ ipcMain.on('scroll-position-response', (event, id, data) => {{
   const p = pendingResponses.get(id);
   if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
 }});
+ipcMain.on('scroll-into-view-response', (event, id, data) => {{
+  const p = pendingResponses.get(id);
+  if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
+}});
+ipcMain.on('fill-element-response', (event, id, data) => {{
+  const p = pendingResponses.get(id);
+  if (p) {{ clearTimeout(p.timeout); pendingResponses.delete(id); p.resolve(data); }}
+}});
 ipcMain.on('screen-changed', (event, screenId) => {{ currentScreen = screenId; }});
 
 // Orchestrator launch handler
@@ -500,7 +547,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const distractionFreq = options.distractionFreq || 0.2;
   const cleanup = options.cleanup !== false;  // Default true
   const loop = options.loop || false;
-  const verifySampleRate = Number.isFinite(options.verifySampleRate) ? options.verifySampleRate : 1.0;
+  const verifySampleRate = Number.isFinite(options.verifySampleRate) ? options.verifySampleRate : 0.10;
   const geminiModel = options.geminiModel || 'gemini-3.5-flash-lite';
   const requestedBehaviorProfile = String(options.behaviorProfile || '').toLowerCase();
   const behaviorProfile = ['off', 'normal', 'careful', 'deterministic'].includes(requestedBehaviorProfile)
@@ -520,21 +567,25 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     const workflowContent = fs.readFileSync(asarWorkflowPath, 'utf8');
     fs.writeFileSync(tempWorkflowPath, workflowContent);
   }} catch (err) {{
+    exitAutoRun(1);
     return {{ success: false, error: 'Cannot read workflow: ' + err.message }};
   }}
 
-  // Find orchestrator - check multiple locations for dev vs packaged
+  // Find orchestrator - prefer the live worker-provided dir, then packaged/dev copies
   let orchestratorDir;
   let bundledExe;
 
   // Check if we're running in a packaged app (Resources folder exists)
   const resourcesPath = process.resourcesPath || path.join(__dirname, '../../..');
+  const liveOrchDir = process.env.SYNTH_ORCHESTRATOR_DIR || '';
   const packagedOrchDir = path.join(resourcesPath, 'orchestrator');
   const devOrchDir = path.join(__dirname, '../../orchestrator');
 
-  console.log('Looking for orchestrator in:', packagedOrchDir, 'or', devOrchDir);
+  console.log('Looking for orchestrator in:', liveOrchDir || '(unset)', packagedOrchDir, 'or', devOrchDir);
 
-  if (fs.existsSync(packagedOrchDir)) {{
+  if (liveOrchDir && fs.existsSync(path.join(liveOrchDir, 'orchestrator_bundle.py'))) {{
+    orchestratorDir = liveOrchDir;
+  }} else if (fs.existsSync(packagedOrchDir)) {{
     orchestratorDir = packagedOrchDir;
   }} else {{
     orchestratorDir = devOrchDir;
@@ -584,7 +635,7 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
-    const pythonCmd = isWin ? 'python' : 'python3';
+    const pythonCmd = process.env.SYNTH_PYTHON_EXECUTABLE || (isWin ? 'python' : 'python3');
     cmd = pythonCmd;
     args = [pythonScript, '--workflow', tempWorkflowPath, '--app-url', 'http://localhost:9876', '--speed', String(speed)];
     if (behaviorProfile) args.push('--behavior-profile', behaviorProfile);
@@ -650,23 +701,24 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
       orchestratorProcess = null;
       // Clean up temp file
       try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
+      exitAutoRun(1);
     }});
 
     orchestratorProcess.on('close', (code) => {{
       console.log('[Orchestrator] exited with code', code);
+      const exitCode = Number.isInteger(code) ? code : 1;
       orchestratorProcess = null;
-      safeSend('orchestrator-stopped', code);
+      safeSend('orchestrator-stopped', exitCode);
       // Clean up temp file
       try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
-      if (autoRun && code === 0) {{
-        app.quit();
-      }}
+      exitAutoRun(exitCode);
     }});
 
     return {{ success: true }};
   }} catch (err) {{
     console.error('[Orchestrator] Failed to start:', err);
     try {{ fs.unlinkSync(tempWorkflowPath); }} catch (e) {{}}
+    exitAutoRun(1);
     return {{ success: false, error: err.message }};
   }}
 }});
@@ -734,8 +786,11 @@ app.on('window-all-closed', () => {{
         (self.output_dir / "src" / "main" / "index.js").write_text(code, encoding='utf-8')
 
     def _write_index_html(self) -> None:
-        app_name = html.escape(
-            _as_text(self.workflow.get("name"), "App") or "App",
+        app_name = html.escape(self._product_display_name(), quote=True)
+        catalog = self.workflow.get("catalog") if isinstance(self.workflow.get("catalog"), dict) else {}
+        organization = _as_text((catalog or {}).get("organization"), "") or ""
+        identity_context = html.escape(
+            organization or "Enterprise workspace",
             quote=True,
         )
         document = f'''<!DOCTYPE html>
@@ -756,7 +811,7 @@ app.on('window-all-closed', () => {{
           <span class="identity-mark" aria-hidden="true">IV</span>
           <span class="identity-copy">
             <strong id="application-name">{app_name}</strong>
-            <span class="identity-context">Enterprise workspace</span>
+            <span class="identity-context">{identity_context}</span>
           </span>
         </div>
         <div class="top-bar-controls" aria-label="Application status and user controls">
@@ -836,7 +891,7 @@ app.on('window-all-closed', () => {{
         start_screen = self.workflow.get("start_screen_id") or \
                        (_screen_id(self.workflow["screens"][0]) if self.workflow.get("screens") else "screen_1")
         screen_order = list(screens_config)
-        application_name = _as_text(self.workflow.get("name"), "App") or "App"
+        application_name = self._product_display_name()
 
         code = (
             "const { ipcRenderer } = require('electron');\n\n"
@@ -1348,6 +1403,38 @@ ipcRenderer.on('get-scroll-position', (event, id) => {
     scrollable: document.body.scrollHeight > document.documentElement.clientHeight,
   });
 });
+ipcRenderer.on('scroll-into-view', (event, id, elementId) => {
+  const expectedId = toText(elementId);
+  const el = Array.from(document.querySelectorAll('[data-element-id]'))
+    .find((candidate) => candidate.dataset.elementId === expectedId);
+  if (el) {
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }
+  ipcRenderer.send('scroll-into-view-response', id, {
+    ok: Boolean(el),
+    found: Boolean(el),
+    scrollY: window.scrollY,
+  });
+});
+ipcRenderer.on('fill-element', (event, id, elementId, value) => {
+  const expectedId = toText(elementId);
+  const el = Array.from(document.querySelectorAll('[data-element-id]'))
+    .find((candidate) => candidate.dataset.elementId === expectedId);
+  if (!el) {
+    ipcRenderer.send('fill-element-response', id, { ok: false, reason: 'missing' });
+    return;
+  }
+  const next = value === undefined || value === null ? '' : String(value);
+  if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+    el.focus();
+    el.value = next;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    ipcRenderer.send('fill-element-response', id, { ok: true, value: el.value });
+    return;
+  }
+  ipcRenderer.send('fill-element-response', id, { ok: false, reason: 'unsupported' });
+});
 
 let lastWheelTimestamp = 0;
 document.addEventListener('wheel', (event) => {
@@ -1649,12 +1736,9 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
                 if normalized:
                     normalized_screens.setdefault(normalized, set()).add(screen_id)
 
-        for index, screen in enumerate(screens):
+        for screen in screens:
             elements = screen.get("elements") or self._default_elements(screen)
             screen_id = _screen_id(screen)
-            next_screen_id = (
-                _screen_id(screens[index + 1]) if index + 1 < len(screens) else ""
-            )
             menu_index = 0
             for element_index, element in enumerate(elements):
                 element_type = self._map_type(_element_type(element))
@@ -1692,8 +1776,6 @@ document.addEventListener('DOMContentLoaded', () => renderScreen(currentScreenId
                     screen_navigation[element_id] = navigable_screen_ids[
                         menu_index % len(navigable_screen_ids)
                     ]
-                elif element_type == "button" and next_screen_id:
-                    screen_navigation[element_id] = next_screen_id
                 if element_type == "menu_item":
                     menu_index += 1
         return nav

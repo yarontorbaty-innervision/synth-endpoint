@@ -50,6 +50,7 @@ class VerifiedOrchestrator:
         self.stats = {"total": 0, "success": 0, "failed": 0, "retried": 0, "distractions": 0}
         self.session_log = []
         self.session_start = datetime.now().isoformat()
+        self._active_workflow_action_id = None
         self._scroll_down_sign = -1  # pyautogui convention; auto-calibrated on first scroll
     
     async def connect(self, max_retries: int = 10, delay: float = 1.0):
@@ -167,15 +168,62 @@ class VerifiedOrchestrator:
             return self._scroll_down_sign * magnitude
         return -self._scroll_down_sign * magnitude
 
+    async def _scroll_into_view(self, element_id: str) -> bool:
+        """Ask the renderer to scroll ``element_id`` into view via DOM API."""
+        try:
+            resp = await self.client.post(
+                f"{self.app_url}/scroll-into-view/{element_id}",
+                timeout=2.0,
+            )
+            data = resp.json()
+            return bool(data.get("ok"))
+        except Exception:
+            return False
+
+    async def _fill_element(self, element_id: str, value: str) -> bool:
+        """Set an input value through the control API (used for date fields)."""
+        try:
+            resp = await self.client.post(
+                f"{self.app_url}/fill/{element_id}",
+                json={"value": value},
+                timeout=2.0,
+            )
+            data = resp.json()
+            return bool(data.get("ok"))
+        except Exception:
+            return False
+
+    async def _discovery_scroll(self, direction: str) -> tuple[int, int]:
+        """Fractional viewport scroll used when hunting for clipped targets.
+
+        Full PageDown/PageUp can jump past mid-page controls on short pages
+        (scrollY 0→max in one step). Prefer a raw wheel burst sized from
+        clientHeight, then fall back to page keys if nothing moved.
+        """
+        scroll_before = await self._get_scroll_info()
+        sy_before = int(scroll_before.get('scrollY', 0) or 0)
+        client_h = int(scroll_before.get('clientHeight', 800) or 800)
+        magnitude = max(4, min(12, max(1, client_h // 100)))
+        self.os.scroll_raw(self._scroll_amount(direction, magnitude=magnitude))
+        await asyncio.sleep(0.2)
+        scroll_after = await self._get_scroll_info()
+        sy_after = int(scroll_after.get('scrollY', 0) or 0)
+        if sy_after == sy_before:
+            self.os.page_scroll(direction)
+            await asyncio.sleep(0.2)
+            scroll_after = await self._get_scroll_info()
+            sy_after = int(scroll_after.get('scrollY', 0) or 0)
+        return sy_before, sy_after
+
     async def ensure_element_visible(self, element_id: str, elements: dict) -> dict:
-        """Scroll with the mouse wheel until the target element is within the visible viewport.
+        """Scroll until the target element is within the visible viewport.
         
         The safe zone excludes the fixed control panel at the bottom (~60px).
         Log panel starts hidden so we only reserve space for the control bar.
         Returns the refreshed elements dict after any scrolling.
         """
         safe_bottom = self.control_panel_top
-        max_scrolls = 10
+        max_scrolls = 12
         for scroll_num in range(max_scrolls):
             elem = elements.get(element_id)
             if not elem:
@@ -183,28 +231,20 @@ class VerifiedOrchestrator:
             cy = elem['centerY']
             if 0 <= cy <= safe_bottom:
                 return elements
-            # Anchor inside content padding before wheel input; never leave the
+            # Anchor inside content padding before page/wheel input; never leave the
             # pointer over sidebar chrome or form controls.
             if not await self._defocus():
                 return elements
             direction = 'down' if cy > safe_bottom else 'up'
-            scroll_before = await self._get_scroll_info()
-            sy_before = scroll_before.get('scrollY', 0)
-            self.os.scroll(self._scroll_amount(direction))
-            await asyncio.sleep(0.2)
-            scroll_after = await self._get_scroll_info()
-            sy_after = scroll_after.get('scrollY', 0)
+            sy_before, sy_after = await self._discovery_scroll(direction)
             # Auto-calibrate: if scroll went the wrong way, flip sign and retry
             went_wrong = (direction == 'down' and sy_after < sy_before) or \
                          (direction == 'up' and sy_after > sy_before)
             if went_wrong and sy_before != sy_after:
                 self._scroll_down_sign *= -1
                 print(f"   🔄 Scroll direction inverted (natural scrolling detected)")
-                self.os.scroll(self._scroll_amount(direction))
-                await asyncio.sleep(0.2)
-                scroll_after = await self._get_scroll_info()
-                sy_after = scroll_after.get('scrollY', 0)
-            active = scroll_after.get('activeElement', '?')
+                sy_before, sy_after = await self._discovery_scroll(direction)
+            active = (await self._get_scroll_info()).get('activeElement', '?')
             print(f"   📜 Scroll {direction} to reach {element_id} (cy={cy}, safe={safe_bottom}) "
                   f"scrollY: {sy_before}→{sy_after} active={active}")
             self.session_log.append({
@@ -213,6 +253,10 @@ class VerifiedOrchestrator:
                 "action_type": "SCROLL",
                 "direction": direction,
                 "target": element_id,
+                "workflow_action_id": (
+                    getattr(self, "_active_workflow_action_id", None)
+                    or f"implicit-scroll:{element_id}"
+                ),
                 "element_cy": cy,
                 "safe_bottom": safe_bottom,
                 "scroll_iteration": scroll_num + 1,
@@ -275,14 +319,41 @@ class VerifiedOrchestrator:
         action: dict,
         *,
         password: bool = False,
-    ) -> tuple[str, dict]:
-        """Type text and capture (timestamp, ground_truth) after typing completes.
+        target: str = "",
+        pre_type_ground_truth: dict | None = None,
+    ) -> tuple[str, dict, bool]:
+        """Clear, type text, and capture (timestamp, ground_truth, success).
 
-        Captures post-type screen state so GT matches what the frame recorder
-        sees (keyboard frames are captured during/after keystrokes).
+        Always clears the focused field first so existing values are replaced
+        rather than appended. When ``target`` is set, success requires the
+        renderer ground-truth value to equal the typed text exactly.
+        Native date inputs are filled via the control API because OS typing
+        into Chromium ``input[type=date]`` is unreliable.
         """
+        expected = str(text)
+        if target and is_date_action(getattr(self, "workflow", {}) or {}, action, target):
+            print(f"   📅 Filling date control {target!r} with {expected!r}")
+            filled = await self._fill_element(target, expected)
+            self.os.press_key('tab')
+            await asyncio.sleep(0.15)
+            ts = datetime.now().isoformat()
+            gt = await self.get_screen_text()
+            await asyncio.sleep(0.5 / self.speed)
+            ok = filled and _ground_truth_has_value(gt, target, expected)
+            return ts, gt, ok
+        if target and pre_type_ground_truth is not None and _field_has_existing_value(
+            pre_type_ground_truth,
+            target,
+        ):
+            existing = _ground_truth_element_value(pre_type_ground_truth, target)
+            print(
+                f"   🧹 Clearing existing value {existing!r} before typing "
+                f"{'<password>' if password else expected!r}"
+            )
+        self.os.clear_field()
+        await asyncio.sleep(0.05 / max(self.speed, 0.01))
         self.os.type_text(
-            str(text),
+            expected,
             typing_speed=action.get('typing_speed'),
             password=password,
         )
@@ -291,7 +362,9 @@ class VerifiedOrchestrator:
         ts = datetime.now().isoformat()
         gt = await self.get_screen_text()
         await asyncio.sleep(0.5 / self.speed)
-        return ts, gt
+        if not target:
+            return ts, gt, True
+        return ts, gt, _ground_truth_has_value(gt, target, expected)
 
     async def _select_and_capture(
         self,
@@ -309,11 +382,30 @@ class VerifiedOrchestrator:
         gt = await self.get_screen_text()
         return ts, gt, _ground_truth_has_value(gt, target, expected_value)
 
-    async def execute_verified(self, action: dict, elements: dict) -> tuple[bool, list[dict]]:
+    async def execute_verified(
+        self,
+        action: dict,
+        elements: dict,
+        workflow_action_id: str | None = None,
+    ) -> tuple[bool, list[dict]]:
         action_type = (action.get('type') or '').lower()
         target = action.get('target_element_id') or action.get('element_id')
+        workflow_action_id = str(
+            workflow_action_id
+            or action.get('id')
+            or (
+                f"{action.get('screen_id') or action.get('screen') or 'unknown'}:"
+                f"{action_type or 'unknown'}:{target or action.get('target_screen_id') or 'none'}"
+            )
+        )
+        self._active_workflow_action_id = workflow_action_id
         self.stats["total"] += 1
         events: list[dict] = []
+
+        def finish(success: bool, action_events: list[dict]) -> tuple[bool, list[dict]]:
+            for event in action_events:
+                event["workflow_action_id"] = workflow_action_id
+            return success, action_events
 
         for attempt in range(self.max_retries + 1):
             # Ensure target is scrolled into the visible viewport, then resolve coords
@@ -325,28 +417,38 @@ class VerifiedOrchestrator:
                     x = self.window_offset[0] + elem['centerX']
                     y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
             elif target and target not in elements:
-                # Element clipped out of viewport entirely — defocus, scroll down, re-query
+                # Element clipped out of viewport entirely — DOM scrollIntoView, then hunt
                 scroll_info = await self._get_scroll_info()
                 print(f"   🔍 [{target}] not in elements (have {len(elements)}) "
                       f"scrollY={scroll_info.get('scrollY', '?')} scrollable={scroll_info.get('scrollable', '?')} "
                       f"scrollH={scroll_info.get('scrollHeight', '?')} clientH={scroll_info.get('clientHeight', '?')}")
-                for scroll_try in range(5):
+                if await self._scroll_into_view(target):
+                    await asyncio.sleep(0.15)
+                    state = await self.get_elements()
+                    elements = state.get('elements', {})
+                    if target in elements:
+                        elements = await self.ensure_element_visible(target, elements)
+                        if target in elements:
+                            elem = elements[target]
+                            x = self.window_offset[0] + elem['centerX']
+                            y = self.window_offset[1] + elem['centerY'] + self.title_bar_height
+                            print(f"   📜 Found {target} via scroll-into-view")
+                direction = 'down'
+                for scroll_try in range(12):
+                    if x is not None:
+                        break
                     if not await self._defocus():
                         break
-                    sy_before = (await self._get_scroll_info()).get('scrollY', 0)
-                    self.os.scroll(self._scroll_amount('down'))
-                    await asyncio.sleep(0.2)
-                    scroll_after = await self._get_scroll_info()
-                    sy_after = scroll_after.get('scrollY', 0)
-                    if sy_after < sy_before and sy_before != sy_after:
+                    sy_before, sy_after = await self._discovery_scroll(direction)
+                    if direction == 'down' and sy_after < sy_before and sy_before != sy_after:
                         self._scroll_down_sign *= -1
                         print(f"   🔄 Scroll direction inverted (natural scrolling detected)")
-                        self.os.scroll(self._scroll_amount('down'))
-                        await asyncio.sleep(0.2)
-                        sy_after = (await self._get_scroll_info()).get('scrollY', 0)
-                    active = scroll_after.get('activeElement', '?')
-                    print(f"   🔍 scroll-to-find [{target}] try {scroll_try+1}/5: "
-                          f"scrollY {sy_before}→{sy_after} active={active}")
+                        sy_before, sy_after = await self._discovery_scroll(direction)
+                    if sy_after == sy_before:
+                        direction = 'up' if direction == 'down' else 'down'
+                    active = (await self._get_scroll_info()).get('activeElement', '?')
+                    print(f"   🔍 scroll-to-find [{target}] try {scroll_try+1}/12: "
+                          f"scrollY {sy_before}→{sy_after} dir={direction} active={active}")
                     state = await self.get_elements()
                     elements = state.get('elements', {})
                     if target in elements:
@@ -368,16 +470,14 @@ class VerifiedOrchestrator:
                 duration_ms = action.get('duration') or 1000
                 wait_seconds = duration_ms / 1000.0
                 if self.behavior.enabled:
-                    # Declared waits keep their full duration (speed-scaled only).
-                    # Do not apply the short humanization cap used for micro-pauses.
-                    wait_seconds = self.behavior.scale_delay(wait_seconds)
+                    wait_seconds = self.behavior.bounded_delay(wait_seconds, 5.0)
                 await asyncio.sleep(wait_seconds)
                 print(f"   ⏳ Waiting {duration_ms}ms")
                 ts = datetime.now().isoformat()
                 gt = await self.get_screen_text()
                 self.stats["success"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "wait", "target": target or ""}]
-                return (True, events)
+                return finish(True, events)
             # Handle navigate (no coordinates needed)
             if action_type == 'navigate':
                 target_sid = action.get('target_screen_id')
@@ -389,13 +489,13 @@ class VerifiedOrchestrator:
                     gt = await self.get_screen_text()
                     self.stats["success"] += 1
                     events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": target_sid}]
-                    return (True, events)
+                    return finish(True, events)
                 ts = datetime.now().isoformat()
                 gt = await self.get_screen_text()
                 print(f"   ⚠️  Navigate with no target_screen_id")
                 self.stats["failed"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "navigate", "target": ""}]
-                return (False, events)
+                return finish(False, events)
 
             # Handle explicit wheel actions without requiring coordinates
             if action_type == 'scroll':
@@ -409,7 +509,7 @@ class VerifiedOrchestrator:
                         "action_type": "scroll",
                         "target": target or "",
                     }]
-                    return (False, events)
+                    return finish(False, events)
                 ticks = self.behavior.normalize_scroll_amount(action)
                 print(f"   📜 Scrolling {ticks:+d} wheel tick(s)")
                 self.os.scroll(ticks)
@@ -423,7 +523,7 @@ class VerifiedOrchestrator:
                     "action_type": "scroll",
                     "target": target or "",
                 }]
-                return (True, events)
+                return finish(True, events)
             
             # Pre-flight bounds check — corrective action before any mouse movement
             if x is not None and y is not None:
@@ -453,7 +553,12 @@ class VerifiedOrchestrator:
                     ts = datetime.now().isoformat()
                     gt = await self.get_screen_text()
                     self.stats["failed"] += 1
-                    return (False, [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}])
+                    return finish(False, [{
+                        "timestamp": ts,
+                        "ground_truth_text": gt,
+                        "action_type": action_type,
+                        "target": target or "",
+                    }])
 
             # Handle type actions — emit click event + type event when focus click present
             if action_type in ('type', 'input', 'text_input'):
@@ -478,19 +583,34 @@ class VerifiedOrchestrator:
                     ts = datetime.now().isoformat()
                     gt = await self.get_screen_text()
                     self.stats["failed"] += 1
-                    return (False, [{"timestamp": ts, "ground_truth_text": gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text}])
-                type_ts, type_gt = await self._type_and_capture(
+                    return finish(False, [{
+                        "timestamp": ts,
+                        "ground_truth_text": gt,
+                        "action_type": action.get('type', 'type'),
+                        "target": target or "",
+                        "value": text,
+                    }])
+                type_ts, type_gt, type_ok = await self._type_and_capture(
                     text,
                     action,
                     password=password,
+                    target=target or "",
+                    pre_type_ground_truth=click_gt,
                 )
                 events.append({"timestamp": type_ts, "ground_truth_text": type_gt, "action_type": action.get('type', 'type'), "target": target or "", "value": text})
+                if not type_ok:
+                    print(
+                        f"   ⚠️  Type ground truth did not equal "
+                        f"{'<password>' if password else text!r}"
+                    )
+                    self.stats["failed"] += 1
+                    return finish(False, events)
                 # Verify typing (skip if screenshot fails)
                 screenshot = self.capture(target or 'type')
                 if screenshot is None:
                     print(f"   ✅ Assumed success (no screenshot)")
                     self.stats["success"] += 1
-                    return (True, events)
+                    return finish(True, events)
                 success, confidence, _ = await self.verifier.verify(
                     screenshot,
                     "Entered password text" if password else f"Typed '{text[:20]}...'",
@@ -499,9 +619,9 @@ class VerifiedOrchestrator:
                 if success:
                     print(f"   ✅ Verified ({confidence:.0%})")
                     self.stats["success"] += 1
-                    return (True, events)
+                    return finish(True, events)
                 self.stats["failed"] += 1
-                return (False, events)
+                return finish(False, events)
 
             if action_type == 'select':
                 value, option_index, select_error = _select_action_details(
@@ -514,7 +634,7 @@ class VerifiedOrchestrator:
                     ts = datetime.now().isoformat()
                     gt = await self.get_screen_text()
                     self.stats["failed"] += 1
-                    return (
+                    return finish(
                         False,
                         [{
                             "timestamp": ts,
@@ -529,7 +649,7 @@ class VerifiedOrchestrator:
                     ts = datetime.now().isoformat()
                     gt = await self.get_screen_text()
                     self.stats["failed"] += 1
-                    return (
+                    return finish(
                         False,
                         [{
                             "timestamp": ts,
@@ -563,7 +683,7 @@ class VerifiedOrchestrator:
                 if selected:
                     print(f"   ✅ Selected {value!r} (ground truth confirmed)")
                     self.stats["success"] += 1
-                    return (True, events)
+                    return finish(True, events)
                 if attempt < self.max_retries:
                     print(
                         f"   🔄 Select ground truth mismatch; retry "
@@ -573,7 +693,7 @@ class VerifiedOrchestrator:
                     continue
                 print(f"   ⚠️  Select ground truth did not equal {value!r}")
                 self.stats["failed"] += 1
-                return (False, events)
+                return finish(False, events)
             
             # For non-type actions, coordinates are required
             if x is None or y is None:
@@ -582,10 +702,10 @@ class VerifiedOrchestrator:
                 gt = await self.get_screen_text()
                 self.stats["failed"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}]
-                return (False, events)
+                return finish(False, events)
 
-            # Execute action (click / button_click)
-            if action_type in ('click', 'button_click'):
+            # Execute action (click / button_click / submit)
+            if action_type in ('click', 'button_click', 'submit'):
                 print(f"   🖱️  Click at ({x}, {y})")
                 await self._move_for_action(
                     x,
@@ -595,6 +715,28 @@ class VerifiedOrchestrator:
                     retry=attempt > 0,
                 )
                 ts, gt = await self._click_and_capture()
+                expected_screen = _action_navigation_target(action)
+                if expected_screen:
+                    # Renderer navigates ~160ms after a successful control click.
+                    await asyncio.sleep(0.25 / max(self.speed, 0.01))
+                    gt = await self.get_screen_text()
+                    ts = datetime.now().isoformat()
+                    if not _navigation_click_succeeded(gt, expected_screen):
+                        current_screen = _ground_truth_screen_id(gt)
+                        print(
+                            "   ⚠️  Navigation click did not reach "
+                            f"{expected_screen!r} (still on {current_screen!r})"
+                        )
+                        self.stats["failed"] += 1
+                        events = [{
+                            "timestamp": ts,
+                            "ground_truth_text": gt,
+                            "action_type": action_type,
+                            "target": target or "",
+                            "value": expected_screen,
+                        }]
+                        return finish(False, events)
+                    print(f"   ✅ Navigated to {expected_screen!r}")
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": action_type, "target": target or ""}]
 
             elif action_type == 'hover':
@@ -610,7 +752,7 @@ class VerifiedOrchestrator:
                 gt = await self.get_screen_text()
                 self.stats["success"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "HOVER", "target": target or ""}]
-                return (True, events)
+                return finish(True, events)
 
             elif action_type == 'drag':
                 value = action.get('value') or '75'
@@ -636,7 +778,7 @@ class VerifiedOrchestrator:
                 gt = await self.get_screen_text()
                 self.stats["success"] += 1
                 events = [{"timestamp": ts, "ground_truth_text": gt, "action_type": "DRAG", "target": target or "", "value": value}]
-                return (True, events)
+                return finish(True, events)
 
             await asyncio.sleep(0.3 / self.speed)
             
@@ -645,7 +787,7 @@ class VerifiedOrchestrator:
             if screenshot is None:
                 print(f"   ✅ Assumed success (no screenshot)")
                 self.stats["success"] += 1
-                return (True, events)
+                return finish(True, events)
 
             success, confidence, recovery = await self.verifier.verify(
                 screenshot,
@@ -656,7 +798,7 @@ class VerifiedOrchestrator:
             if success:
                 print(f"   ✅ Verified ({confidence:.0%})")
                 self.stats["success"] += 1
-                return (True, events)
+                return finish(True, events)
             else:
                 print(f"   ⚠️  Verification failed")
                 if recovery and recovery != Recovery.SKIP:
@@ -665,13 +807,13 @@ class VerifiedOrchestrator:
                 elif recovery == Recovery.SKIP:
                     print(f"   ⏭️  Skipping")
                     self.stats["failed"] += 1
-                    return (False, events)
+                    return finish(False, events)
 
                 if attempt < self.max_retries:
                     print(f"   🔄 Retry {attempt + 1}/{self.max_retries}")
         
         self.stats["failed"] += 1
-        return (False, events)
+        return finish(False, events)
     
     async def play(self):
         screens = self.workflow.get('screens', [])
@@ -721,11 +863,18 @@ class VerifiedOrchestrator:
                 
                 screen_actions = [a for a in actions if (a.get('screen_id') or a.get('screen')) == screen_id]
                 
-                for action in screen_actions:
+                for action_index, action in enumerate(screen_actions):
                     # Check for pause (cross-platform)
                     await check_pause()
-                    
-                    success, action_events = await self.execute_verified(action, elements)
+                    workflow_action_id = str(
+                        action.get('id') or f"{screen_id}:action:{action_index + 1}"
+                    )
+
+                    success, action_events = await self.execute_verified(
+                        action,
+                        elements,
+                        workflow_action_id,
+                    )
                     for evt in action_events:
                         entry = {
                             "timestamp": evt["timestamp"],
@@ -734,6 +883,7 @@ class VerifiedOrchestrator:
                             "screen_name": screen_name,
                             "action_type": evt["action_type"],
                             "target": evt["target"],
+                            "workflow_action_id": evt["workflow_action_id"],
                             "success": success,
                             "iteration": iteration + 1,
                             "screen_index": i + 1,
@@ -752,31 +902,6 @@ class VerifiedOrchestrator:
                         self.stats["distractions"] += 1
                         # Re-focus main app
                         await self.focus_window()
-                
-                if not screen_actions:
-                    for elem_id, elem in elements.items():
-                        if 'btn' in elem_id or 'button' in elem_id:
-                            success, action_events = await self.execute_verified({'type': 'click', 'element_id': elem_id}, elements)
-                            for evt in action_events:
-                                entry = {
-                                    "timestamp": evt["timestamp"],
-                                    "event": "action",
-                                    "screen_id": screen_id,
-                                    "screen_name": screen_name,
-                                    "action_type": evt["action_type"],
-                                    "target": evt["target"],
-                                    "success": success,
-                                    "iteration": iteration + 1,
-                                    "screen_index": i + 1,
-                                    "ground_truth_text": evt["ground_truth_text"],
-                                }
-                                if "value" in evt:
-                                    entry["value"] = evt["value"]
-                                if evt.get("target") and evt["target"] in elements:
-                                    entry.update(self._normalize_bbox(elements[evt["target"]]))
-                                entry["elements"] = self._visible_elements_list(elements)
-                                self.session_log.append(entry)
-                            break
                 
                 # Maybe distract between screens
                 if self.distractor and screen_num < total_screens and self.distractor.should_distract():

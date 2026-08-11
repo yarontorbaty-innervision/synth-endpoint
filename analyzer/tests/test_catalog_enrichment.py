@@ -41,8 +41,8 @@ from analyzer.variation_catalog import (
 def _workflow() -> dict[str, Any]:
     return {
         "id": "workflow_001",
-        "name": "Alder Ridge — Invoice Approval",
-        "description": "Coordinate invoice records for regional operations.",
+        "name": "Ledgerline",
+        "description": "Coordinate invoice records in Ledgerline for regional operations.",
         "source_application": "Ledgerline",
         "start_screen_id": "screen_01",
         "style": "modern web",
@@ -739,8 +739,10 @@ def test_plan_is_read_only_and_reports_bounded_requests(tmp_path: Path) -> None:
     )
 
     assert plan["dry_run"] is True
+    assert plan["batches"] == plan["projected_batches"]
     assert plan["projected_calls"] == 0
     assert plan["fallback_batches"] > 0
+    assert plan["fallback_batches"] == plan["projected_batches"]
     assert plan["status"] == "fallback"
     assert not cache_path.exists()
 

@@ -90,7 +90,9 @@ success, confidence, recovery = await verifier.verify(
 )
 ```
 
-`SYNTH_VLM_SAMPLE_RATE` accepts any value from `0` through `1`. A deterministic accumulator preserves exact boundary behavior (`0` never verifies and `1` always verifies) and converges to the configured rate without reducing values such as `0.75` or `0.4` to a rounded fixed interval. Gemini usage records price both candidate and thought tokens at the output-token rate.
+The explicit `api_key` constructor argument remains available to trusted programmatic callers. The bundled command line never accepts a credential value: it reads `GEMINI_API_KEY` from the environment when Gemini verification or smart distractions are requested and fails before loading the workflow when that variable is absent.
+
+`--verify-sample-rate` and `SYNTH_VLM_SAMPLE_RATE` default to `0.10` and accept any explicit value from `0` through `1`. A deterministic accumulator preserves exact boundary behavior (`0` never verifies and `1` always verifies) and converges to the configured rate without reducing values such as `0.75` or `0.4` to a rounded fixed interval. Gemini usage records price both candidate and thought tokens at the output-token rate.
 
 **Recovery actions on failure:**
 
@@ -142,11 +144,11 @@ When enabled, the orchestrator restarts from the beginning after completing all 
 ## CLI Arguments
 
 ```bash
-orchestrator_bundle.py \
+GEMINI_API_KEY=... orchestrator_bundle.py \
     --workflow workflow.json \
     --app-url http://localhost:9876 \
     --speed 0.8 \
-    --verify --provider gemini --api-key $KEY \
+    --verify --provider gemini \
     --retries 3 \
     --screenshots /tmp/synth-screenshots \
     --cleanup \
@@ -158,3 +160,5 @@ orchestrator_bundle.py \
     --no-typos \
     --pause-flag /tmp/synth-pause-1234
 ```
+
+`--api-key`, `--gemini-key`, and the former `-k` alias are rejected. Rejected secret flags are reported without echoing the following value. Run `analyzer preflight --provider gemini --model gemini-3.5-flash-lite` before starting spend-bearing verified playback to validate the environment credential with a metadata-only request.

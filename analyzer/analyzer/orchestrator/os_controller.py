@@ -1,6 +1,10 @@
 # =============================================================================
 # OS Controller
 # =============================================================================
+import platform
+import time
+
+
 class OSController:
     def __init__(self, speed: float = 1.0, behavior: 'HumanBehavior' = None):
         self.behavior = behavior or HumanBehavior("off", speed=speed)
@@ -134,6 +138,18 @@ class OSController:
             write=write,
             backspace=lambda: self.press_key("backspace"),
         )
+
+    def clear_field(self):
+        """Select-all then delete so typing replaces any existing field contents."""
+        modifier = "ctrl" if platform.system() == "Windows" else "command"
+        self._without_global_pause(pyautogui.hotkey, modifier, "a")
+        pause = 0.05 / max(float(self.speed), 0.01)
+        sleep_fn = getattr(self.behavior, "sleep_fn", None)
+        if callable(sleep_fn):
+            sleep_fn(pause)
+        else:
+            time.sleep(pause)
+        self.press_key("backspace")
     
     def press_key(self, key: str):
         key_map = {
@@ -141,9 +157,15 @@ class OSController:
             'enter': Key.enter,
             'escape': Key.esc,
             'backspace': Key.backspace,
+            'delete': Key.delete,
             'home': Key.home,
+            'end': Key.end,
             'down': Key.down,
             'up': Key.up,
+            'pagedown': Key.page_down,
+            'pageup': Key.page_up,
+            'page_down': Key.page_down,
+            'page_up': Key.page_up,
         }
         k = key_map.get(key.lower(), key)
         self.keyboard.press(k)
@@ -165,6 +187,18 @@ class OSController:
                 pyautogui.scroll(amount)
             if pause:
                 self.behavior.sleep_fn(pause)
+
+    def scroll_raw(self, ticks: int):
+        """Apply a single wheel burst without humanized chunking (element discovery)."""
+        amount = int(ticks)
+        if amount == 0:
+            return
+        self._without_global_pause(pyautogui.scroll, amount)
+
+    def page_scroll(self, direction: str):
+        """Move by roughly one viewport using PageDown/PageUp."""
+        key = "pagedown" if direction == "down" else "pageup"
+        self.press_key(key)
 
     def mouse_down(self, x: int = None, y: int = None):
         if x is not None and y is not None:

@@ -36,14 +36,13 @@ usage() {
     echo "  -n, --name NAME        App name (default: 'Generated App')"
     echo "  -s, --style STYLE      UI style: modern, sap, dos, win95 (default: modern)"
     echo "  -i, --iterations N     Number of data iterations (default: 3)"
-    echo "  -k, --api-key KEY      Gemini API key for LLM generation"
     echo "  --llm-structure        Use LLM to design workflow structure"
     echo "  -h, --help             Show this help"
     echo ""
     echo "Examples:"
     echo "  $0 -w examples/sample-workflow.json -o ./my-app"
     echo "  $0 -p 'Login and payment workflow' -s sap -o ./payment-app"
-    echo "  $0 -p 'Restaurant order system' -k \$GEMINI_KEY --llm-structure -o ./restaurant"
+    echo "  GEMINI_API_KEY=... $0 -p 'Restaurant order system' --llm-structure -o ./restaurant"
     echo ""
 }
 
@@ -52,7 +51,6 @@ WORKFLOW=""
 PROMPT=""
 OUTPUT=""
 LLM_STRUCTURE=""
-API_KEY=""
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -80,9 +78,9 @@ while [[ $# -gt 0 ]]; do
             ITERATIONS="$2"
             shift 2
             ;;
-        -k|--api-key)
-            API_KEY="$2"
-            shift 2
+        -k*|--api-key*|--gemini-key*)
+            echo "API key arguments are not supported; set GEMINI_API_KEY in the environment"
+            exit 1
             ;;
         --llm-structure)
             LLM_STRUCTURE="--llm-structure"
@@ -152,7 +150,6 @@ else
         -i "$ITERATIONS" \
         --generate-app \
         -a "$OUTPUT/app" \
-        ${API_KEY:+-k "$API_KEY"} \
         $LLM_STRUCTURE
 fi
 
