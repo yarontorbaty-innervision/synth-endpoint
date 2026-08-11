@@ -2,6 +2,11 @@
 # Main
 # =============================================================================
 async def run(args):
+    os.environ["SYNTH_GEMINI_MODEL"] = args.gemini_model
+    os.environ["SYNTH_VLM_SAMPLE_RATE"] = str(args.verify_sample_rate)
+    if args.llm_usage_path:
+        os.environ["SYNTH_LLM_USAGE_PATH"] = args.llm_usage_path
+
     print(f"🎮 Synth Endpoint Orchestrator")
     print(f"   Workflow: {args.workflow}")
     print(f"   Speed: {args.speed}x")
@@ -96,6 +101,9 @@ def main():
     parser.add_argument('--verify', '-v', action='store_true', help='Enable VLM verification')
     parser.add_argument('--provider', '-p', choices=['local', 'gemini'], default='local')
     parser.add_argument('--api-key', '-k', help='Gemini API key')
+    parser.add_argument('--gemini-model', default='gemini-3.5-flash-lite', help='Gemini model used for verification')
+    parser.add_argument('--verify-sample-rate', type=float, default=1.0, help='Fraction of verification calls sent to the VLM')
+    parser.add_argument('--llm-usage-path', default=None, help='Append per-call token and cost records to this JSONL file')
     parser.add_argument('--retries', '-r', type=int, default=3, help='Max retries per action')
     parser.add_argument('--output', '-o', default=None, help='Session output directory for screenshots and logs')
     parser.add_argument('--screenshots', default=None, help='Screenshots directory (default: system temp)')

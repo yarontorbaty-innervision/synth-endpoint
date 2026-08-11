@@ -315,7 +315,6 @@ const pendingResponses = new Map();
 let responseId = 0;
 // Cross-platform pause: on Windows, use a flag file since SIGSTOP/SIGCONT don't exist
 let pauseFlagPath = null;
-const autoRun = app.commandLine.hasSwitch('auto-run') || process.argv.includes('--auto-run');
 // Parse CLI args: supports both --flag value and --flag=value forms
 function getArgValue(flag) {{
   for (let i = 0; i < process.argv.length; i++) {{
@@ -324,8 +323,23 @@ function getArgValue(flag) {{
   }}
   return '';
 }}
+function hasArg(flag) {{
+  return app.commandLine.hasSwitch(flag.replace(/^--/, '')) || process.argv.includes(flag);
+}}
+const autoRun = hasArg('--auto-run');
+const autoRunOptions = {{
+  speed: parseFloat(getArgValue('--speed') || '1.0'),
+  verify: (getArgValue('--playback-mode') || 'verified') !== 'deterministic',
+  provider: getArgValue('--provider') || 'local',
+  distractions: hasArg('--distractions'),
+  distractionFreq: parseFloat(getArgValue('--distraction-freq') || '0.2'),
+  cleanup: !hasArg('--no-cleanup'),
+  loop: hasArg('--loop'),
+  verifySampleRate: parseFloat(getArgValue('--verify-sample-rate') || '1.0'),
+  geminiModel: getArgValue('--gemini-model') || 'gemini-3.5-flash-lite',
+}};
 console.log('[Args]', process.argv.join(' '));
-console.log('[auto-run]', autoRun, '[output]', getArgValue('--output'));
+console.log('[auto-run]', autoRun, '[options]', JSON.stringify(autoRunOptions), '[output]', getArgValue('--output'));
 
 // Safe IPC send - checks if window still exists
 function safeSend(channel, ...args) {{
@@ -344,7 +358,7 @@ function createWindow() {{
   startControlServer();
   if (autoRun) {{
     mainWindow.webContents.on('did-finish-load', () => {{
-      mainWindow.webContents.send('auto-start-playback');
+      mainWindow.webContents.send('auto-start-playback', autoRunOptions);
     }});
   }}
 }}
@@ -435,6 +449,8 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const distractionFreq = options.distractionFreq || 0.2;
   const cleanup = options.cleanup !== false;  // Default true
   const loop = options.loop || false;
+  const verifySampleRate = Number.isFinite(options.verifySampleRate) ? options.verifySampleRate : 1.0;
+  const geminiModel = options.geminiModel || 'gemini-3.5-flash-lite';
   const os = require('os');
   
   // Get workflow - need to copy to temp because ASAR files can't be read by external processes
@@ -487,6 +503,8 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     if (verify) {{
       args.push('--verify');
       args.push('--provider', provider);
+      args.push('--gemini-model', geminiModel);
+      args.push('--verify-sample-rate', String(verifySampleRate));
     }}
     if (distractions) {{
       args.push('--distractions');
@@ -497,7 +515,10 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     // Pass pause flag path for cross-platform pause support
     args.push('--pause-flag', pauseFlagPath);
     const outputArg = getArgValue('--output');
-    if (outputArg) args.push('--output', outputArg);
+    if (outputArg) {{
+      args.push('--output', outputArg);
+      args.push('--llm-usage-path', path.join(outputArg, 'llm-usage.jsonl'));
+    }}
   }} else {{
     // Fall back to Python script
     const pythonScript = path.join(orchestratorDir, 'orchestrator_bundle.py');
@@ -507,6 +528,8 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     if (verify) {{
       args.push('--verify');
       args.push('--provider', provider);
+      args.push('--gemini-model', geminiModel);
+      args.push('--verify-sample-rate', String(verifySampleRate));
     }}
     if (distractions) {{
       args.push('--distractions');
@@ -516,7 +539,10 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
     if (loop) args.push('--loop');
     args.push('--pause-flag', pauseFlagPath);
     const outputArgPy = getArgValue('--output');
-    if (outputArgPy) args.push('--output', outputArgPy);
+    if (outputArgPy) {{
+      args.push('--output', outputArgPy);
+      args.push('--llm-usage-path', path.join(outputArgPy, 'llm-usage.jsonl'));
+    }}
   }}
   
   console.log('Starting orchestrator:', cmd, args.join(' '));
@@ -525,9 +551,19 @@ ipcMain.handle('start-orchestrator', async (event, options = {{}}) => {{
   const extraPath = isWin ? '' : ':/usr/local/bin:/opt/homebrew/bin';
   
   try {{
+    const outputArg = getArgValue('--output');
+    const childEnv = {{
+      ...process.env,
+      PATH: process.env.PATH + extraPath,
+      SYNTH_VLM_SAMPLE_RATE: String(verifySampleRate),
+      SYNTH_GEMINI_MODEL: geminiModel,
+    }};
+    if (outputArg) {{
+      childEnv.SYNTH_LLM_USAGE_PATH = path.join(outputArg, 'llm-usage.jsonl');
+    }}
     orchestratorProcess = spawn(cmd, args, {{ 
       stdio: 'pipe',
-      env: {{ ...process.env, PATH: process.env.PATH + extraPath }}
+      env: childEnv
     }});
     
     orchestratorProcess.stdout.on('data', (data) => {{
@@ -939,15 +975,18 @@ function appendLog(text) {{
   }}
 }}
 
-ipcRenderer.on('auto-start-playback', async () => {{
+ipcRenderer.on('auto-start-playback', async (event, options = {{}}) => {{
   const verifyCb = document.getElementById('verify-cb');
-  if (verifyCb) verifyCb.checked = true;
+  if (verifyCb) verifyCb.checked = options.verify !== false;
   if (playBtn) playBtn.disabled = true;
   if (pauseBtn) {{ pauseBtn.disabled = false; pauseBtn.textContent = '⏸ Pause'; }}
   if (stopBtn) stopBtn.disabled = false;
   isPaused = false;
-  if (statusEl) {{ statusEl.textContent = 'Running + Verify...'; statusEl.className = 'running'; }}
-  const result = await ipcRenderer.invoke('start-orchestrator', {{ speed: 1.0, verify: true }});
+  if (statusEl) {{
+    statusEl.textContent = options.verify === false ? 'Running deterministic...' : 'Running + Verify...';
+    statusEl.className = 'running';
+  }}
+  const result = await ipcRenderer.invoke('start-orchestrator', options);
   if (!result.success) {{
     if (statusEl) {{ statusEl.textContent = 'Error: ' + result.error; statusEl.className = 'error'; }}
     if (playBtn) playBtn.disabled = false;
