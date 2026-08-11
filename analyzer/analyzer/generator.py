@@ -335,13 +335,19 @@ class PythonAppGenerator:
 
         (self.output_dir / "package.json").write_text(json.dumps(pkg, indent=2), encoding='utf-8')
 
+    def _product_display_name(self) -> str:
+        """Visible product title: prefer source_application over workflow catalog name."""
+        return (
+            _as_text(self.workflow.get("source_application"), "")
+            or _as_text(self.workflow.get("name"), "App")
+            or "App"
+        )
+
     def _write_main_js(self) -> None:
         start_screen = self.workflow.get("start_screen_id") or \
                        (_screen_id(self.workflow["screens"][0]) if self.workflow.get("screens") else "screen_1")
         start_screen_js = _javascript_literal(_as_text(start_screen))
-        window_title_js = _javascript_literal(
-            _as_text(self.workflow.get("name"), "App") or "App"
-        )
+        window_title_js = _javascript_literal(self._product_display_name())
 
         code = f'''const {{ app, BrowserWindow, ipcMain }} = require('electron');
 const {{ spawn }} = require('child_process');
@@ -780,8 +786,11 @@ app.on('window-all-closed', () => {{
         (self.output_dir / "src" / "main" / "index.js").write_text(code, encoding='utf-8')
 
     def _write_index_html(self) -> None:
-        app_name = html.escape(
-            _as_text(self.workflow.get("name"), "App") or "App",
+        app_name = html.escape(self._product_display_name(), quote=True)
+        catalog = self.workflow.get("catalog") if isinstance(self.workflow.get("catalog"), dict) else {}
+        organization = _as_text((catalog or {}).get("organization"), "") or ""
+        identity_context = html.escape(
+            organization or "Enterprise workspace",
             quote=True,
         )
         document = f'''<!DOCTYPE html>
@@ -802,7 +811,7 @@ app.on('window-all-closed', () => {{
           <span class="identity-mark" aria-hidden="true">IV</span>
           <span class="identity-copy">
             <strong id="application-name">{app_name}</strong>
-            <span class="identity-context">Enterprise workspace</span>
+            <span class="identity-context">{identity_context}</span>
           </span>
         </div>
         <div class="top-bar-controls" aria-label="Application status and user controls">
@@ -882,7 +891,7 @@ app.on('window-all-closed', () => {{
         start_screen = self.workflow.get("start_screen_id") or \
                        (_screen_id(self.workflow["screens"][0]) if self.workflow.get("screens") else "screen_1")
         screen_order = list(screens_config)
-        application_name = _as_text(self.workflow.get("name"), "App") or "App"
+        application_name = self._product_display_name()
 
         code = (
             "const { ipcRenderer } = require('electron');\n\n"

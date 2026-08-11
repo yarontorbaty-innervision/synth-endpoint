@@ -1006,12 +1006,11 @@ def _fallback_value(
 
     hint = f"{slot.hint} {slot.current}".lower()
     if slot.kind == "workflow_name":
-        company = _pick(_COMPANIES, slot, seed, "company")
-        workflow = _pick(_WORKFLOWS, slot, seed, "flow")
-        return f"{company} — {workflow}"
+        return _pick(_APPLICATIONS, slot, seed, "application")
     if slot.kind == "workflow_description":
         return (
             f"Coordinate {_pick(_WORKFLOWS, slot, seed, 'flow').lower()} records "
+            f"in {_pick(_APPLICATIONS, slot, seed, 'application')} "
             f"for {_pick(_COMPANIES, slot, seed, 'company')} regional teams."
         )
     if slot.kind == "workflow_application":

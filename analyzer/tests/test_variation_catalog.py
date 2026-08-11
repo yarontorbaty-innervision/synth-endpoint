@@ -356,7 +356,19 @@ def test_extra_fields_and_requested_dimensions_vary_without_becoming_targets() -
     assert len({workflow["catalog"]["business_profile"] for workflow in workflows}) > 1
     assert len({workflow["style"] for workflow in workflows}) > 1
     assert len({workflow["source_application"] for workflow in workflows}) > 1
-    assert len({workflow["name"] for workflow in workflows}) == len(workflows)
+    company_names = {
+        company
+        for profile in variation_catalog_module._BUSINESS_PROFILES
+        for company in profile["companies"]
+    }
+    for workflow in workflows:
+        application = workflow["source_application"]
+        organization = workflow["catalog"]["organization"]
+        assert workflow["name"] == application
+        assert organization in company_names
+        assert workflow["catalog"]["workflow_kind"]
+        assert application not in company_names
+        assert organization != workflow["name"]
     assert len(labels) > 20
     assert len(placeholders) > 10
     assert len(dropdown_options) > 5

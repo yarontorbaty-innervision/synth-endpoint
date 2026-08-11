@@ -1178,8 +1178,13 @@ def generate_workflow_variation(
 
     workflow = {
         "id": f"variation_{index + 1:04}_{token}",
-        "name": f"{company} — {workflow_kind} {index + 1:04}",
-        "description": f"Operational workflow for {profile['industry'].lower()} in {application}.",
+        # Product title only — workflow/task names stay in description/catalog,
+        # and tenant companies stay in organization context.
+        "name": application,
+        "description": (
+            f"{workflow_kind} in {application} for {company} "
+            f"({profile['industry'].lower()})."
+        ),
         "version": "1.0.0",
         "source_video": None,
         "source_application": application,
@@ -1206,6 +1211,8 @@ def generate_workflow_variation(
         "catalog": {
             "algorithm_version": ALGORITHM_VERSION,
             "business_profile": profile["key"],
+            "organization": company,
+            "workflow_kind": workflow_kind,
             **_GENERATED_CONTENT_PROVENANCE,
             "template_sha256": template_sha256,
             "variation_index": index,
