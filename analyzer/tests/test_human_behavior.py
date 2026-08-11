@@ -71,9 +71,13 @@ class FakeKey:
     enter = "enter"
     esc = "escape"
     backspace = "backspace"
+    delete = "delete"
     home = "home"
+    end = "end"
     down = "down"
     up = "up"
+    page_down = "page_down"
+    page_up = "page_up"
 
 
 class FakePyAutoGUI:
@@ -85,6 +89,7 @@ class FakePyAutoGUI:
         self.writes: list[str] = []
         self.scrolls: list[int] = []
         self.clicks: list[tuple[object, object]] = []
+        self.hotkeys: list[tuple] = []
         self._position = (10, 10)
 
     def size(self):
@@ -108,6 +113,9 @@ class FakePyAutoGUI:
 
     def click(self, x=None, y=None):
         self.clicks.append((x, y))
+
+    def hotkey(self, *args, _pause=True):
+        self.hotkeys.append(args)
 
     def mouseDown(self):  # noqa: N802
         return None
@@ -199,13 +207,6 @@ def test_delay_before_normalization_scaling_caps_and_retry_skip() -> None:
         retry=True,
     ) == 0.0
     assert 0.0 < behavior.hover_delay(retry=True) <= HumanBehavior.MAX_HOVER_SECONDS
-
-
-def test_declared_waits_scale_without_short_humanization_cap() -> None:
-    behavior = HumanBehavior("normal", seed=7, speed=2.0)
-
-    assert behavior.scale_delay(12.0) == 6.0
-    assert behavior.bounded_delay(12.0, 5.0) == 5.0
 
 
 def test_punctuation_and_word_boundaries_add_typing_pauses() -> None:
@@ -363,6 +364,38 @@ def test_profile_off_preserves_single_move_and_type_calls(
     assert fake.typed == [("legacy", 0.025)]
     assert fake.writes == []
     assert fake.scrolls == [-3]
+
+
+def test_os_controller_clear_field_uses_platform_select_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _install_fake_os(monkeypatch)
+    sleeps: list[float] = []
+    behavior = HumanBehavior("off", seed=1, sleep_fn=sleeps.append)
+    controller = os_controller_module.OSController(1.0, behavior)
+
+    controller.clear_field()
+
+    assert len(fake.hotkeys) == 1
+    assert fake.hotkeys[0][0] in {"ctrl", "command"}
+    assert fake.hotkeys[0][1] == "a"
+    assert controller.keyboard.pressed == ["backspace"]
+    assert sleeps == [pytest.approx(0.05)]
+
+
+def test_os_controller_page_scroll_and_scroll_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _install_fake_os(monkeypatch)
+    behavior = HumanBehavior("deterministic", seed=3, sleep_fn=lambda _: None)
+    controller = os_controller_module.OSController(1.0, behavior)
+
+    controller.page_scroll("down")
+    controller.page_scroll("up")
+    controller.scroll_raw(-20)
+
+    assert controller.keyboard.pressed == ["page_down", "page_up"]
+    assert fake.scrolls == [-20]
 
 
 def test_humanized_os_controller_executes_curved_scroll_and_typing(

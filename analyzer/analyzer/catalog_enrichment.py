@@ -1012,12 +1012,11 @@ def _fallback_value(
 
     hint = f"{slot.hint} {slot.current}".lower()
     if slot.kind == "workflow_name":
-        company = _pick(_COMPANIES, slot, seed, "company")
-        workflow = _pick(_WORKFLOWS, slot, seed, "flow")
-        return f"{company} — {workflow}"
+        return _pick(_APPLICATIONS, slot, seed, "application")
     if slot.kind == "workflow_description":
         return (
             f"Coordinate {_pick(_WORKFLOWS, slot, seed, 'flow').lower()} records "
+            f"in {_pick(_APPLICATIONS, slot, seed, 'application')} "
             f"for {_pick(_COMPANIES, slot, seed, 'company')} regional teams."
         )
     if slot.kind == "workflow_application":
@@ -1983,8 +1982,10 @@ def plan_catalog_enrichment(
         status = "partial" if projected_calls or cache_hits else "fallback"
     else:
         status = "ready"
+    projected_batches = sum(item["batches"] for item in workflows_plan)
     return {
         "batch_size": config.batch_size,
+        "batches": projected_batches,
         "cache_hits": cache_hits,
         "dry_run": True,
         "fallback_batches": sum(item["fallback_batches"] for item in workflows_plan),
@@ -1993,6 +1994,7 @@ def plan_catalog_enrichment(
         "max_slots_per_workflow": config.max_slots_per_workflow,
         "max_usd": config.max_usd,
         "model": config.model,
+        "projected_batches": projected_batches,
         "projected_calls": projected_calls,
         "prompt_version": config.prompt_version,
         "reserved_max_usd": round(reserved_usd, 8),

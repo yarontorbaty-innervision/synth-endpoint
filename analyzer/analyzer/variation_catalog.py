@@ -8,11 +8,16 @@ generated apps and 24/7 playback never import or call the enrichment client.
 from __future__ import annotations
 
 import copy
+import ctypes
+import errno
 import hashlib
 import json
+import math
 import os
 import random
+import re
 import shutil
+import sys
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -24,10 +29,42 @@ if TYPE_CHECKING:
     from analyzer.catalog_enrichment import EnrichmentConfig, StructuredOutputClient
 
 CATALOG_FORMAT = "innervision-static-variation-catalog/v1"
-ALGORITHM_VERSION = "2"
+ALGORITHM_VERSION = "3"
 DEFAULT_SEED = 20260806
+CANONICAL_PHASE_ZERO_CATALOG_COUNT = 10
+DEFAULT_ENTRY_WEIGHT = 1.0
+DEFAULT_TARGET_ENVIRONMENTS = ("stage",)
+DURATION_ESTIMATION_VERSION = "1"
 MIN_WAIT_MS = 250
 MAX_WAIT_MS = 2_000
+_BASE_ACTION_OVERHEAD_SECONDS = 0.75
+_POINTER_OVERHEAD_SECONDS = 1.60
+_SELECT_OVERHEAD_SECONDS = 0.25
+_TYPE_COMMIT_OVERHEAD_SECONDS = 0.75
+_NAVIGATION_OVERHEAD_SECONDS = 0.60
+_SCROLL_OVERHEAD_SECONDS = 0.40
+_TYPING_CADENCE_MULTIPLIER = 1.30
+_TYPING_WORD_PAUSE_SECONDS = 0.11
+_TYPING_PUNCTUATION_PAUSE_SECONDS = 0.32
+_TYPING_CORRECTION_SECONDS = 0.13
+_MAX_TYPING_CORRECTIONS = 2
+_ENVIRONMENT_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,63}")
+_POINTER_ACTION_TYPES = {
+    "blur",
+    "check",
+    "click",
+    "double_click",
+    "drag",
+    "drop",
+    "focus",
+    "hover",
+    "right_click",
+    "select",
+    "submit",
+    "toggle",
+    "type",
+    "uncheck",
+}
 _GENERATED_CONTENT_PROVENANCE: dict[str, Any] = {
     "content_origin": "generated",
     "customer_input_pii_sourced": False,
@@ -75,6 +112,29 @@ _BUSINESS_PROFILES: tuple[dict[str, Any], ...] = (
         ),
     },
     {
+        "key": "crm",
+        "industry": "customer relationship operations",
+        "companies": (
+            "Cedar Hollow Client Services",
+            "Marigold Bay Customer Operations",
+            "Slate River Account Services",
+        ),
+        "applications": (
+            "Customer Record Workspace",
+            "Relationship Operations",
+            "Client Service Desk",
+        ),
+        "workflows": ("Lead Intake", "Account Follow-Up", "Contact Record Update"),
+        "screens": (
+            "Representative Sign In",
+            "Customer Dashboard",
+            "Account Search",
+            "Contact Record",
+            "Follow-Up Entry",
+            "Account Summary",
+        ),
+    },
+    {
         "key": "clinic",
         "industry": "clinic administration",
         "companies": (
@@ -113,6 +173,44 @@ _BUSINESS_PROFILES: tuple[dict[str, Any], ...] = (
         ),
     },
     {
+        "key": "hr",
+        "industry": "human resources operations",
+        "companies": (
+            "Birch Meadow People Services",
+            "Clearbrook Workforce Operations",
+            "Juniper Ridge People Administration",
+        ),
+        "applications": ("People Operations Desk", "Workforce Records", "Team Services Hub"),
+        "workflows": ("Employee Onboarding", "Leave Request Review", "Role Change"),
+        "screens": (
+            "Coordinator Sign In",
+            "People Dashboard",
+            "Employee Search",
+            "Employment Record",
+            "Request Review",
+            "Change Confirmation",
+        ),
+    },
+    {
+        "key": "order_entry",
+        "industry": "order entry operations",
+        "companies": (
+            "Amber Grove Order Services",
+            "Pine Crest Trade Operations",
+            "Willow Bend Commerce Services",
+        ),
+        "applications": ("Order Entry Desk", "Sales Order Workspace", "Transaction Intake"),
+        "workflows": ("Sales Order Entry", "Order Revision", "Return Request"),
+        "screens": (
+            "Order Clerk Sign In",
+            "Customer Lookup",
+            "Product Search",
+            "Order Details",
+            "Pricing Review",
+            "Order Confirmation",
+        ),
+    },
+    {
         "key": "logistics",
         "industry": "logistics coordination",
         "companies": (
@@ -129,6 +227,29 @@ _BUSINESS_PROFILES: tuple[dict[str, Any], ...] = (
             "Carrier Selection",
             "Schedule Review",
             "Dispatch Confirmation",
+        ),
+    },
+    {
+        "key": "reporting",
+        "industry": "business reporting operations",
+        "companies": (
+            "Blue Oak Reporting Services",
+            "Golden Field Insights",
+            "Silver Pine Analytics Operations",
+        ),
+        "applications": ("Report Builder", "Metrics Workspace", "Operations Reporting"),
+        "workflows": (
+            "Monthly Report Build",
+            "Dashboard Filter Review",
+            "Report Distribution",
+        ),
+        "screens": (
+            "Analyst Sign In",
+            "Report Library",
+            "Dataset Selection",
+            "Filter Configuration",
+            "Report Preview",
+            "Distribution Confirmation",
         ),
     },
     {
@@ -325,6 +446,176 @@ def _canonical_json_hash(value: Any) -> str:
         sort_keys=True,
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def validate_catalog_output_cache_separation(
+    output_dir: Path,
+    cache_dir: Path,
+) -> None:
+    """Reject equal or nested catalog/cache paths without creating either path."""
+
+    resolved_output = Path(output_dir).expanduser().resolve()
+    resolved_cache = Path(cache_dir).expanduser().resolve()
+    output_key = os.path.normcase(str(resolved_output))
+    cache_key = os.path.normcase(str(resolved_cache))
+    try:
+        common = os.path.commonpath((output_key, cache_key))
+    except ValueError:
+        return
+    if common in {output_key, cache_key}:
+        raise ValueError(
+            "Catalog output and enrichment cache directories must not overlap: "
+            f"{resolved_output} and {resolved_cache}."
+        )
+
+
+def _normalize_target_environments(
+    target_environments: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if isinstance(target_environments, (str, bytes)):
+        raise ValueError("Target environments must be a nonempty sequence of strings.")
+    selected = (
+        DEFAULT_TARGET_ENVIRONMENTS
+        if target_environments is None
+        else tuple(target_environments)
+    )
+    if not selected:
+        raise ValueError("Target environments must contain at least one environment.")
+
+    normalized: list[str] = []
+    for environment in selected:
+        if not isinstance(environment, str):
+            raise ValueError("Target environments must be strings.")
+        value = environment.strip()
+        if not value or _ENVIRONMENT_RE.fullmatch(value) is None:
+            raise ValueError(
+                "Target environments must be 1 to 64 characters and use only "
+                "letters, digits, dots, underscores, or hyphens."
+            )
+        if value not in normalized:
+            normalized.append(value)
+    return tuple(normalized)
+
+
+def _normalize_entry_weight(weight: float) -> float:
+    if isinstance(weight, bool):
+        raise ValueError("Catalog entry weight must be a finite positive number.")
+    try:
+        normalized = float(weight)
+    except (TypeError, ValueError) as error:
+        raise ValueError("Catalog entry weight must be a finite positive number.") from error
+    if not math.isfinite(normalized) or normalized <= 0:
+        raise ValueError("Catalog entry weight must be a finite positive number.")
+    return normalized
+
+
+def _normalized_delay_seconds(value: Any) -> float:
+    try:
+        delay = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(delay) or delay <= 0:
+        return 0.0
+    return delay / 1000.0 if delay > 10.0 else delay
+
+
+def _wait_duration_seconds(value: Any) -> float:
+    try:
+        duration_ms = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(duration_ms) or duration_ms <= 0:
+        return 0.0
+    return duration_ms / 1000.0
+
+
+def _typing_characters_per_second(value: Any) -> float:
+    try:
+        speed = float(value)
+    except (TypeError, ValueError):
+        speed = 6.0
+    if not math.isfinite(speed) or speed <= 0:
+        speed = 6.0
+    if speed > 20.0:
+        speed /= 12.0
+    return min(10.0, max(2.5, speed))
+
+
+def _typing_duration_seconds(action: Mapping[str, Any]) -> float:
+    text = str(action.get("value") or action.get("text") or "")
+    characters_per_second = _typing_characters_per_second(action.get("typing_speed"))
+    cadence = len(text) * _TYPING_CADENCE_MULTIPLIER / characters_per_second
+    word_pauses = sum(character.isspace() for character in text)
+    punctuation_pauses = sum(character in ".,!?;:" for character in text)
+    correction_candidates = sum(character.isalpha() for character in text)
+    corrections = min(_MAX_TYPING_CORRECTIONS, correction_candidates)
+    return (
+        cadence
+        + word_pauses * _TYPING_WORD_PAUSE_SECONDS
+        + punctuation_pauses * _TYPING_PUNCTUATION_PAUSE_SECONDS
+        + corrections * _TYPING_CORRECTION_SECONDS
+    )
+
+
+def duration_estimation_contract() -> dict[str, Any]:
+    """Return the versioned constants used for catalog duration estimates."""
+
+    return {
+        "base_action_overhead_seconds": _BASE_ACTION_OVERHEAD_SECONDS,
+        "delay_before_units": "seconds_when_at_most_10_otherwise_milliseconds",
+        "navigation_overhead_seconds": _NAVIGATION_OVERHEAD_SECONDS,
+        "pointer_overhead_seconds": _POINTER_OVERHEAD_SECONDS,
+        "rounding": "ceiling_seconds",
+        "scroll_overhead_seconds": _SCROLL_OVERHEAD_SECONDS,
+        "select_overhead_seconds": _SELECT_OVERHEAD_SECONDS,
+        "type_commit_overhead_seconds": _TYPE_COMMIT_OVERHEAD_SECONDS,
+        "typing_cadence_multiplier": _TYPING_CADENCE_MULTIPLIER,
+        "typing_correction_seconds": _TYPING_CORRECTION_SECONDS,
+        "typing_max_corrections": _MAX_TYPING_CORRECTIONS,
+        "typing_punctuation_pause_seconds": _TYPING_PUNCTUATION_PAUSE_SECONDS,
+        "typing_speed_units": "wpm_when_above_20_otherwise_characters_per_second",
+        "typing_word_pause_seconds": _TYPING_WORD_PAUSE_SECONDS,
+        "version": DURATION_ESTIMATION_VERSION,
+        "wait_units": "milliseconds",
+    }
+
+
+def estimate_expected_duration_seconds(workflow: Mapping[str, Any]) -> int:
+    """Return a deterministic conservative whole-second playback estimate.
+
+    Version 1 sums every explicit pre-action delay, wait duration, a bounded
+    per-action allowance, pointer/select/navigation/scroll overhead, and typed
+    text cadence derived from its length and declared speed. The result is
+    rounded up so a fractional second is never discarded.
+    """
+
+    actions = workflow.get("actions")
+    if not isinstance(actions, list):
+        raise ValueError("Workflow actions must be a list.")
+
+    total = 0.0
+    for action in actions:
+        if not isinstance(action, Mapping):
+            continue
+        action_type = str(action.get("type") or "").strip().lower()
+        total += _BASE_ACTION_OVERHEAD_SECONDS
+        total += _normalized_delay_seconds(action.get("delay_before", 0))
+
+        if action_type == "wait":
+            total += _wait_duration_seconds(action.get("duration", 0))
+        if action_type in _POINTER_ACTION_TYPES:
+            total += _POINTER_OVERHEAD_SECONDS
+        if action_type == "select":
+            total += _SELECT_OVERHEAD_SECONDS
+        elif action_type == "type":
+            total += _TYPE_COMMIT_OVERHEAD_SECONDS
+            total += _typing_duration_seconds(action)
+        elif action_type == "navigate":
+            total += _NAVIGATION_OVERHEAD_SECONDS
+        elif action_type == "scroll":
+            total += _SCROLL_OVERHEAD_SECONDS
+
+    return max(1, math.ceil(total))
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -887,8 +1178,13 @@ def generate_workflow_variation(
 
     workflow = {
         "id": f"variation_{index + 1:04}_{token}",
-        "name": f"{company} — {workflow_kind} {index + 1:04}",
-        "description": f"Operational workflow for {profile['industry'].lower()} in {application}.",
+        # Product title only — workflow/task names stay in description/catalog,
+        # and tenant companies stay in organization context.
+        "name": application,
+        "description": (
+            f"{workflow_kind} in {application} for {company} "
+            f"({profile['industry'].lower()})."
+        ),
         "version": "1.0.0",
         "source_video": None,
         "source_application": application,
@@ -915,6 +1211,8 @@ def generate_workflow_variation(
         "catalog": {
             "algorithm_version": ALGORITHM_VERSION,
             "business_profile": profile["key"],
+            "organization": company,
+            "workflow_kind": workflow_kind,
             **_GENERATED_CONTENT_PROVENANCE,
             "template_sha256": template_sha256,
             "variation_index": index,
@@ -1014,6 +1312,123 @@ def _catalog_owned(output_dir: Path) -> bool:
     return catalog_format == CATALOG_FORMAT
 
 
+def _immutable_publish_exists_error(destination: Path) -> FileExistsError:
+    return FileExistsError(
+        errno.EEXIST,
+        f"Refusing to replace immutable catalog output: {destination}.",
+        str(destination),
+    )
+
+
+def _raise_immutable_publish_error(
+    destination: Path,
+    error_number: int,
+) -> None:
+    if error_number in {errno.EEXIST, errno.ENOTEMPTY}:
+        raise _immutable_publish_exists_error(destination)
+    normalized_error = error_number or errno.EIO
+    raise OSError(
+        normalized_error,
+        os.strerror(normalized_error),
+        str(destination),
+    )
+
+
+def _publish_directory_no_replace_posix(source: Path, destination: Path) -> None:
+    libc: Any = ctypes.CDLL(None, use_errno=True)
+    source_bytes = os.fsencode(source)
+    destination_bytes = os.fsencode(destination)
+    ctypes.set_errno(0)
+    if sys.platform.startswith("linux"):
+        renameat2 = getattr(libc, "renameat2", None)
+        if renameat2 is None:
+            raise OSError(
+                errno.ENOSYS,
+                "Atomic no-replace directory publication is unavailable.",
+                str(destination),
+            )
+        renameat2.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        renameat2.restype = ctypes.c_int
+        result = renameat2(
+            -100,  # AT_FDCWD
+            source_bytes,
+            -100,  # AT_FDCWD
+            destination_bytes,
+            1,  # RENAME_NOREPLACE
+        )
+    elif sys.platform == "darwin":
+        renamex_np = getattr(libc, "renamex_np", None)
+        if renamex_np is None:
+            raise OSError(
+                errno.ENOSYS,
+                "Atomic no-replace directory publication is unavailable.",
+                str(destination),
+            )
+        renamex_np.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        renamex_np.restype = ctypes.c_int
+        result = renamex_np(
+            source_bytes,
+            destination_bytes,
+            0x00000004,  # RENAME_EXCL
+        )
+    else:
+        raise OSError(
+            errno.ENOTSUP,
+            "Atomic no-replace directory publication is unsupported on this platform.",
+            str(destination),
+        )
+    if result != 0:
+        _raise_immutable_publish_error(destination, ctypes.get_errno())
+
+
+def _publish_directory_no_replace_windows(source: Path, destination: Path) -> None:
+    win_dll: Any = getattr(ctypes, "WinDLL")
+    kernel32: Any = win_dll("kernel32", use_last_error=True)
+    move_file_ex = kernel32.MoveFileExW
+    move_file_ex.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_uint,
+    ]
+    move_file_ex.restype = ctypes.c_int
+    if move_file_ex(str(source), str(destination), 0x00000008):  # MOVEFILE_WRITE_THROUGH
+        return
+
+    get_last_error: Any = getattr(ctypes, "get_last_error")
+    error_number = int(get_last_error())
+    if error_number in {5, 80, 183} and os.path.lexists(destination):
+        raise _immutable_publish_exists_error(destination)
+    format_error: Any = getattr(ctypes, "FormatError")
+    raise OSError(
+        error_number,
+        format_error(error_number),
+        str(destination),
+    )
+
+
+def publish_directory_no_replace(source: Path, destination: Path) -> None:
+    """Atomically publish one directory while refusing every existing destination."""
+
+    source_path = Path(os.path.abspath(os.fspath(source)))
+    destination_path = Path(os.path.abspath(os.fspath(destination)))
+    if not source_path.is_dir():
+        raise FileNotFoundError(f"Staged catalog directory does not exist: {source_path}.")
+    if os.name == "nt":
+        _publish_directory_no_replace_windows(source_path, destination_path)
+    else:
+        _publish_directory_no_replace_posix(source_path, destination_path)
+
+
 def _install_staged_catalog(
     staging_dir: Path,
     output_dir: Path,
@@ -1073,14 +1488,19 @@ def plan_variation_catalog(
     count: int = 300,
     seed: int = DEFAULT_SEED,
     base_workflow_paths: Sequence[Path] | None = None,
-    enrichment_config: EnrichmentConfig,
+    enrichment_config: EnrichmentConfig | None = None,
+    materialize_apps: bool = False,
+    target_environments: Sequence[str] | None = None,
+    weight: float = DEFAULT_ENTRY_WEIGHT,
 ) -> dict[str, Any]:
     """Return a read-only slot/cache/cost plan without writing or calling Gemini."""
 
     if count < 1:
         raise ValueError("Catalog count must be at least one.")
+    normalized_environments = _normalize_target_environments(target_environments)
+    normalized_weight = _normalize_entry_weight(weight)
     templates = _load_templates(base_workflow_paths)
-    workflows = []
+    workflows: list[dict[str, Any]] = []
     for index in range(count):
         template = templates[(seed + index) % len(templates)]
         workflows.append(
@@ -1092,9 +1512,52 @@ def plan_variation_catalog(
             )
         )
 
-    from analyzer.catalog_enrichment import plan_catalog_enrichment
+    entries = [
+        {
+            "expected_duration_seconds": estimate_expected_duration_seconds(workflow),
+            "id": workflow["id"],
+            "index": index,
+            "target_environments": list(normalized_environments),
+            "weight": normalized_weight,
+        }
+        for index, workflow in enumerate(workflows)
+    ]
+    enrichment_plan: dict[str, Any]
+    if enrichment_config is None:
+        enrichment_plan = {
+            "enabled": False,
+            "projected_calls": 0,
+            "status": "disabled",
+        }
+        plan: dict[str, Any] = {
+            "projected_calls": 0,
+            "status": "ready",
+            "workflow_count": count,
+        }
+    else:
+        from analyzer.catalog_enrichment import plan_catalog_enrichment
 
-    return plan_catalog_enrichment(workflows, enrichment_config)
+        enrichment_plan = plan_catalog_enrichment(workflows, enrichment_config)
+        enrichment_plan = {"enabled": True, **enrichment_plan}
+        plan = dict(enrichment_plan)
+
+    return {
+        **plan,
+        "algorithm_version": ALGORITHM_VERSION,
+        "catalog_format": CATALOG_FORMAT,
+        "count": count,
+        "dry_run": True,
+        "duration_estimation": duration_estimation_contract(),
+        "enrichment": enrichment_plan,
+        "entries": entries,
+        "materialized_apps": materialize_apps,
+        "seed": seed,
+        "target_environments": list(normalized_environments),
+        "total_expected_duration_seconds": sum(
+            entry["expected_duration_seconds"] for entry in entries
+        ),
+        "weight": normalized_weight,
+    }
 
 
 def generate_variation_catalog(
@@ -1106,42 +1569,67 @@ def generate_variation_catalog(
     materialize_apps: bool = False,
     enrichment_config: EnrichmentConfig | None = None,
     enrichment_client: StructuredOutputClient | None = None,
+    target_environments: Sequence[str] | None = None,
+    weight: float = DEFAULT_ENTRY_WEIGHT,
+    immutable_output: bool = False,
 ) -> dict[str, Any]:
     """Generate workflows and an optional Electron source tree for every entry.
 
     Existing generated catalog directories are replaced only when their
-    ``manifest.json`` identifies them as owned by this generator.
+    ``manifest.json`` identifies them as owned by this generator. Immutable
+    publication uses the host's atomic no-replace rename primitive.
     """
 
     if count < 1:
         raise ValueError("Catalog count must be at least one.")
+    normalized_environments = _normalize_target_environments(target_environments)
+    normalized_weight = _normalize_entry_weight(weight)
     output_dir = Path(output_dir).expanduser().resolve()
-    templates = _load_templates(base_workflow_paths)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    generated_paths = (output_dir / "workflows", output_dir / "apps")
-    if any(path.exists() for path in generated_paths) and not _catalog_owned(output_dir):
-        raise FileExistsError(
-            f"Refusing to replace unowned workflows/apps directories in {output_dir}."
+    if enrichment_config is not None:
+        validate_catalog_output_cache_separation(
+            output_dir,
+            enrichment_config.cache_dir,
         )
+    if immutable_output:
+        if os.path.lexists(output_dir):
+            raise _immutable_publish_exists_error(output_dir)
+        output_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging_dir = (
+            output_dir.parent
+            / f".{output_dir.name or 'catalog'}.variation-catalog-{uuid.uuid4().hex}"
+        )
+    else:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        generated_paths = (output_dir / "workflows", output_dir / "apps")
+        if any(path.exists() for path in generated_paths) and not _catalog_owned(output_dir):
+            raise FileExistsError(
+                f"Refusing to replace unowned workflows/apps directories in {output_dir}."
+            )
+        staging_dir = output_dir / f".variation-catalog-{uuid.uuid4().hex}"
 
-    staging_dir = output_dir / f".variation-catalog-{uuid.uuid4().hex}"
+    templates = _load_templates(base_workflow_paths)
     workflows_dir = staging_dir / "workflows"
     apps_dir = staging_dir / "apps"
-    workflows_dir.mkdir(parents=True)
-    if materialize_apps:
-        apps_dir.mkdir(parents=True)
+    try:
+        workflows_dir.mkdir(parents=True)
+        if materialize_apps:
+            apps_dir.mkdir(parents=True)
 
-    entries: list[dict[str, Any]] = []
-    enricher = None
-    if enrichment_config is not None:
-        from analyzer.catalog_enrichment import CatalogEnricher
+        entries: list[dict[str, Any]] = []
+        enricher = None
+        if enrichment_config is not None:
+            from analyzer.catalog_enrichment import CatalogEnricher
 
-        enrichment_config = replace(
-            enrichment_config,
-            usage_path=staging_dir / "enrichment-usage.jsonl",
-        )
-        enricher = CatalogEnricher(enrichment_config, client=enrichment_client)
+            enrichment_config = replace(
+                enrichment_config,
+                usage_path=staging_dir / "enrichment-usage.jsonl",
+            )
+            enricher = CatalogEnricher(enrichment_config, client=enrichment_client)
+    except BaseException:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+        raise
+
     try:
         for index in range(count):
             template = templates[(seed + index) % len(templates)]
@@ -1185,13 +1673,16 @@ def generate_variation_catalog(
                 "app_path": app_relative_path,
                 "app_sha256": app_sha256,
                 "business_profile": workflow["catalog"]["business_profile"],
+                "expected_duration_seconds": estimate_expected_duration_seconds(workflow),
                 "extra_field_count": extra_field_count,
                 "id": workflow["id"],
                 "index": index,
                 "name": workflow["name"],
                 "screen_count": len(workflow["screens"]),
                 "style": workflow["style"],
+                "target_environments": list(normalized_environments),
                 "template_sha256": template.sha256,
+                "weight": normalized_weight,
                 "workflow_path": workflow_path.relative_to(staging_dir).as_posix(),
                 "workflow_sha256": sha256_file(workflow_path),
             }
@@ -1200,12 +1691,28 @@ def generate_variation_catalog(
                 entry["enrichment_sha256"] = enrichment_report.enrichment_sha256
             entries.append(entry)
 
-        entry_hashes = [entry["workflow_sha256"] for entry in entries]
+        catalog_identity = {
+            "algorithm_version": ALGORITHM_VERSION,
+            "entries": [
+                {
+                    "app_sha256": entry["app_sha256"],
+                    "expected_duration_seconds": entry["expected_duration_seconds"],
+                    "id": entry["id"],
+                    "target_environments": entry["target_environments"],
+                    "weight": entry["weight"],
+                    "workflow_sha256": entry["workflow_sha256"],
+                }
+                for entry in entries
+            ],
+            "materialized_apps": materialize_apps,
+            "target_environments": list(normalized_environments),
+        }
         manifest = {
             "algorithm_version": ALGORITHM_VERSION,
             "catalog_format": CATALOG_FORMAT,
-            "catalog_sha256": _canonical_json_hash(entry_hashes),
+            "catalog_sha256": _canonical_json_hash(catalog_identity),
             "count": count,
+            "duration_estimation": duration_estimation_contract(),
             "entries": entries,
             "enrichment": (
                 enricher.manifest_summary()
@@ -1213,8 +1720,10 @@ def generate_variation_catalog(
                 else {"enabled": False, "status": "disabled"}
             ),
             **_GENERATED_CONTENT_PROVENANCE,
+            "immutable_output": immutable_output,
             "materialized_apps": materialize_apps,
             "seed": seed,
+            "target_environments": list(normalized_environments),
             "templates": [
                 {
                     "name": template.path.name,
@@ -1222,17 +1731,23 @@ def generate_variation_catalog(
                 }
                 for template in templates
             ],
+            "total_expected_duration_seconds": sum(
+                entry["expected_duration_seconds"] for entry in entries
+            ),
             "wait_bounds_ms": {
                 "maximum": MAX_WAIT_MS,
                 "minimum": MIN_WAIT_MS,
             },
         }
         _write_json(staging_dir / "manifest.json", manifest)
-        _install_staged_catalog(
-            staging_dir,
-            output_dir,
-            materialize_apps=materialize_apps,
-        )
+        if immutable_output:
+            publish_directory_no_replace(staging_dir, output_dir)
+        else:
+            _install_staged_catalog(
+                staging_dir,
+                output_dir,
+                materialize_apps=materialize_apps,
+            )
         return manifest
     finally:
         if staging_dir.exists():

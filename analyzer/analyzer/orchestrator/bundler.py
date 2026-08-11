@@ -24,6 +24,7 @@ MODULE_ORDER = [
 ]
 
 _IMPORT_RE = re.compile(r"^(?:import |from (?!\.))")
+_RELATIVE_IMPORT_RE = re.compile(r"^from \.")
 
 
 def bundle(output: Path) -> None:
@@ -45,6 +46,8 @@ def bundle(output: Path) -> None:
                 if line not in future_import_set:
                     future_import_set.add(line)
                     future_imports.append(line)
+            elif _RELATIVE_IMPORT_RE.match(line):
+                continue
             elif _IMPORT_RE.match(line):
                 if line not in seen_import_set:
                     seen_import_set.add(line)

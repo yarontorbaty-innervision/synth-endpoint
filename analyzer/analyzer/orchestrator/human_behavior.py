@@ -109,6 +109,47 @@ def is_password_action(
     return False
 
 
+def is_date_action(
+    workflow: Mapping[str, Any],
+    action: Mapping[str, Any],
+    target: str | None = None,
+) -> bool:
+    """Return whether a typing action targets a native date control."""
+    declared_type = str(
+        action.get("element_type")
+        or action.get("input_type")
+        or action.get("target_type")
+        or ""
+    ).lower()
+    if declared_type in {"date", "date_picker"}:
+        return True
+
+    target_id = str(
+        target
+        or action.get("target_element_id")
+        or action.get("element_id")
+        or ""
+    )
+    action_screen_id = action.get("screen_id") or action.get("screen")
+    for screen in workflow.get("screens") or []:
+        if not isinstance(screen, Mapping):
+            continue
+        screen_id = screen.get("id") or screen.get("screen_id")
+        if action_screen_id and screen_id != action_screen_id:
+            continue
+        for element in screen.get("elements") or []:
+            if not isinstance(element, Mapping):
+                continue
+            element_id = str(element.get("id") or element.get("element_id") or "")
+            if element_id != target_id:
+                continue
+            element_type = str(
+                element.get("type") or element.get("element_type") or ""
+            ).lower()
+            return element_type in {"date", "date_picker"}
+    return False
+
+
 class HumanBehavior:
     """Plans reproducible mouse, keyboard, pause, and scroll behavior."""
 
@@ -269,14 +310,10 @@ class HumanBehavior:
     def tuning(self) -> dict[str, Any]:
         return self._TUNING.get(self.profile, {})
 
-    def scale_delay(self, seconds: Any) -> float:
-        """Scale a delay by playback speed without applying a hard cap."""
-        value = max(0.0, self._finite_float(seconds, 0.0))
-        return value / self.speed
-
     def bounded_delay(self, seconds: Any, cap: float) -> float:
         """Scale a delay by playback speed and clamp it to a hard cap."""
-        return min(max(0.0, cap), self.scale_delay(seconds))
+        value = max(0.0, self._finite_float(seconds, 0.0))
+        return min(max(0.0, cap), value / self.speed)
 
     def normalize_delay_before(self, value: Any) -> float:
         """Normalize action delay_before; values above 10 are milliseconds."""

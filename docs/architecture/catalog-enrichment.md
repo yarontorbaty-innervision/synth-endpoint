@@ -32,13 +32,32 @@ The generated workflow contains no client, credential, prompt, or callable model
 
 ## CLI
 
-Static generation remains the default:
+Static generation remains the canonical Phase 0 default:
 
 ```bash
-python scripts/generate-variation-catalog.py --count 300 --apps --output variation-catalog
+innervision-analyze catalog build --count 10 --apps --output variation-catalog
 ```
 
-Opt in to generation-time enrichment:
+`innervision-analyze catalog build` defaults to an immutable ten-scenario
+catalog. Opt in to generation-time enrichment without changing that baseline:
+
+```bash
+GEMINI_API_KEY=... innervision-analyze catalog build \
+  --count 10 \
+  --apps \
+  --enrich \
+  --model gemini-3.5-flash-lite \
+  --cache ~/.cache/innervision/catalog-enrichment \
+  --budget 10.00 \
+  --output variation-catalog
+```
+
+`GEMINI_API_KEY` is read only from the environment. There is no enrichment API-key argument, and the key is never placed in URLs, prompts, logs, cache entries, manifests, or exceptions.
+
+Larger catalogs are explicit stress or extended-rotation builds, not the
+canonical Phase 0 catalog. The low-level script retains its historical
+300-workflow default for compatibility. Pin the count and capacity controls
+when intentionally producing a larger enriched catalog:
 
 ```bash
 GEMINI_API_KEY=... python scripts/generate-variation-catalog.py \
@@ -52,31 +71,29 @@ GEMINI_API_KEY=... python scripts/generate-variation-catalog.py \
   --enrichment-max-requests 2500 \
   --enrichment-max-slots 50000 \
   --enrichment-max-slots-per-workflow 512 \
-  --output variation-catalog
+  --output stress-rotation-catalog
 ```
 
-`GEMINI_API_KEY` is read only from the environment. There is no enrichment API-key argument, and the key is never placed in URLs, prompts, logs, cache entries, manifests, or exceptions.
-
-The request, catalog-slot, and per-workflow-slot defaults remain conservative. The explicit values above are the validated capacity profile for a complete 300-workflow plan; `--enrichment-max-usd 10.00` covers the conservative reserved-cost envelope, while actual billed cost is recorded separately.
+The request, catalog-slot, and per-workflow-slot defaults remain conservative. The explicit stress-build values above are the validated capacity profile for a complete 300-workflow plan; `--enrichment-max-usd 10.00` covers the conservative reserved-cost envelope, while actual billed cost is recorded separately.
 
 - `--enrichment-max-requests` caps logical client invocations across the catalog (default `1000`).
 - `--enrichment-max-slots` caps all detected visible slots across the catalog (default `20000`).
 - `--enrichment-max-slots-per-workflow` rejects oversized individual workflows into deterministic fallback without spending (default `512`).
 
-Inspect a plan without writing the catalog, creating the cache, or calling a model:
+Inspect a plan without writing the catalog, creating or modifying the cache, or calling a model. The catalog output and cache must be disjoint; equal or nested paths are rejected before catalog, cache, or model activity:
 
 ```bash
-python scripts/generate-variation-catalog.py \
-  --count 300 \
+innervision-analyze catalog build \
+  --count 10 \
   --plan \
-  --enrichment-max-usd 10.00 \
-  --enrichment-batch-size 20 \
-  --enrichment-max-requests 2500 \
-  --enrichment-max-slots 50000 \
-  --enrichment-max-slots-per-workflow 512
+  --enrich \
+  --model gemini-3.5-flash-lite \
+  --cache ~/.cache/innervision/catalog-enrichment \
+  --budget 10.00 \
+  --json
 ```
 
-`--dry-run` is an alias for `--plan`. The JSON plan reports detected slots, existing cache hits, projected calls, fallback batches, and the conservatively reserved maximum cost.
+`--dry-run` is an alias for `--plan`. The JSON and human summaries preserve the selected model, detected slots, projected batches and calls, existing cache hits, fallback batches, and the conservatively reserved maximum cost. Because enrichment can change typed-text length, the plan labels its duration estimate as pre-enrichment; a published manifest records the duration recomputed from finalized workflows.
 
 ## Allowlisted Slots
 

@@ -118,7 +118,7 @@ llm = LLMDataGenerator(model="gemini-3.5-flash-lite")
 data = await llm.generate_dataset("Restaurant POS", "vendor_name", count=20)
 ```
 
-`gemini-3.5-flash-lite` is the active Gemini default. Existing interactive analyzer commands may still supply their provider credential through their established interfaces; new catalog realism enrichment is stricter and reads `GEMINI_API_KEY` from the environment only.
+`gemini-3.5-flash-lite` is the active Gemini default. Interactive analyzer commands and catalog realism enrichment read `GEMINI_API_KEY` from the environment only; credential-valued CLI options are rejected. `LLMDataGenerator(api_key=...)` remains supported for trusted programmatic callers.
 
 ### Static Fallback (`DataGenerator`)
 Generates realistic data without LLM:

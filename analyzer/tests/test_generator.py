@@ -143,6 +143,124 @@ def _read_js_constant(source: str, name: str) -> object:
     return json.loads(serialized)
 
 
+def _run_generated_main_harness(
+    node: str,
+    main_js: Path,
+    scenario: str,
+) -> dict:
+    harness = r"""
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const { EventEmitter } = require('events');
+
+const mainPath = process.argv[1];
+const scenario = process.argv[2];
+const source = fs.readFileSync(mainPath, 'utf8');
+const handlers = {};
+const exitCodes = [];
+let quitCalls = 0;
+let child = null;
+let spawnCall = null;
+
+const app = {
+  commandLine: { hasSwitch: () => false },
+  exit: (code) => { exitCodes.push(code); },
+  on: () => {},
+  quit: () => { quitCalls += 1; },
+  whenReady: () => ({ then: () => {} }),
+};
+const ipcMain = {
+  handle: (name, handler) => { handlers[name] = handler; },
+  on: () => {},
+};
+function spawn(command, args, options) {
+  spawnCall = { command, args, options };
+  if (scenario === 'spawn-throw') {
+    throw new Error('synchronous spawn failure');
+  }
+  child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.kill = () => {};
+  return child;
+}
+const generatedProcess = {
+  argv: ['electron', mainPath, '--auto-run'],
+  env: {
+    PATH: '/usr/bin',
+    SYNTH_PYTHON_EXECUTABLE: '/opt/synth/python',
+    GEMINI_API_KEY: 'node-harness-secret',
+  },
+  pid: 4321,
+  platform: 'linux',
+  kill: () => {},
+};
+const generatedFs = {
+  chmodSync: () => {},
+  existsSync: () => false,
+  readFileSync: () => '{}',
+  unlinkSync: () => {},
+  writeFileSync: () => {},
+};
+const context = {
+  BrowserWindow: function BrowserWindow() {},
+  Buffer,
+  URL,
+  __dirname: path.dirname(mainPath),
+  app,
+  clearTimeout,
+  console: { error: () => {}, log: () => {} },
+  process: generatedProcess,
+  require: (name) => {
+    if (name === 'electron') return { app, BrowserWindow: context.BrowserWindow, ipcMain };
+    if (name === 'child_process') return { spawn };
+    if (name === 'fs') return generatedFs;
+    if (name === 'os') return { tmpdir: () => '/tmp' };
+    return require(name);
+  },
+  setTimeout,
+};
+
+vm.runInNewContext(source, context, { filename: mainPath });
+
+(async () => {
+  const result = await handlers['start-orchestrator'](null, {
+    geminiModel: 'gemini-3.5-flash-lite',
+    provider: 'gemini',
+    verify: true,
+    verifySampleRate: 0.25,
+  });
+  if (scenario === 'spawn-error') {
+    child.emit('error', new Error('asynchronous spawn failure'));
+  } else if (scenario === 'close-9') {
+    child.emit('close', 9);
+  } else if (scenario === 'close-0') {
+    child.emit('close', 0);
+  }
+  process.stdout.write(JSON.stringify({
+    args: spawnCall ? spawnCall.args : [],
+    command: spawnCall ? spawnCall.command : null,
+    env: spawnCall ? spawnCall.options.env : {},
+    exitCodes,
+    quitCalls,
+    result,
+  }));
+})().catch((error) => {
+  process.stderr.write(error.stack || String(error));
+  process.exitCode = 1;
+});
+"""
+    result = subprocess.run(
+        [node, "-e", harness, str(main_js), scenario],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
 def _reserved_id_workflow() -> dict:
     return {
         "id": "reserved-identifiers",
@@ -303,8 +421,85 @@ def test_materialized_app_has_persistent_shell_and_control_contract(
     assert "const contentBounds = contentVisibleRect ?" in renderer_js
     assert "PYTHONUTF8: '1'" in main_js
     assert "PYTHONIOENCODING: 'utf-8'" in main_js
+    assert (
+        "verifySampleRate: parseFloat(getArgValue('--verify-sample-rate') || '0.10')"
+        in main_js
+    )
+    assert (
+        "Number.isFinite(options.verifySampleRate) ? options.verifySampleRate : 0.10"
+        in main_js
+    )
+    assert (
+        main_js.count("args.push('--verify-sample-rate', String(verifySampleRate));")
+        == 2
+    )
+    assert "SYNTH_VLM_SAMPLE_RATE: String(verifySampleRate)" in main_js
+    assert (
+        "process.env.SYNTH_PYTHON_EXECUTABLE || (isWin ? 'python' : 'python3')"
+        in main_js
+    )
+    assert "app.exit(Number.isInteger(code) ? code : 1)" in main_js
+    assert "exitAutoRun(exitCode);" in main_js
     assert 'data-shell-mode="enterprise"' in index_html
     assert "shell.dataset.shellMode = screen.minimalShell ? 'minimal' : 'enterprise'" in renderer_js
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None,
+    reason="Node.js is required for generated process lifecycle checks",
+)
+@pytest.mark.parametrize(
+    ("scenario", "expected_exit_code"),
+    [
+        ("spawn-throw", 1),
+        ("spawn-error", 1),
+        ("close-9", 9),
+        ("close-0", 0),
+    ],
+)
+def test_generated_auto_run_exits_with_orchestrator_result(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+    scenario: str,
+    expected_exit_code: int,
+) -> None:
+    app_dir = _materialize(tmp_path, enterprise_workflow, f"lifecycle-{scenario}")
+    main_js = app_dir / "src/main/index.js"
+    node = shutil.which("node")
+    assert node is not None
+
+    payload = _run_generated_main_harness(node, main_js, scenario)
+
+    assert payload["exitCodes"] == [expected_exit_code]
+    assert payload["quitCalls"] == 0
+    if scenario == "spawn-throw":
+        assert payload["result"]["success"] is False
+    else:
+        assert payload["result"]["success"] is True
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None,
+    reason="Node.js is required for generated spawn environment checks",
+)
+def test_generated_python_fallback_prefers_inherited_executable_and_keeps_keys_in_env(
+    tmp_path: Path,
+    enterprise_workflow: dict,
+) -> None:
+    app_dir = _materialize(tmp_path, enterprise_workflow, "python-fallback")
+    main_js = app_dir / "src/main/index.js"
+    node = shutil.which("node")
+    assert node is not None
+
+    payload = _run_generated_main_harness(node, main_js, "close-0")
+
+    assert payload["command"] == "/opt/synth/python"
+    assert all(
+        "node-harness-secret" not in str(argument)
+        for argument in payload["args"]
+    )
+    assert payload["env"]["GEMINI_API_KEY"] == "node-harness-secret"
+    assert payload["env"]["SYNTH_PYTHON_EXECUTABLE"] == "/opt/synth/python"
 
 
 @pytest.mark.skipif(
@@ -536,7 +731,7 @@ def test_tabs_only_map_to_reliable_navigation_targets(tmp_path: Path) -> None:
     assert navigation["action-tab"] == "orders"
     assert navigation["declared-tab"] == "orders"
     assert navigation["matched-tab"] == "orders"
-    assert navigation["continue-button"] == "orders"
+    assert "continue-button" not in navigation
 
     ambiguous_workflow = _tab_navigation_workflow()
     ambiguous_workflow["screens"].append(
