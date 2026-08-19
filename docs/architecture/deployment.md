@@ -217,7 +217,7 @@ The resulting current-user task has an `At log on` trigger, the ScheduledTasks `
 
 Use `scripts/windows-worker-bootstrap.ps1` to deploy the committed Phase 0 worker from immutable archives. The VM prerequisites are Python 3.12 at `C:\Python312\python.exe`, working Electron and Innervision Desktop installations, the target local account (default `COMPUTERNAME\qaadmin`) logged into its desktop session, and the retained `InnervisionSynth24x7` task. The script requires explicit paths for Electron and Desktop because Custom Script Extension runs as LocalSystem and its `LOCALAPPDATA` does not belong to the interactive user.
 
-Package the repository revision as one ZIP and the materialized algorithm-v3 catalog as a second ZIP. The source archive must contain all six committed `scripts/windows-worker-*.ps1` runtime files, including the qualification harness and operator launcher; bootstrap requires and copies each into the promoted bundle. Distribute each SHA-256 independently through the deployment configuration or release metadata. A hash calculated from an archive after it is downloaded to the endpoint is not a trust check.
+Package the repository revision as one ZIP and the materialized algorithm-v3 catalog as a second ZIP. The source archive must contain all six committed `scripts/windows-worker-*.ps1` runtime files, including the qualification harness and operator launcher, plus `scripts/windows-synth-fullscreen.ps1`; bootstrap requires and copies each into the promoted bundle. Distribute each SHA-256 independently through the deployment configuration or release metadata. A hash calculated from an archive after it is downloaded to the endpoint is not a trust check.
 
 Configure Custom Script Extension to download `windows-worker-bootstrap.ps1`, the source ZIP, and the catalog ZIP. Put any private `fileUris` and `commandToExecute` in protected settings, or use the extension's managed identity support; the command itself contains only local paths and public configuration. Do not pass an API key, SAS, bearer token, package-index credential, or other secret to the script.
 
@@ -237,6 +237,8 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
   -TargetUser "$env:COMPUTERNAME\qaadmin" `
   -TaskName 'Innervision Synth Worker' `
   -DisplayRecoveryTaskName 'Innervision Display Recovery' `
+  -FullscreenTaskName 'Innervision Synth Fullscreen' `
+  -FullscreenCropBottomPixels 200 `
   -TargetEnvironment stage
 ```
 
@@ -257,19 +259,24 @@ C:\qa\phase0-v3\
   setup.json
 ```
 
-`source`, `catalog`, `venv`, and `scripts` are promoted together by one same-volume directory rename. The output root is stable across releases. Before promotion, the script verifies that `output\STOP` is absent. It then stops and disables—but does not delete—`InnervisionSynth24x7`, promotes the bundle, repeats import and catalog validation from the promoted paths, and registers `Innervision Display Recovery` for the target user's interactive token. That at-logon task runs the exact action `%SystemRoot%\System32\DisplaySwitch.exe /external`. After running and verifying display recovery, bootstrap registers `Innervision Synth Worker` for the same user with a 30-second at-logon trigger delay (`PT30S`) and waits the same 30 seconds before its immediate cutover start. The delay lets display selection settle before the worker's fail-closed GUI preflight. The worker action pins deterministic playback, contains no secret, runs without a duration limit, uses the canonical launcher's 5-to-60-second inner Python recovery loop, and retains one-minute Task Scheduler recovery for launcher failure. Because an interactive token must already exist, inability to run display recovery or reach the worker task's running state is a failed deployment, not a deferred Session 0 launch.
+`source`, `catalog`, `venv`, and `scripts` are promoted together by one same-volume directory rename. The output root is stable across releases. Before promotion, the script verifies that `output\STOP` is absent. It then stops and disables—but does not delete—`InnervisionSynth24x7`, promotes the bundle, repeats import and catalog validation from the promoted paths, and registers `Innervision Display Recovery` for the target user's interactive token. That at-logon task runs the exact action `%SystemRoot%\System32\DisplaySwitch.exe /external`.
 
-`setup.json` is written atomically and contains only non-secret deployment metadata, including `display_recovery_task_name` and `worker_trigger_delay_seconds`; the bootstrap also emits the same record as compact JSON on standard output for extension status collection. It does not record archive download locations, an argv transcript, process environment values, or extension settings. Any failure after cutover begins stops and disables the new worker, restores the prior `current` bundle if one existed, and re-enables and starts the retained legacy task. The display-recovery task remains registered because it also protects legacy playback after reboot.
+After display recovery succeeds, bootstrap registers and starts `Innervision Synth Fullscreen` in the same interactive session. The watcher accepts only the configured Electron image, the exact `--synth-worker` marker, and its own session ID. It removes the native menu and frame, fixes the visible viewport at 1920×1080, and extends the window by `FullscreenCropBottomPixels` (default 200) so the generated app's operator-only playback panel is outside the captured display. It writes only compact process/session/window events to `output\fullscreen-watchdog.log`. Do not edit generated catalog files to hide controls: the worker intentionally rejects those changes as `app_hash_mismatch`.
+
+Bootstrap then registers `Innervision Synth Worker` for the same user with a 30-second at-logon trigger delay (`PT30S`) and waits the same 30 seconds before its immediate cutover start. The delay lets display selection and fullscreen recovery settle before the worker's fail-closed GUI preflight. The worker action pins deterministic playback, contains no secret, runs without a duration limit, uses the canonical launcher's 5-to-60-second inner Python recovery loop, and retains one-minute Task Scheduler recovery for launcher failure. Because an interactive token must already exist, inability to run display recovery, keep the fullscreen watcher running, or reach the worker task's running state is a failed deployment, not a deferred Session 0 launch.
+
+`setup.json` is written atomically and contains only non-secret deployment metadata, including `display_recovery_task_name`, `fullscreen_task_name`, `fullscreen_crop_bottom_pixels`, and `worker_trigger_delay_seconds`; the bootstrap also emits the same record as compact JSON on standard output for extension status collection. It does not record archive download locations, an argv transcript, process environment values, or extension settings. Any failure after cutover begins stops and disables the new worker and fullscreen tasks, restores the prior `current` bundle if one existed, and re-enables and starts the retained legacy task. The display-recovery task remains registered because it also protects legacy playback after reboot.
 
 For an explicit rollback after a successful cutover:
 
 ```powershell
 C:\qa\phase0-v3\current\scripts\windows-worker-rollback.ps1 `
   -TaskName 'Innervision Synth Worker' `
+  -FullscreenTaskName 'Innervision Synth Fullscreen' `
   -OldTaskName InnervisionSynth24x7
 ```
 
-The rollback script retains the worker, legacy, and display-recovery task definitions and all deployment artifacts. It stops and disables the new worker before enabling and starting `InnervisionSynth24x7`, preventing both workers from being launched at the next logon while preserving display recovery for legacy playback.
+The rollback script retains the worker, fullscreen, legacy, and display-recovery task definitions and all deployment artifacts. It stops and disables the fullscreen and new worker tasks before enabling and starting `InnervisionSynth24x7`, preventing both workers from being launched at the next logon while preserving display recovery for legacy playback.
 
 ### Windows Phase 0 qualification
 

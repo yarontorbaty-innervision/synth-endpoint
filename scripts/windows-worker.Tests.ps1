@@ -59,6 +59,9 @@ $qualifier = Read-ScriptContract -Path (
 $qualificationLauncher = Read-ScriptContract -Path (
     Join-Path $PSScriptRoot 'windows-worker-qualify-launch.ps1'
 )
+$fullscreen = Read-ScriptContract -Path (
+    Join-Path $PSScriptRoot 'windows-synth-fullscreen.ps1'
+)
 
 $launcherRequiredParameters = @(
     'CatalogRoot',
@@ -338,6 +341,8 @@ foreach ($name in @(
     'TargetUser',
     'TaskName',
     'DisplayRecoveryTaskName',
+    'FullscreenTaskName',
+    'FullscreenCropBottomPixels',
     'OldTaskName',
     'TargetEnvironment'
 )) {
@@ -357,6 +362,12 @@ Assert-True ($bootstrapSource.Contains(
 Assert-True ($bootstrapSource.Contains(
     "[string]`$DisplayRecoveryTaskName = 'Innervision Display Recovery'"
 )) 'bootstrap names the retained display recovery task'
+Assert-True ($bootstrapSource.Contains(
+    "[string]`$FullscreenTaskName = 'Innervision Synth Fullscreen'"
+)) 'bootstrap names the Synth fullscreen task'
+Assert-True ($bootstrapSource.Contains(
+    '[int]$FullscreenCropBottomPixels = 200'
+)) 'bootstrap defaults to cropping the operator-only control panel'
 Assert-True ($bootstrapSource.Contains(
     "[string]`$TargetEnvironment = 'stage'"
 )) 'bootstrap defaults to the explicit stage environment'
@@ -560,14 +571,25 @@ Assert-True ($bootstrapSource.Contains(
 Assert-True ($bootstrapSource.Contains(
     'Start-AndVerifyDisplayRecoveryTask -Name $DisplayRecoveryTaskName'
 )) 'bootstrap runs and verifies display recovery before worker startup'
+Assert-True ($bootstrapSource.Contains(
+    'Start-AndVerifyFullscreenTask -Name $FullscreenTaskName'
+)) 'bootstrap starts and verifies the fullscreen watcher'
 $displayRegistrationCall = $bootstrapSource.IndexOf('Register-DisplayRecoveryTask `')
 $displayStartCall = $bootstrapSource.IndexOf(
     'Start-AndVerifyDisplayRecoveryTask',
     $displayRegistrationCall
 )
+$fullscreenRegistrationCall = $bootstrapSource.IndexOf(
+    'Register-FullscreenTask `',
+    $displayStartCall
+)
+$fullscreenStartCall = $bootstrapSource.IndexOf(
+    'Start-AndVerifyFullscreenTask',
+    $fullscreenRegistrationCall
+)
 $workerRegistrationCall = $bootstrapSource.IndexOf(
     'Register-WorkerTask `',
-    $displayRegistrationCall
+    $fullscreenStartCall
 )
 $workerStartCall = $bootstrapSource.IndexOf(
     'Start-AndVerifyWorkerTask',
@@ -576,9 +598,11 @@ $workerStartCall = $bootstrapSource.IndexOf(
 Assert-True (
     $displayRegistrationCall -ge 0 -and
     $displayStartCall -gt $displayRegistrationCall -and
-    $workerRegistrationCall -gt $displayStartCall -and
+    $fullscreenRegistrationCall -gt $displayStartCall -and
+    $fullscreenStartCall -gt $fullscreenRegistrationCall -and
+    $workerRegistrationCall -gt $fullscreenStartCall -and
     $workerStartCall -gt $workerRegistrationCall
-) 'bootstrap registers/runs display recovery before registering/starting worker'
+) 'bootstrap starts display recovery and fullscreen before the worker'
 Assert-True ($bootstrapSource.Contains(
     'Start-Sleep -Seconds $workerTriggerDelaySeconds'
 )) 'bootstrap also delays its immediate worker start after display selection'
@@ -601,6 +625,12 @@ Assert-True ($bootstrapSource.Contains(
     'display_recovery_task_name = $DisplayRecoveryTaskName'
 )) 'setup JSON records the display recovery task name'
 Assert-True ($bootstrapSource.Contains(
+    'fullscreen_task_name = $FullscreenTaskName'
+)) 'setup JSON records the fullscreen task name'
+Assert-True ($bootstrapSource.Contains(
+    'fullscreen_crop_bottom_pixels = $FullscreenCropBottomPixels'
+)) 'setup JSON records the fullscreen crop contract'
+Assert-True ($bootstrapSource.Contains(
     'worker_trigger_delay_seconds = $workerTriggerDelaySeconds'
 )) 'setup JSON records the worker logon trigger delay'
 Assert-True (-not ($bootstrapSource -match (
@@ -608,7 +638,7 @@ Assert-True (-not ($bootstrapSource -match (
 ))) 'setup JSON excludes local archive paths'
 
 $rollbackSource = $rollback.Source
-foreach ($name in @('TaskName', 'OldTaskName', 'Root')) {
+foreach ($name in @('TaskName', 'FullscreenTaskName', 'OldTaskName', 'Root')) {
     Assert-True ($rollback.ParameterNames -contains $name) (
         "rollback parameter $name exists"
     )
@@ -616,6 +646,9 @@ foreach ($name in @('TaskName', 'OldTaskName', 'Root')) {
 Assert-True ($rollbackSource.Contains(
     'Stop-AndDisableNewTask -Name $TaskName'
 )) 'rollback stops and disables the new worker task'
+Assert-True ($rollbackSource.Contains(
+    'Stop-AndDisableNewTask -Name $FullscreenTaskName'
+)) 'rollback stops and disables the fullscreen task'
 Assert-True ($rollbackSource.Contains(
     'Stop-CanonicalWorkerProcesses -InstallRoot $Root'
 )) 'rollback stops the canonical Python worker process tree'
@@ -634,6 +667,44 @@ Assert-True (-not ($rollbackSource -match 'Unregister-ScheduledTask')) (
 Assert-True ($rollbackSource.Contains(
     'display-recovery task is intentionally retained for legacy playback'
 )) 'rollback explicitly retains display recovery for the legacy player'
+Assert-True ($rollbackSource.Contains(
+    'fullscreen task stays disabled for legacy playback'
+)) 'rollback explicitly keeps fullscreen disabled for the legacy player'
+
+$fullscreenSource = $fullscreen.Source
+foreach ($name in @(
+    'ElectronExecutable',
+    'VisibleWidth',
+    'VisibleHeight',
+    'CropBottomPixels',
+    'PollMilliseconds',
+    'LogPath'
+)) {
+    Assert-True ($fullscreen.ParameterNames -contains $name) (
+        "fullscreen parameter $name exists"
+    )
+}
+Assert-True ($fullscreenSource.Contains(
+    '-Filter "Name = ''electron.exe''"'
+)) 'fullscreen watcher limits discovery to Electron processes'
+Assert-True ($fullscreenSource.Contains(
+    '$_.ExecutablePath.Equals('
+)) 'fullscreen watcher requires the exact configured Electron image'
+Assert-True ($fullscreenSource.Contains(
+    '[int]$_.SessionId -eq $sessionId'
+)) 'fullscreen watcher requires the same interactive session'
+Assert-True ($fullscreenSource.Contains(
+    "'(?:^|\s)--synth-worker(?:\s|$)'"
+)) 'fullscreen watcher requires the exact Synth worker marker'
+Assert-True ($fullscreenSource.Contains(
+    '::SetMenu('
+)) 'fullscreen watcher removes the native Electron menu'
+Assert-True ($fullscreenSource.Contains(
+    '$windowHeight = $VisibleHeight + $CropBottomPixels'
+)) 'fullscreen watcher crops operator controls below the visible display'
+Assert-True (-not ($fullscreenSource -match (
+    '(?im)Write-(Host|Output).*?(command|argv|secret|token|password)'
+))) 'fullscreen watcher does not log commands or credentials'
 
 $qualifierSource = $qualifier.Source
 Assert-True ($qualifier.ParameterNames.Count -eq 2) (

@@ -12,6 +12,7 @@ BOOTSTRAP = (SCRIPTS / "windows-worker-bootstrap.ps1").read_text(encoding="utf-8
 ROLLBACK = (SCRIPTS / "windows-worker-rollback.ps1").read_text(encoding="utf-8")
 REGISTER = (SCRIPTS / "windows-worker-register.ps1").read_text(encoding="utf-8")
 RUN = (SCRIPTS / "windows-worker-run.ps1").read_text(encoding="utf-8")
+FULLSCREEN = (SCRIPTS / "windows-synth-fullscreen.ps1").read_text(encoding="utf-8")
 WORKER = (Path(__file__).parents[1] / "analyzer" / "worker.py").read_text(encoding="utf-8")
 
 
@@ -328,6 +329,8 @@ def test_crash_recovery_is_strictly_below_two_minutes_and_wrapper_owned() -> Non
 def test_bootstrap_registers_display_before_delayed_worker_and_records_contract() -> None:
     parameter_block = BOOTSTRAP[: BOOTSTRAP.index("$ErrorActionPreference")]
     assert "[string]$DisplayRecoveryTaskName = 'Innervision Display Recovery'" in parameter_block
+    assert "[string]$FullscreenTaskName = 'Innervision Synth Fullscreen'" in parameter_block
+    assert "[int]$FullscreenCropBottomPixels = 200" in parameter_block
     assert "$workerTriggerDelaySeconds = 30" in BOOTSTRAP
     display_registration = BOOTSTRAP[
         BOOTSTRAP.index("function Register-DisplayRecoveryTask") :
@@ -340,6 +343,18 @@ def test_bootstrap_registers_display_before_delayed_worker_and_records_contract(
     assert "-UserId $UserName" in display_registration
     assert "-LogonType Interactive" in display_registration
     assert "-RunLevel Limited" in display_registration
+    fullscreen_registration = BOOTSTRAP[
+        BOOTSTRAP.index("function Register-FullscreenTask") :
+        BOOTSTRAP.index("function Register-WorkerTask")
+    ]
+    assert "'-ElectronExecutable', $ElectronPath" in fullscreen_registration
+    assert "'-VisibleWidth', '1920'" in fullscreen_registration
+    assert "'-VisibleHeight', '1080'" in fullscreen_registration
+    assert "'-CropBottomPixels', ([string]$CropBottomPixels)" in fullscreen_registration
+    assert "New-ScheduledTaskTrigger -AtLogOn -User $UserName" in fullscreen_registration
+    assert "$trigger.Delay = 'PT10S'" in fullscreen_registration
+    assert "-LogonType Interactive" in fullscreen_registration
+    assert "-RunLevel Limited" in fullscreen_registration
     worker_registration = BOOTSTRAP[
         BOOTSTRAP.index("function Register-WorkerTask") :
         BOOTSTRAP.index("function Start-AndVerifyDisplayRecoveryTask")
@@ -347,19 +362,54 @@ def test_bootstrap_registers_display_before_delayed_worker_and_records_contract(
     assert "$trigger.Delay = 'PT30S'" in worker_registration
     display_call = BOOTSTRAP.index("Register-DisplayRecoveryTask `")
     display_start = BOOTSTRAP.index("Start-AndVerifyDisplayRecoveryTask", display_call)
-    worker_call = BOOTSTRAP.index("Register-WorkerTask `", display_call)
+    fullscreen_call = BOOTSTRAP.index("Register-FullscreenTask `", display_start)
+    fullscreen_start = BOOTSTRAP.index("Start-AndVerifyFullscreenTask", fullscreen_call)
+    worker_call = BOOTSTRAP.index("Register-WorkerTask `", fullscreen_start)
     worker_start = BOOTSTRAP.index("Start-AndVerifyWorkerTask", worker_call)
-    assert display_call < display_start < worker_call < worker_start
+    assert (
+        display_call
+        < display_start
+        < fullscreen_call
+        < fullscreen_start
+        < worker_call
+        < worker_start
+    )
     assert "Start-Sleep -Seconds $workerTriggerDelaySeconds" in BOOTSTRAP[
         worker_call:worker_start
     ]
     assert "display_recovery_task_name = $DisplayRecoveryTaskName" in BOOTSTRAP
+    assert "fullscreen_task_name = $FullscreenTaskName" in BOOTSTRAP
+    assert "fullscreen_crop_bottom_pixels = $FullscreenCropBottomPixels" in BOOTSTRAP
     assert "worker_trigger_delay_seconds = $workerTriggerDelaySeconds" in BOOTSTRAP
+    assert "'windows-synth-fullscreen.ps1'" in BOOTSTRAP
     assert "'windows-worker-qualify-launch.ps1'" in BOOTSTRAP
     assert (
         "(Join-Path $repositoryRoot 'scripts\\windows-worker-qualify-launch.ps1')"
         in BOOTSTRAP
     )
+
+
+def test_fullscreen_watcher_is_exact_process_and_session_scoped() -> None:
+    parameter_block = FULLSCREEN[: FULLSCREEN.index("$ErrorActionPreference")]
+    for name in (
+        "ElectronExecutable",
+        "VisibleWidth",
+        "VisibleHeight",
+        "CropBottomPixels",
+        "PollMilliseconds",
+        "LogPath",
+    ):
+        assert f"${name}" in parameter_block
+    assert "-Filter \"Name = 'electron.exe'\"" in FULLSCREEN
+    assert "$_.ExecutablePath.Equals(" in FULLSCREEN
+    assert "[int]$_.SessionId -eq $sessionId" in FULLSCREEN
+    assert "'(?:^|\\s)--synth-worker(?:\\s|$)'" in FULLSCREEN
+    assert "::SetMenu(" in FULLSCREEN
+    assert "$windowHeight = $VisibleHeight + $CropBottomPixels" in FULLSCREEN
+    assert "GetWindowRect" in FULLSCREEN
+    assert "$rectangle.Left -ne 0" in FULLSCREEN
+    assert "window_update_failed" in FULLSCREEN
+    assert "$candidate.CommandLine" not in FULLSCREEN
 
 
 def test_qualification_validates_exact_worker_and_display_tasks() -> None:
