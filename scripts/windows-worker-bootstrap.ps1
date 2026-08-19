@@ -37,6 +37,12 @@ param(
     [string]$DisplayRecoveryTaskName = 'Innervision Display Recovery',
 
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$')]
+    [string]$FullscreenTaskName = 'Innervision Synth Fullscreen',
+
+    [ValidateRange(0, 4096)]
+    [int]$FullscreenCropBottomPixels = 200,
+
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$')]
     [string]$OldTaskName = 'InnervisionSynth24x7',
 
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
@@ -64,7 +70,8 @@ $runtimeScriptNames = @(
     'windows-worker-bootstrap.ps1',
     'windows-worker-rollback.ps1',
     'windows-worker-qualify.ps1',
-    'windows-worker-qualify-launch.ps1'
+    'windows-worker-qualify-launch.ps1',
+    'windows-synth-fullscreen.ps1'
 )
 $setupSchema = 'innervision-phase0-windows-setup/v1'
 $oldTaskPath = '\'
@@ -460,6 +467,7 @@ function Get-SourceRepositoryRoot {
             (Join-Path $repositoryRoot 'scripts\windows-worker-rollback.ps1'),
             (Join-Path $repositoryRoot 'scripts\windows-worker-qualify.ps1'),
             (Join-Path $repositoryRoot 'scripts\windows-worker-qualify-launch.ps1'),
+            (Join-Path $repositoryRoot 'scripts\windows-synth-fullscreen.ps1'),
             (Join-Path $repositoryRoot 'scripts\summarize-worker-soak.py')
         )
         $complete = $true
@@ -880,6 +888,75 @@ function Register-DisplayRecoveryTask {
             Out-Null
 }
 
+function Register-FullscreenTask {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [Parameter(Mandatory = $true)]
+        [string]$UserName,
+        [Parameter(Mandatory = $true)]
+        [string]$PowerShellExecutable,
+        [Parameter(Mandatory = $true)]
+        [string]$FullscreenScript,
+        [Parameter(Mandatory = $true)]
+        [string]$ElectronPath,
+        [Parameter(Mandatory = $true)]
+        [string]$OutputRoot,
+        [Parameter(Mandatory = $true)]
+        [int]$CropBottomPixels
+    )
+
+    $actionTokens = @(
+        '-NoLogo',
+        '-NoProfile',
+        '-ExecutionPolicy', 'Bypass',
+        '-WindowStyle', 'Hidden',
+        '-File', $FullscreenScript,
+        '-ElectronExecutable', $ElectronPath,
+        '-VisibleWidth', '1920',
+        '-VisibleHeight', '1080',
+        '-CropBottomPixels', ([string]$CropBottomPixels),
+        '-LogPath', (Join-Path $OutputRoot 'fullscreen-watchdog.log')
+    )
+    $actionArgumentLine = (
+        $actionTokens |
+            ForEach-Object { ConvertTo-TaskActionArgument -Value ([string]$_) }
+    ) -join ' '
+    $action = New-ScheduledTaskAction `
+        -Execute $PowerShellExecutable `
+        -Argument $actionArgumentLine `
+        -WorkingDirectory (Split-Path -Parent $FullscreenScript)
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName
+    $trigger.Delay = 'PT10S'
+    $principal = New-ScheduledTaskPrincipal `
+        -UserId $UserName `
+        -LogonType Interactive `
+        -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -RestartCount 999 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -MultipleInstances IgnoreNew
+    $task = New-ScheduledTask `
+        -Action $action `
+        -Trigger $trigger `
+        -Principal $principal `
+        -Settings $settings `
+        -Description (
+            'Keeps canonical Synth Electron windows borderless and hides ' +
+            'operator-only playback controls.'
+        )
+    Register-ScheduledTask `
+        -TaskPath $oldTaskPath `
+        -TaskName $Name `
+        -InputObject $task `
+        -Force |
+            Out-Null
+}
+
 function Register-WorkerTask {
     param(
         [Parameter(Mandatory = $true)]
@@ -1010,6 +1087,30 @@ function Start-AndVerifyWorkerTask {
     throw 'Interactive worker task did not remain running after startup.'
 }
 
+function Start-AndVerifyFullscreenTask {
+    param([Parameter(Mandatory = $true)][string]$Name)
+
+    Start-ScheduledTask -TaskPath $oldTaskPath -TaskName $Name
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $runningSince = $null
+    do {
+        Start-Sleep -Milliseconds 500
+        $task = Get-RootTask -Name $Name -Required
+        if ($task.State -eq 'Running') {
+            if ($null -eq $runningSince) {
+                $runningSince = [DateTime]::UtcNow
+            } elseif (
+                ([DateTime]::UtcNow - $runningSince).TotalSeconds -ge 5
+            ) {
+                return
+            }
+        } else {
+            $runningSince = $null
+        }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Interactive fullscreen task did not remain running after startup.'
+}
+
 function Write-SetupRecord {
     param(
         [Parameter(Mandatory = $true)]
@@ -1097,12 +1198,18 @@ try {
     if (
         $TaskName -cne $TaskName.Trim() -or
         $DisplayRecoveryTaskName -cne $DisplayRecoveryTaskName.Trim() -or
+        $FullscreenTaskName -cne $FullscreenTaskName.Trim() -or
         $OldTaskName -cne $OldTaskName.Trim() -or
         $TargetUser -cne $TargetUser.Trim()
     ) {
         throw 'Task and target user names cannot have surrounding whitespace.'
     }
-    $taskNames = @($TaskName, $DisplayRecoveryTaskName, $OldTaskName)
+    $taskNames = @(
+        $TaskName,
+        $DisplayRecoveryTaskName,
+        $FullscreenTaskName,
+        $OldTaskName
+    )
     for ($left = 0; $left -lt $taskNames.Count; $left += 1) {
         for ($right = $left + 1; $right -lt $taskNames.Count; $right += 1) {
             if ($taskNames[$left].Equals(
@@ -1110,7 +1217,8 @@ try {
                 [System.StringComparison]::OrdinalIgnoreCase
             )) {
                 throw (
-                    'Worker, display recovery, and legacy task names must differ.'
+                    'Worker, display recovery, fullscreen, and legacy task ' +
+                    'names must differ.'
                 )
             }
         }
@@ -1305,6 +1413,7 @@ try {
 
     $phase = 'atomic promotion'
     $cutoverStarted = $true
+    Stop-AndDisableTask -Name $FullscreenTaskName
     Stop-AndDisableTask -Name $TaskName
     $canonicalWorkerTreesStopped = Stop-CanonicalWorkerProcesses `
         -InstallRoot $installRoot
@@ -1358,6 +1467,20 @@ try {
         -DisplaySwitchExecutable $resolvedDisplaySwitch
     Start-AndVerifyDisplayRecoveryTask -Name $DisplayRecoveryTaskName
 
+    $phase = 'fullscreen task registration'
+    $currentFullscreenScript = Join-Path (
+        $currentPath
+    ) 'scripts\windows-synth-fullscreen.ps1'
+    Register-FullscreenTask `
+        -Name $FullscreenTaskName `
+        -UserName $targetAccount.Name `
+        -PowerShellExecutable $powerShellPath `
+        -FullscreenScript $currentFullscreenScript `
+        -ElectronPath $resolvedElectron `
+        -OutputRoot $outputRoot `
+        -CropBottomPixels $FullscreenCropBottomPixels
+    Start-AndVerifyFullscreenTask -Name $FullscreenTaskName
+
     $phase = 'worker task registration'
     $currentLauncher = Join-Path $currentPath 'scripts\windows-worker-run.ps1'
     Register-WorkerTask `
@@ -1399,6 +1522,8 @@ try {
         target_user_sid = $targetAccount.SidValue
         task_name = $TaskName
         display_recovery_task_name = $DisplayRecoveryTaskName
+        fullscreen_task_name = $FullscreenTaskName
+        fullscreen_crop_bottom_pixels = $FullscreenCropBottomPixels
         worker_trigger_delay_seconds = $workerTriggerDelaySeconds
         old_task_name = $OldTaskName
         target_environment = $TargetEnvironment
@@ -1428,6 +1553,11 @@ try {
     $oldTaskReenabled = $false
 
     if ($cutoverStarted) {
+        try {
+            Stop-AndDisableTask -Name $FullscreenTaskName
+        } catch {
+            $rollbackComplete = $false
+        }
         try {
             Stop-AndDisableTask -Name $TaskName
         } catch {
@@ -1512,6 +1642,8 @@ try {
                 catalog_archive_sha256 = $catalogHash
                 task_name = $TaskName
                 display_recovery_task_name = $DisplayRecoveryTaskName
+                fullscreen_task_name = $FullscreenTaskName
+                fullscreen_crop_bottom_pixels = $FullscreenCropBottomPixels
                 worker_trigger_delay_seconds = $workerTriggerDelaySeconds
                 old_task_name = $OldTaskName
                 target_environment = $TargetEnvironment

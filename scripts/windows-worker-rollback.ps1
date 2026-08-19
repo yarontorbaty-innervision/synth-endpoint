@@ -4,6 +4,9 @@ param(
     [string]$TaskName = 'Innervision Synth Worker',
 
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$')]
+    [string]$FullscreenTaskName = 'Innervision Synth Fullscreen',
+
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$')]
     [string]$OldTaskName = 'InnervisionSynth24x7',
 
     [string]$Root = 'C:\qa\phase0-v3'
@@ -59,7 +62,7 @@ function Stop-AndDisableNewTask {
             [DateTime]::UtcNow -lt $deadline
         )
         if ($task.State -eq 'Running') {
-            throw 'New worker task did not stop in time.'
+            throw 'Scheduled task did not stop in time.'
         }
     }
 }
@@ -108,15 +111,21 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
 Assert-Administrator
 if (
     $TaskName -cne $TaskName.Trim() -or
+    $FullscreenTaskName -cne $FullscreenTaskName.Trim() -or
     $OldTaskName -cne $OldTaskName.Trim()
 ) {
     throw 'Task names cannot have surrounding whitespace.'
 }
-if ($TaskName.Equals(
-    $OldTaskName,
-    [System.StringComparison]::OrdinalIgnoreCase
-)) {
-    throw 'New and old scheduled task names must differ.'
+$taskNames = @($TaskName, $FullscreenTaskName, $OldTaskName)
+for ($left = 0; $left -lt $taskNames.Count; $left += 1) {
+    for ($right = $left + 1; $right -lt $taskNames.Count; $right += 1) {
+        if ($taskNames[$left].Equals(
+            $taskNames[$right],
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+            throw 'Worker, fullscreen, and legacy task names must differ.'
+        }
+    }
 }
 
 $mutex = New-Object System.Threading.Mutex(
@@ -135,6 +144,7 @@ try {
     }
 
     [void](Get-RootTask -Name $OldTaskName -Required)
+    Stop-AndDisableNewTask -Name $FullscreenTaskName
     Stop-AndDisableNewTask -Name $TaskName
     Stop-CanonicalWorkerProcesses -InstallRoot $Root
     Enable-ScheduledTask `
@@ -143,6 +153,7 @@ try {
             Out-Null
     Start-ScheduledTask -TaskPath '\' -TaskName $OldTaskName
     # The display-recovery task is intentionally retained for legacy playback.
+    # The fullscreen task stays disabled for legacy playback.
     Write-Host 'Legacy worker rollback completed successfully.'
 } finally {
     if ($mutexAcquired) {
