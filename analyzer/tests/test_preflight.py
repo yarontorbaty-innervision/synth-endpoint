@@ -16,6 +16,7 @@ from analyzer.preflight import (
     PreflightDependencies,
     ProbeStatus,
     Provider,
+    _windows_session_is_interactive,
     default_desktop_executable,
     format_human_report,
     probe_desktop_executable,
@@ -61,6 +62,34 @@ class RecordingGet:
             raise self.error
         assert self.response is not None
         return self.response
+
+
+@pytest.mark.parametrize(
+    ("session_id", "visible", "desktop", "session_name", "expected"),
+    [
+        (1, True, True, "", True),
+        (1, True, True, "RDP-Tcp#1", True),
+        (0, True, True, "Services", False),
+        (1, False, True, "", False),
+        (1, True, False, "", False),
+    ],
+)
+def test_windows_interactivity_uses_own_visible_desktop_not_global_input(
+    session_id: int,
+    visible: bool,
+    desktop: bool,
+    session_name: str,
+    expected: bool,
+) -> None:
+    assert (
+        _windows_session_is_interactive(
+            session_id=session_id,
+            window_station_visible=visible,
+            thread_desktop_present=desktop,
+            session_name=session_name,
+        )
+        is expected
+    )
 
 
 def test_free_disk_serializes_non_secret_measurements() -> None:

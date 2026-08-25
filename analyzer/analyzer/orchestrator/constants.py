@@ -7,6 +7,8 @@ import os
 import sys
 import time
 import platform
+import re
+import urllib.request
 from datetime import datetime
 from typing import Optional
 
@@ -21,6 +23,7 @@ if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
 IS_WIN = platform.system() == 'Windows'
 IS_MAC = platform.system() == 'Darwin'
 MOD_KEY = 'ctrl' if IS_WIN else 'command'  # Platform modifier key
+MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024
 
 import httpx
 

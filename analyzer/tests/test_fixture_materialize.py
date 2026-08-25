@@ -120,6 +120,8 @@ def test_materialized_catalog_is_verified_and_label_collision_is_authored(
         source_entries=entries,
     )
     try:
+        assert not materialized.root.is_relative_to(materialized.config.output_root)
+        assert not materialized.config.output_root.is_relative_to(materialized.root)
         names = {
             json.loads(entry.workflow_path.read_text(encoding="utf-8"))["name"]
             for entry in materialized.entries
@@ -130,6 +132,13 @@ def test_materialized_catalog_is_verified_and_label_collision_is_authored(
         assert all(len(entry.app_sha256) == 64 for entry in materialized.entries)
         assert all(
             entry.app_sha256 == sha256_tree(entry.app_path)
+            for entry in materialized.entries
+        )
+        assert all(
+            "url.pathname === '/screenshot'"
+            in (entry.app_path / "src" / "main" / "index.js").read_text(
+                encoding="utf-8"
+            )
             for entry in materialized.entries
         )
     finally:

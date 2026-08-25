@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import io
 import json
 import sys
 import types
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from analyzer.orchestrator.bundler import bundle
 
@@ -35,6 +37,57 @@ def _sampling_verifier(bundled_orchestrator, sample_rate: float):
     verifier.sample_rate = sample_rate
     verifier._sample_accumulator = 1.0 - sample_rate
     return verifier
+
+
+def test_screen_capture_falls_back_to_bounded_renderer_png(
+    bundled_orchestrator,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    payload_buffer = io.BytesIO()
+    Image.new("RGB", (800, 600), color=(18, 52, 86)).save(
+        payload_buffer,
+        format="PNG",
+    )
+    payload = payload_buffer.getvalue()
+
+    class FakeResponse:
+        status = 200
+        headers = types.SimpleNamespace(get_content_type=lambda: "image/png")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def read(self, limit: int) -> bytes:
+            assert limit == bundled_orchestrator.MAX_SCREENSHOT_BYTES + 1
+            return payload
+
+    monkeypatch.setattr(
+        bundled_orchestrator.pyautogui,
+        "screenshot",
+        lambda: (_ for _ in ()).throw(RuntimeError("unavailable")),
+    )
+    monkeypatch.setattr(
+        bundled_orchestrator.urllib.request,
+        "urlopen",
+        lambda request, timeout: FakeResponse(),
+    )
+
+    saved_path, image = bundled_orchestrator._capture_screenshot(
+        str(tmp_path),
+        "../unsafe screen",
+        "http://127.0.0.1:9876",
+    )
+
+    assert saved_path is not None
+    assert Path(saved_path).parent == tmp_path
+    assert "unsafe_screen" in Path(saved_path).name
+    assert image is not None and image.size == (800, 600)
+    with Image.open(saved_path) as saved:
+        assert saved.size == (800, 600)
 
 
 @pytest.mark.parametrize(

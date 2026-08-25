@@ -12,7 +12,10 @@ from analyzer.fixtures.control import (
     ControlConfig,
     ControlConfigError,
     FixtureControlServer,
+    _last_state_record,
+    _worker_error_reason,
 )
+from analyzer.worker import WorkerError
 
 
 class FakeCoordinator:
@@ -150,3 +153,41 @@ def test_config_loader_rejects_non_loopback_and_unknown_keys(tmp_path: Path) -> 
     config_path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ControlConfigError, match="control_config_unknown_key"):
         ControlConfig.load(config_path)
+
+
+def test_preflight_failure_reports_only_allowlisted_probe_names(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.jsonl"
+    state_path.write_text(
+        json.dumps(
+            {
+                "state": "preflight_failed",
+                "failures": ["gui_display", "free_disk", "bad:detail"],
+                "detail": "must never be returned",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reason = _worker_error_reason(WorkerError("preflight_failed"), state_path)
+
+    assert reason == "preflight_failed:free_disk,gui_display"
+
+    reason = _worker_error_reason(
+        WorkerError("preflight_failed", "gui_display,free_disk"),
+        tmp_path / "missing.jsonl",
+    )
+    assert reason == "preflight_failed:free_disk,gui_display"
+
+
+def test_last_state_record_uses_latest_complete_jsonl_record(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.jsonl"
+    state_path.write_text(
+        '{"event":"preflight_passed"}\n'
+        '{"event":"preflight_failed","failures":["gui_display"]}\n',
+        encoding="utf-8",
+    )
+
+    assert _last_state_record(state_path) == {
+        "event": "preflight_failed",
+        "failures": ["gui_display"],
+    }

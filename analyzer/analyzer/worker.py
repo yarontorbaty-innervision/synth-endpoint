@@ -2515,7 +2515,8 @@ class Worker:
                 "preflight_failed",
                 failures=sorted(set(failure_names)),
             )
-            raise WorkerError("preflight_failed")
+            detail = ",".join(sorted(set(failure_names))) or None
+            raise WorkerError("preflight_failed", detail)
         self._write_state("preflight_passed")
 
     def _normalize_checkpoint(

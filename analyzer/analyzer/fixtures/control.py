@@ -225,6 +225,58 @@ def _timestamp() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _last_state_record(state_path: Path) -> dict[str, object] | None:
+    """Read the newest bounded JSONL state record without loading unbounded history."""
+
+    source = Path(state_path)
+    if source.is_symlink() or not source.is_file():
+        return None
+    try:
+        size = source.stat().st_size
+        with source.open("rb") as handle:
+            offset = max(0, size - MAX_STATE_BYTES)
+            handle.seek(offset)
+            payload = handle.read(MAX_STATE_BYTES)
+        if offset:
+            _, separator, payload = payload.partition(b"\n")
+            if not separator:
+                return None
+        for raw_line in reversed(payload.splitlines()):
+            if not raw_line:
+                continue
+            value = json.loads(raw_line.decode("utf-8"))
+            return value if isinstance(value, dict) else None
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _worker_error_reason(error: WorkerError, state_path: Path) -> str:
+    """Add allowlisted preflight names without exposing arbitrary probe details."""
+
+    if error.reason != "preflight_failed":
+        return error.reason
+    if error.detail is not None:
+        supplied = error.detail.split(",")
+        if supplied and all(
+            re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", failure)
+            for failure in supplied
+        ):
+            return f"{error.reason}:{','.join(sorted(set(supplied)))}"
+    payload = _last_state_record(state_path)
+    failures = payload.get("failures") if isinstance(payload, dict) else None
+    if not isinstance(failures, list):
+        return error.reason
+    safe = sorted(
+        {
+            failure
+            for failure in failures
+            if isinstance(failure, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", failure)
+        }
+    )
+    return f"{error.reason}:{','.join(safe)}" if safe else error.reason
+
+
 def _run_task(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(command),
@@ -275,19 +327,13 @@ class FixtureCoordinator:
     def status(self) -> dict[str, object]:
         with self._lock:
             result = self._state.public()
-        worker_state = self.config.output_root / "state.json"
-        if worker_state.is_file() and not worker_state.is_symlink():
-            try:
-                if worker_state.stat().st_size <= MAX_STATE_BYTES:
-                    value = json.loads(worker_state.read_text(encoding="utf-8"))
-                    if isinstance(value, dict):
-                        result["worker"] = {
-                            key: value.get(key)
-                            for key in ("state", "scenario_id", "rotation", "timestamp")
-                            if key in value
-                        }
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                result["worker"] = {"state": "unavailable"}
+        value = _last_state_record(self.config.output_root / "state.jsonl")
+        if value is not None:
+            result["worker"] = {
+                key: value.get(key)
+                for key in ("event", "scenario_id", "rotation", "timestamp")
+                if key in value
+            }
         return result
 
     def start(self, case_id: str, variant_ids: Sequence[str]) -> dict[str, object]:
@@ -395,7 +441,17 @@ class FixtureCoordinator:
                 bundle_sha256=result.bundle.sha256,
                 successful_executions=successes,
             )
-        except (ControlConfigError, FixtureRunError, WorkerError, OSError) as error:
+        except WorkerError as error:
+            reason = _worker_error_reason(
+                error,
+                self.config.output_root / "state.jsonl",
+            )
+            self._set_state(
+                phase="failed",
+                message=reason[:256],
+                ended_at=_timestamp(),
+            )
+        except (ControlConfigError, FixtureRunError, OSError) as error:
             reason = getattr(error, "reason", str(error))
             self._set_state(
                 phase="failed",

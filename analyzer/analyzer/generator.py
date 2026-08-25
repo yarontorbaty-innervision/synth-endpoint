@@ -284,6 +284,11 @@ class PythonAppGenerator:
         self._write_workflow_json()
         self._write_orchestrator()
 
+    def refresh_runtime_main(self) -> None:
+        """Refresh the generated main process while preserving installed app assets."""
+        self._create_dirs()
+        self._write_main_js()
+
     def _create_dirs(self) -> None:
         (self.output_dir / "src" / "main").mkdir(parents=True, exist_ok=True)
         (self.output_dir / "src" / "renderer").mkdir(parents=True, exist_ok=True)
@@ -450,6 +455,22 @@ function startControlServer() {{
       mainWindow.webContents.send('get-screen-text', id);
       return;
     }}
+    if (req.method === 'GET' && url.pathname === '/screenshot') {{
+      try {{
+        if (!mainWindow || mainWindow.isDestroyed()) throw new Error('window unavailable');
+        const image = await mainWindow.webContents.capturePage();
+        const png = image.toPNG();
+        if (!png.length || png.length > 20 * 1024 * 1024) throw new Error('invalid capture size');
+        res.setHeader('Content-Type', 'image/png');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Length', String(png.length));
+        res.end(png);
+      }} catch (_) {{
+        res.statusCode = 503;
+        res.end(JSON.stringify({{ error: 'Screenshot unavailable' }}));
+      }}
+      return;
+    }}
     if (req.method === 'POST' && url.pathname.startsWith('/navigate/')) {{
       currentScreen = url.pathname.replace('/navigate/', '');
       mainWindow.webContents.send('navigate', currentScreen);
@@ -509,7 +530,7 @@ function startControlServer() {{
     res.statusCode = 404;
     res.end(JSON.stringify({{ error: 'Not found' }}));
   }});
-  controlServer.listen(9876, () => console.log('🎮 Control server on http://localhost:9876'));
+  controlServer.listen(9876, '127.0.0.1', () => console.log('🎮 Control server on http://127.0.0.1:9876'));
 }}
 
 ipcMain.on('elements-response', (event, id, elements) => {{
