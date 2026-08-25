@@ -263,6 +263,34 @@ $taskArguments = @(
     '-ConfigPath', ('"' + $controlConfig + '"'),
     '-LogPath', ('"' + $controlLog + '"')
 ) -join ' '
+$existingControlTask = Get-ScheduledTask -TaskPath '\' -TaskName $ControlTaskName `
+    -ErrorAction SilentlyContinue
+if ($null -ne $existingControlTask) {
+    Stop-ScheduledTask -TaskPath '\' -TaskName $ControlTaskName `
+        -ErrorAction SilentlyContinue
+}
+$controlListeners = @(Get-NetTCPConnection -State Listen -LocalPort $controlPort `
+    -ErrorAction SilentlyContinue)
+foreach ($listener in $controlListeners) {
+    $listenerProcess = Get-CimInstance Win32_Process -Filter (
+        'ProcessId = ' + [string]$listener.OwningProcess
+    )
+    if (
+        $null -eq $listenerProcess -or
+        $listenerProcess.Name -notmatch '^python(?:\.exe)?$' -or
+        $listenerProcess.CommandLine.IndexOf(
+            'analyzer.fixtures.control',
+            [System.StringComparison]::OrdinalIgnoreCase
+        ) -lt 0 -or
+        $listenerProcess.CommandLine.IndexOf(
+            $controlConfig,
+            [System.StringComparison]::OrdinalIgnoreCase
+        ) -lt 0
+    ) {
+        throw 'Control port is owned by an unexpected process.'
+    }
+    Stop-Process -Id $listener.OwningProcess -Force
+}
 $controlAction = New-ScheduledTaskAction `
     -Execute $powerShellExecutable `
     -Argument $taskArguments `
@@ -293,8 +321,15 @@ Start-ScheduledTask -TaskPath '\' -TaskName $ControlTaskName
 $deadline = [datetime]::UtcNow.AddSeconds(30)
 do {
     Start-Sleep -Milliseconds 500
-    $controlReady = Test-NetConnection `
-        -ComputerName '127.0.0.1' -Port $controlPort -InformationLevel Quiet
+    try {
+        $healthResponse = Invoke-WebRequest `
+            -UseBasicParsing `
+            -Uri "http://127.0.0.1:$controlPort/healthz" `
+            -TimeoutSec 2
+        $controlReady = [int]$healthResponse.StatusCode -eq 200
+    } catch {
+        $controlReady = $false
+    }
 } while (-not $controlReady -and [datetime]::UtcNow -lt $deadline)
 if (-not $controlReady) { throw 'Fixture control plane did not bind its loopback port.' }
 
