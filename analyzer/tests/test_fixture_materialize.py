@@ -7,6 +7,7 @@ from pathlib import Path
 from analyzer.fixtures.materialize import materialize_fixture_plan
 from analyzer.fixtures.runner import build_fixture_run_plan
 from analyzer.fixtures.schema import load_fixture_registry
+from analyzer.variation_catalog import sha256_tree
 from analyzer.worker import CatalogEntry, WorkerConfig
 
 FIXTURE_PATH = Path(__file__).parents[1] / "analyzer" / "fixtures" / "matrix.yaml"
@@ -127,5 +128,9 @@ def test_materialized_catalog_is_verified_and_label_collision_is_authored(
         assert len(materialized.entries) == 2
         assert all(len(entry.workflow_sha256) == 64 for entry in materialized.entries)
         assert all(len(entry.app_sha256) == 64 for entry in materialized.entries)
+        assert all(
+            entry.app_sha256 == sha256_tree(entry.app_path)
+            for entry in materialized.entries
+        )
     finally:
         materialized.cleanup()

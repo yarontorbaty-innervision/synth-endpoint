@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from analyzer.variation_catalog import ALGORITHM_VERSION, CATALOG_FORMAT
+from analyzer.variation_catalog import ALGORITHM_VERSION, CATALOG_FORMAT, sha256_tree
 from analyzer.worker import (
     CatalogEntry,
     WorkerConfig,
@@ -41,21 +41,16 @@ def _file_hash(path: Path) -> str:
 
 
 def _tree_hash(root: Path) -> str:
-    digest = hashlib.sha256()
     for current_root, directories, files in os.walk(root, followlinks=False):
         current = Path(current_root)
         for directory in directories:
             if (current / directory).is_symlink():
                 raise FixtureRunError("materialized_app_link_forbidden")
-        for name in sorted(files):
+        for name in files:
             path = current / name
             if path.is_symlink() or not path.is_file():
                 raise FixtureRunError("materialized_app_link_forbidden")
-            relative = path.relative_to(root).as_posix().encode("utf-8")
-            digest.update(len(relative).to_bytes(4, "big"))
-            digest.update(relative)
-            digest.update(bytes.fromhex(_file_hash(path)))
-    return digest.hexdigest()
+    return sha256_tree(root)
 
 
 def _copy_tree(source: Path, destination: Path) -> None:
