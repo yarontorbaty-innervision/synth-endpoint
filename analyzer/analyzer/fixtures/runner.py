@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING
 
 from analyzer.worker import CatalogEntry, Outcome, Worker, WorkerConfig, load_manifest
 
@@ -78,7 +79,7 @@ def build_fixture_run_plan(
     entries: Sequence[CatalogEntry],
     case_id: str,
     *,
-    variant_ids: Optional[Sequence[str]] = None,
+    variant_ids: Sequence[str] | None = None,
 ) -> FixtureRunPlan:
     """Resolve a case to an exact ordered sequence from a verified manifest."""
 
@@ -99,6 +100,19 @@ def build_fixture_run_plan(
     for variant in case.variants:
         if variant.plan.mode == "record_only":
             bound_variants[variant.id] = ()
+            if not requested or variant.id in requested:
+                for repetition in range(1, variant.repetitions + 1):
+                    items.append(
+                        FixtureRunItem(
+                            case_id=case.id,
+                            variant_id=variant.id,
+                            repetition=repetition,
+                            segment_id="record-only",
+                            catalog_entry_id=f"record_only_{case.id}_{variant.id}".replace(
+                                "-", "_"
+                            ),
+                        )
+                    )
             continue
         resolved = tuple(
             _select_catalog_entry(variant, index, entries, bound_variants)
@@ -132,7 +146,7 @@ class ExactFixtureRunner:
         self,
         case_id: str,
         *,
-        variant_ids: Optional[Sequence[str]] = None,
+        variant_ids: Sequence[str] | None = None,
     ) -> FixtureRunPlan:
         registry = load_fixture_registry(self.registry_path)
         entries = load_manifest(self.config)
@@ -147,7 +161,7 @@ class ExactFixtureRunner:
         self,
         case_id: str,
         *,
-        variant_ids: Optional[Sequence[str]] = None,
+        variant_ids: Sequence[str] | None = None,
     ) -> tuple[FixtureRunPlan, list[Outcome]]:
         plan = self.plan(case_id, variant_ids=variant_ids)
         if plan.case.capture_primitive.value != "synth_single_app":
@@ -165,13 +179,34 @@ class ExactFixtureRunner:
         bundle_root: Path,
         code_revision: str,
         agent_version: str,
-        variant_ids: Optional[Sequence[str]] = None,
+        variant_ids: Sequence[str] | None = None,
     ) -> FixtureExecutionResult:
         from .bundle import write_fixture_bundle
-
         from .materialize import materialize_fixture_plan
 
         plan = self.plan(case_id, variant_ids=variant_ids)
+        if plan.case.capture_primitive.value == "record_only":
+            durations = []
+            variants = {variant.id: variant for variant in plan.case.variants}
+            for item in plan.items:
+                duration = variants[item.variant_id].plan.idle_seconds
+                durations.append((item.catalog_entry_id, duration))
+            outcomes = Worker(self.config).run_record_only(durations)
+            bundle = write_fixture_bundle(
+                plan=plan,
+                outcomes=outcomes,
+                entries=(),
+                output_root=self.config.output_root,
+                bundle_root=bundle_root,
+                code_revision=code_revision,
+                environment=self.config.target_environment,
+                agent_version=agent_version,
+            )
+            return FixtureExecutionResult(
+                plan=plan,
+                outcomes=tuple(outcomes),
+                bundle=bundle,
+            )
         if plan.case.capture_primitive.value != "synth_single_app":
             raise FixtureRunError("fixture_capture_primitive_not_supported")
         source_entries = load_manifest(self.config)

@@ -7,10 +7,10 @@ import json
 import os
 import shutil
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping, Sequence
 
 import yaml
 
@@ -115,13 +115,37 @@ def _copy_leaf(
     *,
     item: FixtureRunItem,
     outcome: Outcome,
-    entry: CatalogEntry,
+    entry: CatalogEntry | None,
     output_root: Path,
     destination: Path,
 ) -> dict[str, object]:
     if not outcome.successful:
         raise FixtureRunError("fixture_attempt_not_successful")
     attempt_output = _find_attempt_output(output_root, outcome)
+    if item.catalog_entry_id.startswith("record_only_"):
+        marker = attempt_output / "capture_window.json"
+        if marker.is_symlink() or not marker.is_file():
+            raise FixtureRunError("record_only_marker_missing")
+        destination.mkdir(parents=True, exist_ok=False)
+        _copy_file(marker, destination / "capture_window.json")
+        return {
+            "case_id": item.case_id,
+            "variant_id": item.variant_id,
+            "repetition": item.repetition,
+            "segment_id": item.segment_id,
+            "catalog_entry_id": item.catalog_entry_id,
+            "catalog_workflow_sha256": None,
+            "catalog_app_sha256": None,
+            "rotation": outcome.rotation,
+            "attempt": outcome.attempt,
+            "started_at": outcome.started_at.astimezone(timezone.utc).isoformat(),
+            "ended_at": outcome.ended_at.astimezone(timezone.utc).isoformat(),
+            "action_count": 0,
+            "frame_count": 0,
+            "leaf_path": destination.as_posix(),
+        }
+    if entry is None:
+        raise FixtureRunError("fixture_catalog_entry_missing")
     session_logs = sorted(attempt_output.glob("session_log_*.json"))
     if len(session_logs) != 1:
         raise FixtureRunError("fixture_session_log_ambiguous")
@@ -181,7 +205,12 @@ def write_fixture_bundle(
     if any(not outcome.successful for outcome in final_outcomes):
         raise FixtureRunError("fixture_outcome_failed")
     entries_by_id = {entry.id: entry for entry in entries}
-    if set(plan.catalog_entry_ids) - set(entries_by_id):
+    required_catalog_ids = {
+        entry_id
+        for entry_id in plan.catalog_entry_ids
+        if not entry_id.startswith("record_only_")
+    }
+    if required_catalog_ids - set(entries_by_id):
         raise FixtureRunError("fixture_catalog_entry_missing")
 
     root = Path(bundle_root)
@@ -214,7 +243,7 @@ def write_fixture_bundle(
             record = _copy_leaf(
                 item=item,
                 outcome=outcome,
-                entry=entries_by_id[item.catalog_entry_id],
+                entry=entries_by_id.get(item.catalog_entry_id),
                 output_root=Path(output_root),
                 destination=leaf,
             )

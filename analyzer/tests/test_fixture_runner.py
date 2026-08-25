@@ -70,3 +70,15 @@ def test_unresolved_catalog_selector_fails_closed() -> None:
     registry = load_fixture_registry(FIXTURE_PATH)
     with pytest.raises(FixtureRunError, match="catalog_selector_unresolved"):
         build_fixture_run_plan(registry, (_entry(1),), "M1")
+
+
+def test_record_only_plan_needs_no_catalog_entry() -> None:
+    registry = load_fixture_registry(FIXTURE_PATH)
+    plan = build_fixture_run_plan(registry, (), "D3")
+
+    assert len(plan.items) == 4
+    assert [item.variant_id for item in plan.items] == [
+        "idle-a", "idle-a", "idle-b", "idle-b"
+    ]
+    assert all(item.segment_id == "record-only" for item in plan.items)
+    assert all(item.catalog_entry_id.startswith("record_only_D3_") for item in plan.items)

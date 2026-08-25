@@ -3313,6 +3313,125 @@ class Worker:
                 instance_lock.release()
         return outcomes
 
+    def run_record_only(
+        self,
+        captures: Sequence[tuple[str, float]],
+    ) -> list[Outcome]:
+        """Hold verified capture windows without inventing Synth actions."""
+
+        requested = tuple(captures)
+        if not requested or len(requested) > 40:
+            raise ValueError("captures must contain between 1 and 40 entries")
+        for scenario_id, duration in requested:
+            if (
+                not isinstance(scenario_id, str)
+                or not _SAFE_IDENTIFIER.fullmatch(scenario_id)
+                or not _positive_finite(duration)
+                or float(duration) > 1800.0
+            ):
+                raise ValueError("record-only capture is invalid")
+
+        self._validate_path_boundaries()
+        self.output_root.mkdir(parents=True, exist_ok=True)
+        instance_lock = self.dependencies.acquire_instance_lock(self.lock_path)
+        outcomes: list[Outcome] = []
+        try:
+            self.runs_root.mkdir(parents=True, exist_ok=True)
+            self._worker_started = True
+            self._write_state(
+                "record_only_worker_started",
+                target_environment=self.config.target_environment,
+                requested_count=len(requested),
+            )
+            self._validate_runtime()
+            self._run_preflight()
+            self._ensure_desktop()
+            checkpoint = load_checkpoint(self.checkpoint_path)
+            for position, (scenario_id, duration) in enumerate(requested, start=1):
+                if self._stop_requested():
+                    self._write_state("fixture_stop_marker_observed")
+                    break
+                checkpoint.rotation_counter += 1
+                rotation = checkpoint.rotation_counter
+                save_checkpoint(self.checkpoint_path, checkpoint)
+                run_directory = self.runs_root / f"{rotation:06d}-{scenario_id}" / "attempt-001"
+                capture_output = run_directory / "synth-output"
+                capture_output.mkdir(parents=True, exist_ok=False)
+                started_at = self._now()
+                started_monotonic = self.dependencies.monotonic()
+                self._write_state(
+                    "record_only_capture_started",
+                    rotation=rotation,
+                    scenario_id=scenario_id,
+                    fixture_position=position,
+                    fixture_count=len(requested),
+                    duration_seconds=float(duration),
+                )
+                completed = self._sleep_interruptibly(
+                    float(duration),
+                    phase="record_only_capture",
+                    rotation=rotation,
+                )
+                ended_at = self._now()
+                elapsed_seconds = max(
+                    0.0,
+                    self.dependencies.monotonic() - started_monotonic,
+                )
+                marker = {
+                    "format": "innervision-synth-record-only/v1",
+                    "scenario_id": scenario_id,
+                    "started_at": _format_timestamp(started_at),
+                    "ended_at": _format_timestamp(ended_at),
+                    "duration_seconds": elapsed_seconds,
+                    "expected_action_count": 0,
+                    "desktop_process_id": (
+                        self._desktop_process.pid if self._desktop_process else None
+                    ),
+                }
+                atomic_write_json(capture_output / "capture_window.json", marker)
+                outcome = Outcome(
+                    rotation=rotation,
+                    scenario_id=scenario_id,
+                    attempt=1,
+                    status=(OutcomeStatus.SUCCESS if completed else OutcomeStatus.STOPPED),
+                    reason=("record_only_completed" if completed else "stop_requested"),
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    duration_seconds=elapsed_seconds,
+                    process_exit_code=0 if completed else None,
+                    session_log=None,
+                    action_count=0,
+                    screenshot_count=0,
+                    estimated_cost_usd=0.0,
+                )
+                append_jsonl(self.outcomes_path, outcome.to_dict())
+                outcomes.append(outcome)
+                self._write_state(
+                    "record_only_capture_completed",
+                    rotation=rotation,
+                    scenario_id=scenario_id,
+                    status=outcome.status.value,
+                )
+                if not completed:
+                    break
+        except WorkerError as error:
+            self._write_state("fatal_error", reason=error.reason, detail=error.detail)
+            raise
+        except Exception as error:
+            detail = redact_message(error, self.dependencies.environ)
+            self._write_state("fatal_error", reason="internal_error", detail=detail)
+            raise WorkerError("internal_error", detail) from None
+        finally:
+            try:
+                if self._worker_started:
+                    self._write_state(
+                        "record_only_worker_stopped",
+                        stop_marker_present=self._stop_requested(),
+                    )
+            finally:
+                instance_lock.release()
+        return outcomes
+
     def run(self, *, max_rotations: int | None = None) -> list[Outcome]:
         """Run until STOP, the configured rotation limit, or a controlled fatal error."""
 

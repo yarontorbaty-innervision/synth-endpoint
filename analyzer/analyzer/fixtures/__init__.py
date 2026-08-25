@@ -1,5 +1,15 @@
 """Workflow-matching fixture contracts and execution support."""
 
+from .bundle import FixtureBundle, write_fixture_bundle
+from .materialize import MaterializedFixture, materialize_fixture_plan
+from .runner import (
+    ExactFixtureRunner,
+    FixtureExecutionResult,
+    FixtureRunError,
+    FixtureRunItem,
+    FixtureRunPlan,
+    build_fixture_run_plan,
+)
 from .schema import (
     Assertion,
     AssertionKind,
@@ -12,16 +22,6 @@ from .schema import (
     Verdict,
     load_fixture_registry,
 )
-from .runner import (
-    ExactFixtureRunner,
-    FixtureExecutionResult,
-    FixtureRunError,
-    FixtureRunItem,
-    FixtureRunPlan,
-    build_fixture_run_plan,
-)
-from .bundle import FixtureBundle, write_fixture_bundle
-from .materialize import MaterializedFixture, materialize_fixture_plan
 
 __all__ = [
     "Assertion",
