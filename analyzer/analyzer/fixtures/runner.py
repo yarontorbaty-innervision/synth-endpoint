@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 from analyzer.worker import CatalogEntry, Outcome, Worker, WorkerConfig, load_manifest
 
 from .schema import FixtureCase, FixtureRegistry, FixtureVariant, load_fixture_registry
+
+if TYPE_CHECKING:
+    from .bundle import FixtureBundle
 
 
 class FixtureRunError(RuntimeError):
@@ -36,6 +39,13 @@ class FixtureRunPlan:
     @property
     def catalog_entry_ids(self) -> tuple[str, ...]:
         return tuple(item.catalog_entry_id for item in self.items)
+
+
+@dataclass(frozen=True)
+class FixtureExecutionResult:
+    plan: FixtureRunPlan
+    outcomes: tuple[Outcome, ...]
+    bundle: FixtureBundle
 
 
 def _select_catalog_entry(
@@ -147,3 +157,32 @@ class ExactFixtureRunner:
         worker = Worker(self.config)
         outcomes = worker.run_exact(plan.catalog_entry_ids)
         return plan, outcomes
+
+    def run_and_bundle(
+        self,
+        case_id: str,
+        *,
+        bundle_root: Path,
+        code_revision: str,
+        agent_version: str,
+        variant_ids: Optional[Sequence[str]] = None,
+    ) -> FixtureExecutionResult:
+        from .bundle import write_fixture_bundle
+
+        plan, outcomes = self.run(case_id, variant_ids=variant_ids)
+        entries = load_manifest(self.config)
+        bundle = write_fixture_bundle(
+            plan=plan,
+            outcomes=outcomes,
+            entries=entries,
+            output_root=self.config.output_root,
+            bundle_root=bundle_root,
+            code_revision=code_revision,
+            environment=self.config.target_environment,
+            agent_version=agent_version,
+        )
+        return FixtureExecutionResult(
+            plan=plan,
+            outcomes=tuple(outcomes),
+            bundle=bundle,
+        )
