@@ -1,0 +1,607 @@
+"""Loopback-only operator control plane for workflow-matching fixture runs."""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import os
+import re
+import secrets
+import subprocess
+import threading
+import time
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from analyzer.preflight import PreflightConfig
+from analyzer.worker import FileInstanceLock, WorkerConfig, WorkerError
+
+from .control_ui import CONTROL_UI
+from .runner import ExactFixtureRunner, FixtureRunError
+from .schema import CapturePrimitive, FixtureCase, load_fixture_registry
+
+CONTROL_CONFIG_FORMAT = "innervision-synth-fixture-control/v1"
+MAX_REQUEST_BYTES = 4096
+MAX_STATE_BYTES = 1024 * 1024
+_SAFE_TASK = re.compile(r"^[A-Za-z0-9 _.-]{1,128}$")
+_SAFE_REVISION = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_SUPPORTED_PRIMITIVES = {
+    CapturePrimitive.SINGLE_APP,
+    CapturePrimitive.RECORD_ONLY,
+}
+
+
+class ControlConfigError(ValueError):
+    """Raised when the immutable deployment configuration is unsafe."""
+
+
+@dataclass(frozen=True)
+class ControlConfig:
+    registry_path: Path
+    catalog_root: Path
+    output_root: Path
+    bundle_root: Path
+    electron_executable: Path
+    desktop_executable: Path
+    target_environment: str
+    public_origin: str
+    worker_task_name: str = "Innervision Synth Worker"
+    code_revision: str = "unknown"
+    agent_version: str = "unknown"
+    bind_host: str = "127.0.0.1"
+    bind_port: int = 8765
+    pause_timeout_seconds: float = 45.0
+    min_free_gb: float = 5.0
+    min_display_width: int = 1920
+    min_display_height: int = 1080
+
+    @classmethod
+    def load(cls, path: Path) -> ControlConfig:
+        source = Path(path)
+        if source.is_symlink() or not source.is_file():
+            raise ControlConfigError("control_config_file_invalid")
+        if source.stat().st_size > MAX_STATE_BYTES:
+            raise ControlConfigError("control_config_too_large")
+        try:
+            payload = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise ControlConfigError("control_config_json_invalid") from None
+        if not isinstance(payload, dict) or payload.get("format") != CONTROL_CONFIG_FORMAT:
+            raise ControlConfigError("control_config_format_invalid")
+        allowed = {
+            "format",
+            "registry_path",
+            "catalog_root",
+            "output_root",
+            "bundle_root",
+            "electron_executable",
+            "desktop_executable",
+            "target_environment",
+            "public_origin",
+            "worker_task_name",
+            "code_revision",
+            "agent_version",
+            "bind_host",
+            "bind_port",
+            "pause_timeout_seconds",
+            "min_free_gb",
+            "min_display_width",
+            "min_display_height",
+        }
+        if set(payload) - allowed:
+            raise ControlConfigError("control_config_unknown_key")
+        required = allowed - {
+            "worker_task_name",
+            "code_revision",
+            "agent_version",
+            "bind_host",
+            "bind_port",
+            "pause_timeout_seconds",
+            "min_free_gb",
+            "min_display_width",
+            "min_display_height",
+        }
+        if required - set(payload):
+            raise ControlConfigError("control_config_required_key_missing")
+        values = dict(payload)
+        values.pop("format")
+        for key in (
+            "registry_path",
+            "catalog_root",
+            "output_root",
+            "bundle_root",
+            "electron_executable",
+            "desktop_executable",
+        ):
+            value = values.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ControlConfigError(f"control_config_{key}_invalid")
+            values[key] = Path(value).expanduser().resolve()
+        try:
+            config = cls(**values)
+        except TypeError:
+            raise ControlConfigError("control_config_value_invalid") from None
+        config.validate()
+        return config
+
+    def validate(self) -> None:
+        try:
+            bind_address = ip_address(self.bind_host)
+        except ValueError:
+            raise ControlConfigError("control_bind_host_invalid") from None
+        if not bind_address.is_loopback:
+            raise ControlConfigError("control_bind_must_be_loopback")
+        if not isinstance(self.bind_port, int) or not 1024 <= self.bind_port <= 65535:
+            raise ControlConfigError("control_bind_port_invalid")
+        parsed = urlsplit(self.public_origin)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ControlConfigError("control_public_origin_invalid")
+        if not _SAFE_TASK.fullmatch(self.worker_task_name):
+            raise ControlConfigError("control_worker_task_invalid")
+        if not _SAFE_REVISION.fullmatch(self.code_revision):
+            raise ControlConfigError("control_code_revision_invalid")
+        if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", self.target_environment):
+            raise ControlConfigError("control_target_environment_invalid")
+        if not 1.0 <= float(self.pause_timeout_seconds) <= 300.0:
+            raise ControlConfigError("control_pause_timeout_invalid")
+        for path in (self.registry_path, self.electron_executable, self.desktop_executable):
+            if path.is_symlink() or not path.is_file():
+                raise ControlConfigError("control_required_file_missing")
+        if self.catalog_root.is_symlink() or not self.catalog_root.is_dir():
+            raise ControlConfigError("control_catalog_missing")
+        for path in (self.output_root, self.bundle_root):
+            if path.is_symlink():
+                raise ControlConfigError("control_output_link_forbidden")
+            path.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def expected_host(self) -> str:
+        parsed = urlsplit(self.public_origin)
+        host = parsed.hostname or ""
+        return f"{host}:{parsed.port}" if parsed.port else host
+
+    def worker_config(self) -> WorkerConfig:
+        exact_stop = self.output_root / "FIXTURE_STOP"
+        return WorkerConfig(
+            catalog_root=self.catalog_root,
+            output_root=self.output_root,
+            electron_executable=self.electron_executable,
+            desktop_executable=self.desktop_executable,
+            target_environment=self.target_environment,
+            stop_marker=exact_stop,
+            preflight_config=PreflightConfig(
+                disk_path=self.output_root,
+                minimum_free_gb=float(self.min_free_gb),
+                minimum_display_width=self.min_display_width,
+                minimum_display_height=self.min_display_height,
+                desktop_executable=self.desktop_executable,
+            ),
+            random_seed=517,
+            recent_history_count=0,
+            max_attempts_per_scenario=2,
+            retry_backoff_initial_seconds=1.0,
+            retry_backoff_max_seconds=5.0,
+            cooldown_min_seconds=0.0,
+            cooldown_max_seconds=0.0,
+            desktop_startup_stability_seconds=2.0,
+        )
+
+
+@dataclass
+class RunState:
+    phase: str = "idle"
+    request_id: str | None = None
+    case_id: str | None = None
+    message: str = "Ready"
+    started_at: str | None = None
+    ended_at: str | None = None
+    stop_requested: bool = False
+    bundle_path: str | None = None
+    bundle_sha256: str | None = None
+    successful_executions: int = 0
+    total_executions: int = 0
+
+    def public(self) -> dict[str, object]:
+        return dict(self.__dict__)
+
+
+def _timestamp() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _run_task(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(command),
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+    )
+
+
+class FixtureCoordinator:
+    """Serializes operator requests and coordinates the continuous worker."""
+
+    def __init__(self, config: ControlConfig):
+        self.config = config
+        self.worker_config = config.worker_config()
+        self.registry = load_fixture_registry(config.registry_path)
+        self.runner = ExactFixtureRunner(self.worker_config, config.registry_path)
+        self._lock = threading.Lock()
+        self._state = RunState()
+        self._thread: threading.Thread | None = None
+
+    def cases(self) -> list[dict[str, object]]:
+        return [self._case_record(case) for case in self.registry.cases]
+
+    def _case_record(self, case: FixtureCase) -> dict[str, object]:
+        supported = case.capture_primitive in _SUPPORTED_PRIMITIVES
+        return {
+            "id": case.id,
+            "title": case.title,
+            "capture_primitive": case.capture_primitive.value,
+            "truth_status": case.truth_status.value,
+            "readiness": case.readiness.value,
+            "supported": supported,
+            "support_reason": (
+                "Ready for deterministic execution"
+                if supported
+                else "Requires a composite or multi-identity live environment"
+            ),
+            "variant_count": len(case.variants),
+            "execution_count": sum(
+                variant.repetitions * max(1, len(variant.plan.segments))
+                for variant in case.variants
+            ),
+        }
+
+    def status(self) -> dict[str, object]:
+        with self._lock:
+            result = self._state.public()
+        worker_state = self.config.output_root / "state.json"
+        if worker_state.is_file() and not worker_state.is_symlink():
+            try:
+                if worker_state.stat().st_size <= MAX_STATE_BYTES:
+                    value = json.loads(worker_state.read_text(encoding="utf-8"))
+                    if isinstance(value, dict):
+                        result["worker"] = {
+                            key: value.get(key)
+                            for key in ("state", "scenario_id", "rotation", "timestamp")
+                            if key in value
+                        }
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                result["worker"] = {"state": "unavailable"}
+        return result
+
+    def start(self, case_id: str, variant_ids: Sequence[str]) -> dict[str, object]:
+        case = self.registry.get(case_id)
+        if case.capture_primitive not in _SUPPORTED_PRIMITIVES:
+            raise FixtureRunError("fixture_live_environment_required")
+        known_variants = {variant.id for variant in case.variants}
+        if set(variant_ids) - known_variants:
+            raise FixtureRunError("fixture_variant_unknown")
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise FixtureRunError("fixture_run_already_active")
+            request_id = uuid.uuid4().hex
+            execution_count = sum(
+                1
+                for item in self.runner.plan(case_id, variant_ids=variant_ids or None).items
+            )
+            self._state = RunState(
+                phase="queued",
+                request_id=request_id,
+                case_id=case_id,
+                message="Pausing the continuous worker",
+                started_at=_timestamp(),
+                total_executions=execution_count,
+            )
+            self._thread = threading.Thread(
+                target=self._execute,
+                args=(case_id, tuple(variant_ids)),
+                name=f"fixture-{case_id}-{request_id[:8]}",
+                daemon=True,
+            )
+            self._thread.start()
+            return self._state.public()
+
+    def stop(self) -> dict[str, object]:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                raise FixtureRunError("fixture_run_not_active")
+            self.worker_config.resolved_stop_marker.touch(exist_ok=True)
+            self._state.stop_requested = True
+            self._state.phase = "stopping"
+            self._state.message = "Stopping after the current safe boundary"
+            return self._state.public()
+
+    def _set_state(self, **updates: object) -> None:
+        with self._lock:
+            for key, value in updates.items():
+                setattr(self._state, key, value)
+
+    def _pause_continuous_worker(self) -> None:
+        continuous_stop = self.config.output_root / "STOP"
+        continuous_stop.touch(exist_ok=True)
+        deadline = time.monotonic() + float(self.config.pause_timeout_seconds)
+        while time.monotonic() < deadline:
+            try:
+                instance_lock = FileInstanceLock.acquire(self.config.output_root / ".worker.lock")
+            except WorkerError as error:
+                if error.reason != "worker_already_running":
+                    raise
+                time.sleep(0.5)
+                continue
+            instance_lock.release()
+            return
+        if os.name == "nt":
+            _run_task(["schtasks.exe", "/End", "/TN", self.config.worker_task_name])
+            for _ in range(20):
+                try:
+                    instance_lock = FileInstanceLock.acquire(
+                        self.config.output_root / ".worker.lock"
+                    )
+                except WorkerError:
+                    time.sleep(0.5)
+                    continue
+                instance_lock.release()
+                return
+        raise FixtureRunError("continuous_worker_pause_timeout")
+
+    def _resume_continuous_worker(self) -> None:
+        (self.config.output_root / "STOP").unlink(missing_ok=True)
+        if os.name == "nt":
+            result = _run_task(
+                ["schtasks.exe", "/Run", "/TN", self.config.worker_task_name]
+            )
+            if result.returncode != 0:
+                raise FixtureRunError("continuous_worker_resume_failed")
+
+    def _execute(self, case_id: str, variant_ids: Sequence[str]) -> None:
+        try:
+            self.worker_config.resolved_stop_marker.unlink(missing_ok=True)
+            self._pause_continuous_worker()
+            self._set_state(phase="running", message="Executing exact fixture plan")
+            result = self.runner.run_and_bundle(
+                case_id,
+                bundle_root=self.config.bundle_root,
+                code_revision=self.config.code_revision,
+                agent_version=self.config.agent_version,
+                variant_ids=variant_ids or None,
+            )
+            successes = sum(1 for outcome in result.outcomes if outcome.successful)
+            self._set_state(
+                phase="completed",
+                message="Fixture bundle published",
+                ended_at=_timestamp(),
+                bundle_path=str(result.bundle.path),
+                bundle_sha256=result.bundle.sha256,
+                successful_executions=successes,
+            )
+        except (ControlConfigError, FixtureRunError, WorkerError, OSError) as error:
+            reason = getattr(error, "reason", str(error))
+            self._set_state(
+                phase="failed",
+                message=str(reason)[:256],
+                ended_at=_timestamp(),
+            )
+        except Exception:
+            self._set_state(
+                phase="failed",
+                message="internal_error",
+                ended_at=_timestamp(),
+            )
+        finally:
+            self.worker_config.resolved_stop_marker.unlink(missing_ok=True)
+            try:
+                self._resume_continuous_worker()
+            except (FixtureRunError, OSError):
+                self._set_state(message=f"{self.status()['message']}; worker resume failed")
+
+
+class FixtureControlServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, config: ControlConfig, coordinator: FixtureCoordinator):
+        self.config = config
+        self.coordinator = coordinator
+        self.csrf_token = secrets.token_urlsafe(32)
+        super().__init__((config.bind_host, config.bind_port), FixtureRequestHandler)
+
+
+class FixtureRequestHandler(BaseHTTPRequestHandler):
+    server: FixtureControlServer
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, message: str, *args: object) -> None:
+        safe = re.sub(r"[\r\n\x00-\x1f\x7f]", "", message % args)
+        print(f"{self.log_date_time_string()} {self.client_address[0]} {safe}", flush=True)
+
+    def _headers(self, status: HTTPStatus, content_type: str, length: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+            "connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+        )
+        self.end_headers()
+
+    def _json(self, status: HTTPStatus, value: Mapping[str, object]) -> None:
+        payload = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self._headers(status, "application/json; charset=utf-8", len(payload))
+        self.wfile.write(payload)
+
+    def _error(self, status: HTTPStatus, reason: str) -> None:
+        self._json(status, {"error": reason})
+
+    def _request_path(self) -> str | None:
+        parsed = urlsplit(self.path)
+        if parsed.query or parsed.fragment or not parsed.path.startswith("/"):
+            return None
+        return parsed.path
+
+    def _host_allowed(self) -> bool:
+        supplied = self.headers.get("Host", "").casefold()
+        allowed = {
+            self.server.config.expected_host.casefold(),
+            f"{self.server.config.bind_host}:{self.server.config.bind_port}".casefold(),
+            "localhost",
+            f"localhost:{self.server.config.bind_port}",
+        }
+        return supplied in allowed
+
+    def _csrf_allowed(self) -> bool:
+        origin = self.headers.get("Origin", "")
+        token = self.headers.get("X-CSRF-Token", "")
+        return hmac.compare_digest(origin, self.server.config.public_origin.rstrip("/")) and (
+            hmac.compare_digest(token, self.server.csrf_token)
+        )
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self._request_path()
+        if path == "/healthz":
+            self._json(HTTPStatus.OK, {"status": "ok"})
+            return
+        if not self._host_allowed():
+            self._error(HTTPStatus.BAD_REQUEST, "host_not_allowed")
+            return
+        if path == "/":
+            payload = CONTROL_UI.replace("__CSRF_TOKEN__", self.server.csrf_token).encode(
+                "utf-8"
+            )
+            self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(payload))
+            self.wfile.write(payload)
+        elif path == "/api/cases":
+            self._json(HTTPStatus.OK, {"cases": self.server.coordinator.cases()})
+        elif path == "/api/status":
+            self._json(HTTPStatus.OK, self.server.coordinator.status())
+        else:
+            self._error(HTTPStatus.NOT_FOUND, "not_found")
+
+    def _body(self) -> dict[str, object] | None:
+        if self.headers.get_content_type() != "application/json":
+            self._error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "json_required")
+            return None
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_REQUEST_BYTES:
+            self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_size_invalid")
+            return None
+        try:
+            value = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            self._error(HTTPStatus.BAD_REQUEST, "json_invalid")
+            return None
+        if not isinstance(value, dict):
+            self._error(HTTPStatus.BAD_REQUEST, "json_object_required")
+            return None
+        return value
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = self._request_path()
+        if not self._host_allowed():
+            self._error(HTTPStatus.BAD_REQUEST, "host_not_allowed")
+            return
+        if not self._csrf_allowed():
+            self._error(HTTPStatus.FORBIDDEN, "csrf_invalid")
+            return
+        body = self._body()
+        if body is None:
+            return
+        try:
+            if path == "/api/runs":
+                if set(body) - {"case_id", "variant_ids"}:
+                    raise FixtureRunError("request_key_unknown")
+                case_id = body.get("case_id")
+                variant_ids = body.get("variant_ids", [])
+                if not isinstance(case_id, str) or not re.fullmatch(r"^[MLGD][1-6]$", case_id):
+                    raise FixtureRunError("fixture_case_invalid")
+                if (
+                    not isinstance(variant_ids, list)
+                    or len(variant_ids) > 20
+                    or any(
+                        not isinstance(value, str)
+                        or not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", value)
+                        for value in variant_ids
+                    )
+                ):
+                    raise FixtureRunError("fixture_variants_invalid")
+                state = self.server.coordinator.start(case_id, variant_ids)
+                self._json(HTTPStatus.ACCEPTED, state)
+            elif path == "/api/runs/stop":
+                if body:
+                    raise FixtureRunError("request_body_must_be_empty")
+                self._json(HTTPStatus.ACCEPTED, self.server.coordinator.stop())
+            else:
+                self._error(HTTPStatus.NOT_FOUND, "not_found")
+        except KeyError:
+            self._error(HTTPStatus.NOT_FOUND, "fixture_case_unknown")
+        except FixtureRunError as error:
+            status = (
+                HTTPStatus.CONFLICT
+                if error.args and error.args[0] in {
+                    "fixture_run_already_active",
+                    "fixture_run_not_active",
+                }
+                else HTTPStatus.BAD_REQUEST
+            )
+            self._error(status, str(error))
+
+
+def serve(config_path: Path) -> None:
+    config = ControlConfig.load(config_path)
+    coordinator = FixtureCoordinator(config)
+    server = FixtureControlServer(config, coordinator)
+    print(
+        json.dumps(
+            {
+                "event": "fixture_control_started",
+                "bind": f"{config.bind_host}:{config.bind_port}",
+                "public_origin": config.public_origin,
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Serve the loopback fixture control plane.")
+    parser.add_argument("--config", required=True, type=Path)
+    arguments = parser.parse_args(argv)
+    serve(arguments.config)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
