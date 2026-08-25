@@ -12,6 +12,13 @@ from .schema import (
     Verdict,
     load_fixture_registry,
 )
+from .runner import (
+    ExactFixtureRunner,
+    FixtureRunError,
+    FixtureRunItem,
+    FixtureRunPlan,
+    build_fixture_run_plan,
+)
 
 __all__ = [
     "Assertion",
@@ -21,7 +28,12 @@ __all__ = [
     "FixtureCase",
     "FixtureRegistry",
     "FixtureSchemaError",
+    "ExactFixtureRunner",
+    "FixtureRunError",
+    "FixtureRunItem",
+    "FixtureRunPlan",
     "TruthStatus",
     "Verdict",
+    "build_fixture_run_plan",
     "load_fixture_registry",
 ]

@@ -1,0 +1,149 @@
+"""Exact fixture selection and production-worker execution."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Sequence
+
+from analyzer.worker import CatalogEntry, Outcome, Worker, WorkerConfig, load_manifest
+
+from .schema import FixtureCase, FixtureRegistry, FixtureVariant, load_fixture_registry
+
+
+class FixtureRunError(RuntimeError):
+    """Safe fixture planning or execution failure."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class FixtureRunItem:
+    case_id: str
+    variant_id: str
+    repetition: int
+    segment_id: str
+    catalog_entry_id: str
+
+
+@dataclass(frozen=True)
+class FixtureRunPlan:
+    case: FixtureCase
+    items: tuple[FixtureRunItem, ...]
+
+    @property
+    def catalog_entry_ids(self) -> tuple[str, ...]:
+        return tuple(item.catalog_entry_id for item in self.items)
+
+
+def _select_catalog_entry(
+    variant: FixtureVariant,
+    segment_index: int,
+    entries: Sequence[CatalogEntry],
+    bound_variants: dict[str, tuple[str, ...]],
+) -> CatalogEntry:
+    segment = variant.plan.segments[segment_index]
+    selector = segment.catalog
+    by_id = {entry.id: entry for entry in entries}
+    by_index = {entry.index: entry for entry in entries}
+    if selector.entry_id is not None:
+        entry = by_id.get(selector.entry_id)
+    elif selector.index is not None:
+        entry = by_index.get(selector.index)
+    else:
+        assert selector.same_as_variant is not None
+        prior = bound_variants.get(selector.same_as_variant)
+        if prior is None or segment_index >= len(prior):
+            raise FixtureRunError("catalog_same_as_variant_unresolved")
+        entry = by_id.get(prior[segment_index])
+    if entry is None:
+        raise FixtureRunError("catalog_selector_unresolved")
+    return entry
+
+
+def build_fixture_run_plan(
+    registry: FixtureRegistry,
+    entries: Sequence[CatalogEntry],
+    case_id: str,
+    *,
+    variant_ids: Optional[Sequence[str]] = None,
+) -> FixtureRunPlan:
+    """Resolve a case to an exact ordered sequence from a verified manifest."""
+
+    try:
+        case = registry.get(case_id)
+    except KeyError:
+        raise FixtureRunError("fixture_case_unknown") from None
+    requested = set(variant_ids or ())
+    known = {variant.id for variant in case.variants}
+    if requested - known:
+        raise FixtureRunError("fixture_variant_unknown")
+
+    if requested and not any(variant.id in requested for variant in case.variants):
+        raise FixtureRunError("fixture_variant_missing")
+
+    bound_variants: dict[str, tuple[str, ...]] = {}
+    items: list[FixtureRunItem] = []
+    for variant in case.variants:
+        if variant.plan.mode == "record_only":
+            bound_variants[variant.id] = ()
+            continue
+        resolved = tuple(
+            _select_catalog_entry(variant, index, entries, bound_variants)
+            for index in range(len(variant.plan.segments))
+        )
+        bound_variants[variant.id] = tuple(entry.id for entry in resolved)
+        if requested and variant.id not in requested:
+            continue
+        for repetition in range(1, variant.repetitions + 1):
+            for segment, entry in zip(variant.plan.segments, resolved):
+                items.append(
+                    FixtureRunItem(
+                        case_id=case.id,
+                        variant_id=variant.id,
+                        repetition=repetition,
+                        segment_id=segment.id,
+                        catalog_entry_id=entry.id,
+                    )
+                )
+    return FixtureRunPlan(case=case, items=tuple(items))
+
+
+class ExactFixtureRunner:
+    """Resolve committed fixture truth and execute only verified catalog IDs."""
+
+    def __init__(self, config: WorkerConfig, registry_path: Path):
+        self.config = config
+        self.registry_path = Path(registry_path)
+
+    def plan(
+        self,
+        case_id: str,
+        *,
+        variant_ids: Optional[Sequence[str]] = None,
+    ) -> FixtureRunPlan:
+        registry = load_fixture_registry(self.registry_path)
+        entries = load_manifest(self.config)
+        return build_fixture_run_plan(
+            registry,
+            entries,
+            case_id,
+            variant_ids=variant_ids,
+        )
+
+    def run(
+        self,
+        case_id: str,
+        *,
+        variant_ids: Optional[Sequence[str]] = None,
+    ) -> tuple[FixtureRunPlan, list[Outcome]]:
+        plan = self.plan(case_id, variant_ids=variant_ids)
+        if plan.case.capture_primitive.value != "synth_single_app":
+            raise FixtureRunError("fixture_capture_primitive_not_supported")
+        if not plan.items:
+            raise FixtureRunError("fixture_execution_plan_empty")
+        worker = Worker(self.config)
+        outcomes = worker.run_exact(plan.catalog_entry_ids)
+        return plan, outcomes
