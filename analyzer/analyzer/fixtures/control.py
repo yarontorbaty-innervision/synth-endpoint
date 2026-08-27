@@ -277,31 +277,31 @@ def _regular_catalog_record(manifest_path: Path) -> dict[str, object]:
     if not isinstance(payload, dict):
         return record
     entries = payload.get("entries")
-    templates = payload.get("templates")
     variant_count = payload.get("count")
     if (
         not isinstance(entries, list)
-        or not isinstance(templates, list)
         or isinstance(variant_count, bool)
         or not isinstance(variant_count, int)
         or not 1 <= variant_count <= 100_000
         or len(entries) != variant_count
-        or not 1 <= len(templates) <= 100
     ):
         return record
-    template_names = {
-        template.get("name")
-        for template in templates
-        if isinstance(template, dict)
-        and isinstance(template.get("name"), str)
-        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{0,127}", template["name"])
+    application_ids = {
+        entry.get("business_profile")
+        for entry in entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("business_profile"), str)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", entry["business_profile"])
     }
-    if len(template_names) != len(templates):
+    if not 1 <= len(application_ids) <= 100 or any(
+        not isinstance(entry, dict) or entry.get("business_profile") not in application_ids
+        for entry in entries
+    ):
         return record
     return {
         **record,
         "supported": True,
-        "application_count": len(template_names),
+        "application_count": len(application_ids),
         "variant_count": variant_count,
         "support_reason": "Ready for continuous catalog rotation",
     }

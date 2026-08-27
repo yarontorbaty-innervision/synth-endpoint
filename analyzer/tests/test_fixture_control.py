@@ -276,9 +276,12 @@ def test_regular_catalog_summary_exposes_only_counts(tmp_path: Path) -> None:
         json.dumps(
             {
                 "count": 300,
-                "entries": [{"secret": "not returned"} for _ in range(300)],
-                "templates": [
-                    {"name": f"application-{index}", "path": "not returned"} for index in range(5)
+                "entries": [
+                    {
+                        "business_profile": f"application-{index % 5}",
+                        "secret": "not returned",
+                    }
+                    for index in range(300)
                 ],
             }
         ),
@@ -301,8 +304,7 @@ def test_regular_catalog_summary_fails_closed_for_invalid_metadata(tmp_path: Pat
         json.dumps(
             {
                 "count": 300,
-                "entries": [{}],
-                "templates": [{"name": "../../arbitrary"}],
+                "entries": [{"business_profile": "../../arbitrary"}],
             }
         ),
         encoding="utf-8",
