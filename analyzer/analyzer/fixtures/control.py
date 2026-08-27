@@ -31,6 +31,7 @@ from .schema import CapturePrimitive, FixtureCase, load_fixture_registry
 CONTROL_CONFIG_FORMAT = "innervision-synth-fixture-control/v1"
 MAX_REQUEST_BYTES = 4096
 MAX_STATE_BYTES = 1024 * 1024
+MAX_CATALOG_SUMMARY_BYTES = 8 * 1024 * 1024
 _SAFE_TASK = re.compile(r"^[A-Za-z0-9 _.-]{1,128}$")
 _SAFE_REVISION = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 _SUPPORTED_PRIMITIVES = {
@@ -206,6 +207,7 @@ class ControlConfig:
 @dataclass
 class RunState:
     phase: str = "idle"
+    mode: str | None = None
     request_id: str | None = None
     case_id: str | None = None
     message: str = "Ready"
@@ -251,6 +253,60 @@ def _last_state_record(state_path: Path) -> dict[str, object] | None:
     return None
 
 
+def _regular_catalog_record(manifest_path: Path) -> dict[str, object]:
+    """Return the bounded, non-sensitive catalog summary exposed to operators."""
+
+    source = Path(manifest_path)
+    record: dict[str, object] = {
+        "id": "regular",
+        "title": "Regular worker rotation",
+        "supported": False,
+        "application_count": None,
+        "variant_count": None,
+        "support_reason": "Regular catalog metadata is unavailable",
+    }
+    if source.is_symlink() or not source.is_file():
+        return record
+    try:
+        size = source.stat().st_size
+        if size < 2 or size > MAX_CATALOG_SUMMARY_BYTES:
+            return record
+        payload = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return record
+    if not isinstance(payload, dict):
+        return record
+    entries = payload.get("entries")
+    templates = payload.get("templates")
+    variant_count = payload.get("count")
+    if (
+        not isinstance(entries, list)
+        or not isinstance(templates, list)
+        or isinstance(variant_count, bool)
+        or not isinstance(variant_count, int)
+        or not 1 <= variant_count <= 100_000
+        or len(entries) != variant_count
+        or not 1 <= len(templates) <= 100
+    ):
+        return record
+    template_names = {
+        template.get("name")
+        for template in templates
+        if isinstance(template, dict)
+        and isinstance(template.get("name"), str)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{0,127}", template["name"])
+    }
+    if len(template_names) != len(templates):
+        return record
+    return {
+        **record,
+        "supported": True,
+        "application_count": len(template_names),
+        "variant_count": variant_count,
+        "support_reason": "Ready for continuous catalog rotation",
+    }
+
+
 def _worker_error_reason(error: WorkerError, state_path: Path) -> str:
     """Add allowlisted preflight names without exposing arbitrary probe details."""
 
@@ -258,10 +314,7 @@ def _worker_error_reason(error: WorkerError, state_path: Path) -> str:
         return error.reason
     if error.detail is not None:
         supplied = error.detail.split(",")
-        if supplied and all(
-            re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", failure)
-            for failure in supplied
-        ):
+        if supplied and all(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", failure) for failure in supplied):
             return f"{error.reason}:{','.join(sorted(set(supplied)))}"
     payload = _last_state_record(state_path)
     failures = payload.get("failures") if isinstance(payload, dict) else None
@@ -296,12 +349,16 @@ class FixtureCoordinator:
         self.worker_config = config.worker_config()
         self.registry = load_fixture_registry(config.registry_path)
         self.runner = ExactFixtureRunner(self.worker_config, config.registry_path)
+        self._regular_run = _regular_catalog_record(self.worker_config.resolved_manifest_path)
         self._lock = threading.Lock()
         self._state = RunState()
         self._thread: threading.Thread | None = None
 
     def cases(self) -> list[dict[str, object]]:
         return [self._case_record(case) for case in self.registry.cases]
+
+    def regular_run(self) -> dict[str, object]:
+        return dict(self._regular_run)
 
     def _case_record(self, case: FixtureCase) -> dict[str, object]:
         supported = case.capture_primitive in _SUPPORTED_PRIMITIVES
@@ -348,11 +405,11 @@ class FixtureCoordinator:
                 raise FixtureRunError("fixture_run_already_active")
             request_id = uuid.uuid4().hex
             execution_count = sum(
-                1
-                for item in self.runner.plan(case_id, variant_ids=variant_ids or None).items
+                1 for item in self.runner.plan(case_id, variant_ids=variant_ids or None).items
             )
             self._state = RunState(
                 phase="queued",
+                mode="fixture",
                 request_id=request_id,
                 case_id=case_id,
                 message="Pausing the continuous worker",
@@ -363,6 +420,57 @@ class FixtureCoordinator:
                 target=self._execute,
                 args=(case_id, tuple(variant_ids)),
                 name=f"fixture-{case_id}-{request_id[:8]}",
+                daemon=True,
+            )
+            self._thread.start()
+            return self._state.public()
+
+    def start_regular(self) -> dict[str, object]:
+        if self._regular_run["supported"] is not True:
+            raise FixtureRunError("regular_catalog_unavailable")
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise FixtureRunError("fixture_run_already_active")
+            request_id = uuid.uuid4().hex
+            self._state = RunState(
+                phase="queued",
+                mode="regular",
+                request_id=request_id,
+                message="Starting regular catalog rotation",
+                started_at=_timestamp(),
+            )
+            try:
+                self.worker_config.resolved_stop_marker.unlink(missing_ok=True)
+                self._resume_continuous_worker()
+            except (FixtureRunError, OSError):
+                self._state.phase = "failed"
+                self._state.message = "continuous_worker_resume_failed"
+                self._state.ended_at = _timestamp()
+                raise FixtureRunError("continuous_worker_resume_failed") from None
+            self._state.phase = "regular"
+            self._state.message = (
+                f"Regular rotation running: "
+                f"{self._regular_run['application_count']} applications / "
+                f"{self._regular_run['variant_count']} variants"
+            )
+        return self.status()
+
+    def stop_regular(self) -> dict[str, object]:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise FixtureRunError("fixture_run_already_active")
+            request_id = uuid.uuid4().hex
+            self._state = RunState(
+                phase="stopping",
+                mode="regular",
+                request_id=request_id,
+                message="Stopping regular rotation after the current safe boundary",
+                started_at=_timestamp(),
+                stop_requested=True,
+            )
+            self._thread = threading.Thread(
+                target=self._stop_regular_worker,
+                name=f"regular-stop-{request_id[:8]}",
                 daemon=True,
             )
             self._thread.start()
@@ -414,11 +522,25 @@ class FixtureCoordinator:
     def _resume_continuous_worker(self) -> None:
         (self.config.output_root / "STOP").unlink(missing_ok=True)
         if os.name == "nt":
-            result = _run_task(
-                ["schtasks.exe", "/Run", "/TN", self.config.worker_task_name]
-            )
+            result = _run_task(["schtasks.exe", "/Run", "/TN", self.config.worker_task_name])
             if result.returncode != 0:
                 raise FixtureRunError("continuous_worker_resume_failed")
+
+    def _stop_regular_worker(self) -> None:
+        try:
+            self._pause_continuous_worker()
+            self._set_state(
+                phase="stopped",
+                message="Regular rotation stopped",
+                ended_at=_timestamp(),
+            )
+        except (FixtureRunError, OSError) as error:
+            reason = getattr(error, "reason", str(error))
+            self._set_state(
+                phase="failed",
+                message=str(reason)[:256],
+                ended_at=_timestamp(),
+            )
 
     def _execute(self, case_id: str, variant_ids: Sequence[str]) -> None:
         try:
@@ -546,13 +668,17 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.BAD_REQUEST, "host_not_allowed")
             return
         if path == "/":
-            payload = CONTROL_UI.replace("__CSRF_TOKEN__", self.server.csrf_token).encode(
-                "utf-8"
-            )
+            payload = CONTROL_UI.replace("__CSRF_TOKEN__", self.server.csrf_token).encode("utf-8")
             self._headers(HTTPStatus.OK, "text/html; charset=utf-8", len(payload))
             self.wfile.write(payload)
         elif path == "/api/cases":
-            self._json(HTTPStatus.OK, {"cases": self.server.coordinator.cases()})
+            self._json(
+                HTTPStatus.OK,
+                {
+                    "cases": self.server.coordinator.cases(),
+                    "regular": self.server.coordinator.regular_run(),
+                },
+            )
         elif path == "/api/status":
             self._json(HTTPStatus.OK, self.server.coordinator.status())
         else:
@@ -614,6 +740,20 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
                 if body:
                     raise FixtureRunError("request_body_must_be_empty")
                 self._json(HTTPStatus.ACCEPTED, self.server.coordinator.stop())
+            elif path == "/api/regular/start":
+                if body:
+                    raise FixtureRunError("request_body_must_be_empty")
+                self._json(
+                    HTTPStatus.ACCEPTED,
+                    self.server.coordinator.start_regular(),
+                )
+            elif path == "/api/regular/stop":
+                if body:
+                    raise FixtureRunError("request_body_must_be_empty")
+                self._json(
+                    HTTPStatus.ACCEPTED,
+                    self.server.coordinator.stop_regular(),
+                )
             else:
                 self._error(HTTPStatus.NOT_FOUND, "not_found")
         except KeyError:
@@ -621,7 +761,9 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         except FixtureRunError as error:
             status = (
                 HTTPStatus.CONFLICT
-                if error.args and error.args[0] in {
+                if error.args
+                and error.args[0]
+                in {
                     "fixture_run_already_active",
                     "fixture_run_not_active",
                 }

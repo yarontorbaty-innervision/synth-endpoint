@@ -4,6 +4,7 @@ import http.client
 import json
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,15 +13,31 @@ from analyzer.fixtures.control import (
     ControlConfig,
     ControlConfigError,
     FixtureControlServer,
+    FixtureCoordinator,
+    RunState,
     _last_state_record,
+    _regular_catalog_record,
     _worker_error_reason,
 )
 from analyzer.worker import WorkerError
 
 
 class FakeCoordinator:
+    def __init__(self) -> None:
+        self.regular_started = 0
+        self.regular_stopped = 0
+
     def cases(self) -> list[dict[str, object]]:
         return [{"id": "M1", "title": "Exact twins", "supported": True}]
+
+    def regular_run(self) -> dict[str, object]:
+        return {
+            "id": "regular",
+            "title": "Regular worker rotation",
+            "supported": True,
+            "application_count": 5,
+            "variant_count": 300,
+        }
 
     def status(self) -> dict[str, object]:
         return {"phase": "idle", "message": "Ready"}
@@ -30,6 +47,18 @@ class FakeCoordinator:
 
     def stop(self) -> dict[str, object]:
         return {"phase": "stopping"}
+
+    def start_regular(self) -> dict[str, object]:
+        self.regular_started += 1
+        return {
+            "phase": "regular",
+            "mode": "regular",
+            "message": "Regular rotation running: 5 applications / 300 variants",
+        }
+
+    def stop_regular(self) -> dict[str, object]:
+        self.regular_stopped += 1
+        return {"phase": "stopping", "mode": "regular"}
 
 
 def _config(tmp_path: Path, *, bind_port: int = 0) -> ControlConfig:
@@ -69,7 +98,8 @@ def _request(
 
 
 def test_server_is_loopback_only_and_rejects_post_without_csrf(tmp_path: Path) -> None:
-    server = FixtureControlServer(_config(tmp_path), FakeCoordinator())  # type: ignore[arg-type]
+    coordinator = FakeCoordinator()
+    server = FixtureControlServer(_config(tmp_path), coordinator)  # type: ignore[arg-type]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -90,6 +120,10 @@ def test_server_is_loopback_only_and_rejects_post_without_csrf(tmp_path: Path) -
         )
         assert status == 202
         assert json.loads(payload)["case_id"] == "M1"
+
+        status, payload = _request(server, "GET", "/api/cases")
+        assert status == 200
+        assert json.loads(payload)["regular"] == coordinator.regular_run()
     finally:
         server.shutdown()
         server.server_close()
@@ -109,6 +143,15 @@ def test_unknown_or_arbitrary_request_inputs_fail_closed(tmp_path: Path) -> None
             csrf=True,
         )
         assert status == 400
+
+        status, _ = _request(
+            server,
+            "POST",
+            "/api/regular/start",
+            body='{"command":"calc.exe"}',
+            csrf=True,
+        )
+        assert status == 400
         status, _ = _request(
             server,
             "POST",
@@ -117,6 +160,41 @@ def test_unknown_or_arbitrary_request_inputs_fail_closed(tmp_path: Path) -> None
             csrf=True,
         )
         assert status == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_regular_catalog_endpoints_accept_only_empty_allowlisted_actions(
+    tmp_path: Path,
+) -> None:
+    coordinator = FakeCoordinator()
+    server = FixtureControlServer(_config(tmp_path), coordinator)  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, payload = _request(
+            server,
+            "POST",
+            "/api/regular/start",
+            body="{}",
+            csrf=True,
+        )
+        assert status == 202
+        assert json.loads(payload)["mode"] == "regular"
+        assert coordinator.regular_started == 1
+
+        status, payload = _request(
+            server,
+            "POST",
+            "/api/regular/stop",
+            body="{}",
+            csrf=True,
+        )
+        assert status == 202
+        assert json.loads(payload) == {"mode": "regular", "phase": "stopping"}
+        assert coordinator.regular_stopped == 1
     finally:
         server.shutdown()
         server.server_close()
@@ -182,8 +260,7 @@ def test_preflight_failure_reports_only_allowlisted_probe_names(tmp_path: Path) 
 def test_last_state_record_uses_latest_complete_jsonl_record(tmp_path: Path) -> None:
     state_path = tmp_path / "state.jsonl"
     state_path.write_text(
-        '{"event":"preflight_passed"}\n'
-        '{"event":"preflight_failed","failures":["gui_display"]}\n',
+        '{"event":"preflight_passed"}\n{"event":"preflight_failed","failures":["gui_display"]}\n',
         encoding="utf-8",
     )
 
@@ -191,3 +268,111 @@ def test_last_state_record_uses_latest_complete_jsonl_record(tmp_path: Path) -> 
         "event": "preflight_failed",
         "failures": ["gui_display"],
     }
+
+
+def test_regular_catalog_summary_exposes_only_counts(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "count": 300,
+                "entries": [{"secret": "not returned"} for _ in range(300)],
+                "templates": [
+                    {"name": f"application-{index}", "path": "not returned"} for index in range(5)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert _regular_catalog_record(manifest) == {
+        "id": "regular",
+        "title": "Regular worker rotation",
+        "supported": True,
+        "application_count": 5,
+        "variant_count": 300,
+        "support_reason": "Ready for continuous catalog rotation",
+    }
+
+
+def test_regular_catalog_summary_fails_closed_for_invalid_metadata(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "count": 300,
+                "entries": [{}],
+                "templates": [{"name": "../../arbitrary"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = _regular_catalog_record(manifest)
+
+    assert result["supported"] is False
+    assert result["application_count"] is None
+    assert result["variant_count"] is None
+
+
+def test_regular_mode_starts_and_stops_only_the_configured_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = object.__new__(FixtureCoordinator)
+    coordinator.config = SimpleNamespace(output_root=tmp_path)
+    coordinator.worker_config = SimpleNamespace(resolved_stop_marker=tmp_path / "FIXTURE_STOP")
+    coordinator._regular_run = {
+        "supported": True,
+        "application_count": 5,
+        "variant_count": 300,
+    }
+    coordinator._lock = threading.Lock()
+    coordinator._state = RunState()
+    coordinator._thread = None
+    resumed: list[bool] = []
+    paused: list[bool] = []
+    monkeypatch.setattr(
+        coordinator,
+        "_resume_continuous_worker",
+        lambda: resumed.append(True),
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "_pause_continuous_worker",
+        lambda: paused.append(True),
+    )
+
+    started = coordinator.start_regular()
+
+    assert resumed == [True]
+    assert started["phase"] == "regular"
+    assert started["mode"] == "regular"
+    assert started["message"] == ("Regular rotation running: 5 applications / 300 variants")
+
+    stopping = coordinator.stop_regular()
+    assert stopping["phase"] == "stopping"
+    assert stopping["mode"] == "regular"
+    coordinator._thread.join(timeout=5)
+    assert paused == [True]
+    assert coordinator.status()["phase"] == "stopped"
+
+
+def test_ui_exposes_regular_mode_without_accepting_operator_commands(
+    tmp_path: Path,
+) -> None:
+    server = FixtureControlServer(_config(tmp_path), FakeCoordinator())  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, html = _request(server, "GET", "/")
+        assert status == 200
+        assert b"Worker modes" in html
+        assert b"original Worker 02 rotation" in html
+        assert b"/api/regular/start" in html
+        assert b"/api/regular/stop" in html
+        assert b"shell_command" not in html
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
