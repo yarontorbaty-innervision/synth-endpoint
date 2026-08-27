@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from analyzer.fixtures import control as control_module
 from analyzer.fixtures.control import (
     CONTROL_CONFIG_FORMAT,
     ControlConfig,
@@ -322,7 +323,10 @@ def test_regular_mode_starts_and_stops_only_the_configured_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     coordinator = object.__new__(FixtureCoordinator)
-    coordinator.config = SimpleNamespace(output_root=tmp_path)
+    coordinator.config = SimpleNamespace(
+        output_root=tmp_path,
+        resolved_regular_stop_marker=tmp_path / "REGULAR_STOP",
+    )
     coordinator.worker_config = SimpleNamespace(resolved_stop_marker=tmp_path / "FIXTURE_STOP")
     coordinator._regular_run = {
         "supported": True,
@@ -358,6 +362,100 @@ def test_regular_mode_starts_and_stops_only_the_configured_worker(
     coordinator._thread.join(timeout=5)
     assert paused == [True]
     assert coordinator.status()["phase"] == "stopped"
+
+
+def test_regular_mode_can_use_a_separate_catalog_task_and_stop_marker(
+    tmp_path: Path,
+) -> None:
+    registry = tmp_path / "matrix.yaml"
+    electron = tmp_path / "electron.exe"
+    desktop = tmp_path / "desktop.exe"
+    for path in (registry, electron, desktop):
+        path.write_text("placeholder", encoding="utf-8")
+    fixture_catalog = tmp_path / "fixture-catalog"
+    regular_catalog = tmp_path / "regular-catalog"
+    fixture_catalog.mkdir()
+    regular_catalog.mkdir()
+    config = ControlConfig(
+        registry_path=registry,
+        catalog_root=fixture_catalog,
+        output_root=tmp_path / "fixture-output",
+        bundle_root=tmp_path / "bundles",
+        electron_executable=electron,
+        desktop_executable=desktop,
+        target_environment="stage",
+        public_origin="https://fixture.example.test",
+        regular_catalog_root=regular_catalog,
+        regular_output_root=tmp_path / "regular-output",
+        regular_stop_marker=tmp_path / "regular-output" / "STOP",
+        regular_worker_task_name="InnervisionSynth24x7",
+    )
+
+    config.validate()
+
+    assert config.resolved_regular_catalog_root == regular_catalog
+    assert config.resolved_regular_output_root == tmp_path / "regular-output"
+    assert config.resolved_regular_stop_marker == tmp_path / "regular-output" / "STOP"
+    assert config.resolved_regular_worker_task_name == "InnervisionSynth24x7"
+
+
+def test_regular_mode_resumes_only_the_separate_allowlisted_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = object.__new__(FixtureCoordinator)
+    stop_marker = tmp_path / "regular" / "STOP"
+    stop_marker.parent.mkdir()
+    stop_marker.touch()
+    coordinator.config = SimpleNamespace(
+        resolved_regular_stop_marker=stop_marker,
+        resolved_regular_worker_task_name="InnervisionSynth24x7",
+    )
+    commands: list[list[str]] = []
+    monkeypatch.setattr(control_module.os, "name", "nt")
+    monkeypatch.setattr(
+        control_module,
+        "_run_task",
+        lambda command: commands.append(list(command)) or SimpleNamespace(returncode=0),
+    )
+
+    coordinator._resume_continuous_worker()
+
+    assert not stop_marker.exists()
+    assert commands == [
+        ["schtasks.exe", "/Run", "/TN", "InnervisionSynth24x7"]
+    ]
+
+
+def test_regular_mode_waits_for_the_separate_task_to_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = object.__new__(FixtureCoordinator)
+    regular_output = tmp_path / "regular"
+    regular_output.mkdir()
+    coordinator.config = SimpleNamespace(
+        output_root=tmp_path / "fixtures",
+        worker_task_name="Innervision Synth Worker",
+        pause_timeout_seconds=5.0,
+        resolved_regular_output_root=regular_output,
+        resolved_regular_stop_marker=regular_output / "STOP",
+        resolved_regular_worker_task_name="InnervisionSynth24x7",
+    )
+    states = iter((True, False))
+    queried: list[str] = []
+    monkeypatch.setattr(control_module.os, "name", "nt")
+    monkeypatch.setattr(control_module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        control_module,
+        "_scheduled_task_running",
+        lambda task_name: queried.append(task_name) or next(states),
+    )
+
+    coordinator._pause_continuous_worker()
+
+    assert coordinator.config.resolved_regular_stop_marker.exists()
+    assert queried == ["InnervisionSynth24x7", "InnervisionSynth24x7"]
 
 
 def test_ui_exposes_regular_mode_without_accepting_operator_commands(

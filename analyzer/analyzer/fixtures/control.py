@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hmac
 import json
 import os
@@ -55,6 +56,10 @@ class ControlConfig:
     target_environment: str
     public_origin: str
     worker_task_name: str = "Innervision Synth Worker"
+    regular_catalog_root: Path | None = None
+    regular_output_root: Path | None = None
+    regular_stop_marker: Path | None = None
+    regular_worker_task_name: str | None = None
     code_revision: str = "unknown"
     agent_version: str = "unknown"
     bind_host: str = "127.0.0.1"
@@ -88,6 +93,10 @@ class ControlConfig:
             "target_environment",
             "public_origin",
             "worker_task_name",
+            "regular_catalog_root",
+            "regular_output_root",
+            "regular_stop_marker",
+            "regular_worker_task_name",
             "code_revision",
             "agent_version",
             "bind_host",
@@ -101,6 +110,10 @@ class ControlConfig:
             raise ControlConfigError("control_config_unknown_key")
         required = allowed - {
             "worker_task_name",
+            "regular_catalog_root",
+            "regular_output_root",
+            "regular_stop_marker",
+            "regular_worker_task_name",
             "code_revision",
             "agent_version",
             "bind_host",
@@ -123,6 +136,17 @@ class ControlConfig:
             "desktop_executable",
         ):
             value = values.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ControlConfigError(f"control_config_{key}_invalid")
+            values[key] = Path(value).expanduser().resolve()
+        for key in (
+            "regular_catalog_root",
+            "regular_output_root",
+            "regular_stop_marker",
+        ):
+            value = values.get(key)
+            if value is None:
+                continue
             if not isinstance(value, str) or not value.strip():
                 raise ControlConfigError(f"control_config_{key}_invalid")
             values[key] = Path(value).expanduser().resolve()
@@ -155,6 +179,10 @@ class ControlConfig:
             raise ControlConfigError("control_public_origin_invalid")
         if not _SAFE_TASK.fullmatch(self.worker_task_name):
             raise ControlConfigError("control_worker_task_invalid")
+        if self.regular_worker_task_name is not None and not _SAFE_TASK.fullmatch(
+            self.regular_worker_task_name
+        ):
+            raise ControlConfigError("control_regular_worker_task_invalid")
         if not _SAFE_REVISION.fullmatch(self.code_revision):
             raise ControlConfigError("control_code_revision_invalid")
         if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", self.target_environment):
@@ -166,16 +194,43 @@ class ControlConfig:
                 raise ControlConfigError("control_required_file_missing")
         if self.catalog_root.is_symlink() or not self.catalog_root.is_dir():
             raise ControlConfigError("control_catalog_missing")
-        for path in (self.output_root, self.bundle_root):
+        if (
+            self.resolved_regular_catalog_root.is_symlink()
+            or not self.resolved_regular_catalog_root.is_dir()
+        ):
+            raise ControlConfigError("control_regular_catalog_missing")
+        for path in (self.output_root, self.bundle_root, self.resolved_regular_output_root):
             if path.is_symlink():
                 raise ControlConfigError("control_output_link_forbidden")
             path.mkdir(parents=True, exist_ok=True)
+        try:
+            self.resolved_regular_stop_marker.relative_to(
+                self.resolved_regular_output_root
+            )
+        except ValueError:
+            raise ControlConfigError("control_regular_stop_marker_invalid") from None
 
     @property
     def expected_host(self) -> str:
         parsed = urlsplit(self.public_origin)
         host = parsed.hostname or ""
         return f"{host}:{parsed.port}" if parsed.port else host
+
+    @property
+    def resolved_regular_catalog_root(self) -> Path:
+        return self.regular_catalog_root or self.catalog_root
+
+    @property
+    def resolved_regular_output_root(self) -> Path:
+        return self.regular_output_root or self.output_root
+
+    @property
+    def resolved_regular_stop_marker(self) -> Path:
+        return self.regular_stop_marker or self.resolved_regular_output_root / "STOP"
+
+    @property
+    def resolved_regular_worker_task_name(self) -> str:
+        return self.regular_worker_task_name or self.worker_task_name
 
     def worker_config(self) -> WorkerConfig:
         exact_stop = self.output_root / "FIXTURE_STOP"
@@ -341,6 +396,21 @@ def _run_task(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _scheduled_task_running(task_name: str) -> bool | None:
+    result = _run_task(
+        ["schtasks.exe", "/Query", "/TN", task_name, "/FO", "CSV", "/NH"]
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        rows = list(csv.reader(result.stdout.splitlines()))
+    except csv.Error:
+        return None
+    if len(rows) != 1 or len(rows[0]) < 3:
+        return None
+    return rows[0][2].strip().casefold() == "running"
+
+
 class FixtureCoordinator:
     """Serializes operator requests and coordinates the continuous worker."""
 
@@ -349,7 +419,9 @@ class FixtureCoordinator:
         self.worker_config = config.worker_config()
         self.registry = load_fixture_registry(config.registry_path)
         self.runner = ExactFixtureRunner(self.worker_config, config.registry_path)
-        self._regular_run = _regular_catalog_record(self.worker_config.resolved_manifest_path)
+        self._regular_run = _regular_catalog_record(
+            config.resolved_regular_catalog_root / "manifest.json"
+        )
         self._lock = threading.Lock()
         self._state = RunState()
         self._thread: threading.Thread | None = None
@@ -440,7 +512,7 @@ class FixtureCoordinator:
                 started_at=_timestamp(),
             )
             try:
-                self.worker_config.resolved_stop_marker.unlink(missing_ok=True)
+                self.config.resolved_regular_stop_marker.unlink(missing_ok=True)
                 self._resume_continuous_worker()
             except (FixtureRunError, OSError):
                 self._state.phase = "failed"
@@ -492,9 +564,37 @@ class FixtureCoordinator:
                 setattr(self._state, key, value)
 
     def _pause_continuous_worker(self) -> None:
-        continuous_stop = self.config.output_root / "STOP"
+        continuous_stop = self.config.resolved_regular_stop_marker
         continuous_stop.touch(exist_ok=True)
         deadline = time.monotonic() + float(self.config.pause_timeout_seconds)
+        separate_worker = (
+            self.config.resolved_regular_worker_task_name != self.config.worker_task_name
+            or self.config.resolved_regular_output_root != self.config.output_root
+        )
+        if os.name == "nt" and separate_worker:
+            while time.monotonic() < deadline:
+                running = _scheduled_task_running(
+                    self.config.resolved_regular_worker_task_name
+                )
+                if running is False:
+                    return
+                time.sleep(0.5)
+            _run_task(
+                [
+                    "schtasks.exe",
+                    "/End",
+                    "/TN",
+                    self.config.resolved_regular_worker_task_name,
+                ]
+            )
+            for _ in range(20):
+                running = _scheduled_task_running(
+                    self.config.resolved_regular_worker_task_name
+                )
+                if running is False:
+                    return
+                time.sleep(0.5)
+            raise FixtureRunError("continuous_worker_pause_timeout")
         while time.monotonic() < deadline:
             try:
                 instance_lock = FileInstanceLock.acquire(self.config.output_root / ".worker.lock")
@@ -506,7 +606,14 @@ class FixtureCoordinator:
             instance_lock.release()
             return
         if os.name == "nt":
-            _run_task(["schtasks.exe", "/End", "/TN", self.config.worker_task_name])
+            _run_task(
+                [
+                    "schtasks.exe",
+                    "/End",
+                    "/TN",
+                    self.config.resolved_regular_worker_task_name,
+                ]
+            )
             for _ in range(20):
                 try:
                     instance_lock = FileInstanceLock.acquire(
@@ -520,9 +627,16 @@ class FixtureCoordinator:
         raise FixtureRunError("continuous_worker_pause_timeout")
 
     def _resume_continuous_worker(self) -> None:
-        (self.config.output_root / "STOP").unlink(missing_ok=True)
+        self.config.resolved_regular_stop_marker.unlink(missing_ok=True)
         if os.name == "nt":
-            result = _run_task(["schtasks.exe", "/Run", "/TN", self.config.worker_task_name])
+            result = _run_task(
+                [
+                    "schtasks.exe",
+                    "/Run",
+                    "/TN",
+                    self.config.resolved_regular_worker_task_name,
+                ]
+            )
             if result.returncode != 0:
                 raise FixtureRunError("continuous_worker_resume_failed")
 
