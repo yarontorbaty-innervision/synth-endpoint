@@ -419,6 +419,7 @@ function safeSend(channel, ...args) {{
 function createWindow() {{
   mainWindow = new BrowserWindow({{
     width: 1920, height: 1080, minWidth: 960, minHeight: 640,
+    autoHideMenuBar: true,
     webPreferences: {{ nodeIntegration: true, contextIsolation: false }},
     title: {window_title_js}
   }});

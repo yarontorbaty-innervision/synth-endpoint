@@ -410,6 +410,7 @@ def test_materialized_app_has_persistent_shell_and_control_contract(
         assert f'id="{shell_id}"' in index_html
 
     assert "width: 1920, height: 1080, minWidth: 960, minHeight: 640" in main_js
+    assert "autoHideMenuBar: true" in main_js
     assert "url.pathname === '/elements'" in main_js
     assert "url.pathname === '/screenshot'" in main_js
     assert "mainWindow.webContents.capturePage()" in main_js

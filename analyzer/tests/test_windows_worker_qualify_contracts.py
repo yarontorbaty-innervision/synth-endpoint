@@ -351,8 +351,14 @@ def test_bootstrap_registers_display_before_delayed_worker_and_records_contract(
     assert "'-VisibleWidth', '1920'" in fullscreen_registration
     assert "'-VisibleHeight', '1080'" in fullscreen_registration
     assert "'-CropBottomPixels', ([string]$CropBottomPixels)" in fullscreen_registration
-    assert "New-ScheduledTaskTrigger -AtLogOn -User $UserName" in fullscreen_registration
-    assert "$trigger.Delay = 'PT10S'" in fullscreen_registration
+    assert (
+        "$logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName"
+        in fullscreen_registration
+    )
+    assert "$logonTrigger.Delay = 'PT10S'" in fullscreen_registration
+    assert "-RepetitionInterval (New-TimeSpan -Minutes 1)" in fullscreen_registration
+    assert "-RepetitionDuration (New-TimeSpan -Days 3650)" in fullscreen_registration
+    assert "-Trigger @($logonTrigger, $recoveryTrigger)" in fullscreen_registration
     assert "-LogonType Interactive" in fullscreen_registration
     assert "-RunLevel Limited" in fullscreen_registration
     worker_registration = BOOTSTRAP[
@@ -393,6 +399,7 @@ def test_fullscreen_watcher_is_exact_process_and_session_scoped() -> None:
     parameter_block = FULLSCREEN[: FULLSCREEN.index("$ErrorActionPreference")]
     for name in (
         "ElectronExecutable",
+        "ProcessMarker",
         "VisibleWidth",
         "VisibleHeight",
         "CropBottomPixels",
@@ -403,7 +410,10 @@ def test_fullscreen_watcher_is_exact_process_and_session_scoped() -> None:
     assert "-Filter \"Name = 'electron.exe'\"" in FULLSCREEN
     assert "$_.ExecutablePath.Equals(" in FULLSCREEN
     assert "[int]$_.SessionId -eq $sessionId" in FULLSCREEN
-    assert "'(?:^|\\s)--synth-worker(?:\\s|$)'" in FULLSCREEN
+    assert "[ValidateSet('synth-worker', 'synth-rotator')]" in FULLSCREEN
+    assert "[regex]::Escape($ProcessMarker)" in FULLSCREEN
+    assert "-match $processMarkerPattern" in FULLSCREEN
+    assert "$firstApplication = -not $applied.ContainsKey($candidateId)" in FULLSCREEN
     assert "::SetMenu(" in FULLSCREEN
     assert "$windowHeight = $VisibleHeight + $CropBottomPixels" in FULLSCREEN
     assert "GetWindowRect" in FULLSCREEN
