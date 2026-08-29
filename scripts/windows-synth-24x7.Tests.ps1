@@ -378,7 +378,9 @@ $identityEntry = [pscustomobject]@{
     expected_duration_seconds = 12
     id = 'alpha'
     target_environments = @('stage', 'qa')
-    weight = 1.0
+    # ConvertFrom-Json returns fixed-point JSON weights as Decimal on Windows
+    # PowerShell 5.1. Preserve that production type in the hash fixture.
+    weight = [decimal]1.0
     workflow_sha256 = ('b' * 64)
 }
 $identityManifest = [pscustomobject]@{
@@ -410,13 +412,13 @@ try {
 Assert-True $missingManifestAllowlistRejected (
     'catalog identity requires the exact v3 target_environments field'
 )
-$identityEntry.weight = 2.0
+$identityEntry.weight = [decimal]2.0
 Assert-True (
     (Get-CatalogIdentitySha256 -Manifest $identityManifest) -ne (
         $expectedIdentitySha256
     )
 ) 'catalog identity binds entry scheduling weight'
-$identityEntry.weight = 1.0
+$identityEntry.weight = [decimal]1.0
 $identityEntry.target_environments = @('qa', 'stage')
 $identityManifest.target_environments = @('qa', 'stage')
 Assert-True (
