@@ -5,6 +5,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
     [string]$TargetEnvironment = 'stage',
     [string]$ElectronExe = $env:SYNTH_ELECTRON_EXE,
+    [string]$PythonExecutable = '',
     [string]$OutputRoot = '',
     [string]$DesktopExe = (
         Join-Path $env:LOCALAPPDATA (
@@ -806,6 +807,7 @@ function Start-SynthProcess {
         [string]$StandardOutputPath,
         [Parameter(Mandatory = $true)]
         [string]$StandardErrorPath,
+        [string]$PythonExecutable = '',
         [string[]]$AllowedSensitiveEnvironmentVariables = @(),
         [string[]]$AdditionalSensitiveEnvironmentVariables = @()
     )
@@ -821,8 +823,13 @@ function Start-SynthProcess {
     $savedVariables = Suspend-SensitiveEnvironment `
         -AllowedNames $AllowedSensitiveEnvironmentVariables `
         -AdditionalSensitiveNames $AdditionalSensitiveEnvironmentVariables
+    $hadPythonOverride = Test-Path -LiteralPath 'Env:SYNTH_PYTHON_EXECUTABLE'
+    $previousPythonOverride = $env:SYNTH_PYTHON_EXECUTABLE
 
     try {
+        if (-not [string]::IsNullOrWhiteSpace($PythonExecutable)) {
+            $env:SYNTH_PYTHON_EXECUTABLE = $PythonExecutable
+        }
         return Start-Process `
             -FilePath $FilePath `
             -ArgumentList $argumentLine `
@@ -831,6 +838,11 @@ function Start-SynthProcess {
             -RedirectStandardOutput $StandardOutputPath `
             -RedirectStandardError $StandardErrorPath
     } finally {
+        if ($hadPythonOverride) {
+            $env:SYNTH_PYTHON_EXECUTABLE = $previousPythonOverride
+        } else {
+            Remove-Item -LiteralPath 'Env:SYNTH_PYTHON_EXECUTABLE' -ErrorAction SilentlyContinue
+        }
         Restore-SensitiveEnvironment -SavedVariables $savedVariables
     }
 }
@@ -2146,6 +2158,17 @@ try {
     $script:ResolvedElectronExe = Resolve-ElectronExecutable `
         -RequestedPath $ElectronExe `
         -ResolvedCatalogRoot $script:ResolvedCatalogRoot
+    $resolvedPythonExecutable = ''
+    if (-not [string]::IsNullOrWhiteSpace($PythonExecutable)) {
+        $pythonItem = Get-Item -LiteralPath $PythonExecutable -Force -ErrorAction SilentlyContinue
+        if ($null -eq $pythonItem -or $pythonItem.PSIsContainer) {
+            throw 'Configured Synth Python executable does not exist.'
+        }
+        if (($pythonItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Configured Synth Python executable cannot be a reparse point.'
+        }
+        $resolvedPythonExecutable = $pythonItem.FullName
+    }
     $resolvedDesktopExe = [System.IO.Path]::GetFullPath($DesktopExe)
     $desktopVersionMeasurement = Assert-DesktopExecutable `
         -Path $resolvedDesktopExe `
@@ -2423,6 +2446,7 @@ try {
                             -Arguments $arguments `
                             -StandardOutputPath $stdout `
                             -StandardErrorPath $stderr `
+                            -PythonExecutable $resolvedPythonExecutable `
                             -AllowedSensitiveEnvironmentVariables (
                                 $runtimeSecretAllowlist
                             ) `

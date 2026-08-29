@@ -65,6 +65,7 @@ $requiredParameters = @(
     'MaximumDisplayDpi',
     'DesktopStabilitySeconds',
     'PreflightHttpTimeoutSeconds',
+    'PythonExecutable',
     'TargetAuthProbeUrl',
     'TargetAuthTokenEnvironmentVariable',
     'TargetEnvironment',
@@ -150,6 +151,15 @@ Assert-True (-not $source.Contains(
 Assert-True (-not $source.Contains('return ,$allowlist.ToArray()')) (
     'catalog allowlist helpers return flat arrays on Windows PowerShell 5.1'
 )
+Assert-True ($source.Contains(
+    '$env:SYNTH_PYTHON_EXECUTABLE = $PythonExecutable'
+)) 'generated apps inherit only the prevalidated Synth Python executable'
+Assert-True ($source.Contains(
+    '-PythonExecutable $resolvedPythonExecutable'
+)) 'legacy worker passes the resolved Python runtime into each Synth process'
+Assert-True ($source.Contains(
+    "Remove-Item -LiteralPath 'Env:SYNTH_PYTHON_EXECUTABLE'"
+)) 'temporary Synth Python override is removed after process creation'
 
 foreach ($name in @(
     'ConvertTo-SanitizedMessage',
