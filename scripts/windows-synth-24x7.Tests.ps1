@@ -147,6 +147,9 @@ Assert-True ($source.Contains('$overallDeadline = $stableSince.AddSeconds($Stabi
 Assert-True (-not $source.Contains(
     'Innervision Desktop exited during its process-stability preflight.'
 )) 'Desktop preflight no longer fails immediately on a normal PID handoff'
+Assert-True (-not $source.Contains('return ,$allowlist.ToArray()')) (
+    'catalog allowlist helpers return flat arrays on Windows PowerShell 5.1'
+)
 
 foreach ($name in @(
     'ConvertTo-SanitizedMessage',

@@ -1347,7 +1347,7 @@ function Get-EntryTargetEnvironments {
         }
         [void]$allowlist.Add([string]$environment)
     }
-    return ,$allowlist.ToArray()
+    return $allowlist.ToArray()
 }
 
 function Get-ManifestTargetEnvironments {
@@ -1380,7 +1380,7 @@ function Get-ManifestTargetEnvironments {
         }
         [void]$allowlist.Add([string]$environment)
     }
-    return ,$allowlist.ToArray()
+    return $allowlist.ToArray()
 }
 
 function Test-ExactTargetEnvironments {
