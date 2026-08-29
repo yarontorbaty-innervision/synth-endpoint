@@ -373,14 +373,16 @@ Assert-True (-not (
         -Expected $manifestAllowlist
 )) 'allowlist order is part of the exact v3 contract'
 
+$jsonWeightOne = ('{"value":1.0}' | ConvertFrom-Json).value
+$jsonWeightTwo = ('{"value":2.0}' | ConvertFrom-Json).value
 $identityEntry = [pscustomobject]@{
     app_sha256 = ('a' * 64)
     expected_duration_seconds = 12
     id = 'alpha'
     target_environments = @('stage', 'qa')
-    # ConvertFrom-Json returns fixed-point JSON weights as Decimal on Windows
-    # PowerShell 5.1. Preserve that production type in the hash fixture.
-    weight = [decimal]1.0
+    # Preserve the platform's production ConvertFrom-Json numeric type and
+    # decimal scale in the canonical-hash fixture.
+    weight = $jsonWeightOne
     workflow_sha256 = ('b' * 64)
 }
 $identityManifest = [pscustomobject]@{
@@ -412,13 +414,13 @@ try {
 Assert-True $missingManifestAllowlistRejected (
     'catalog identity requires the exact v3 target_environments field'
 )
-$identityEntry.weight = [decimal]2.0
+$identityEntry.weight = $jsonWeightTwo
 Assert-True (
     (Get-CatalogIdentitySha256 -Manifest $identityManifest) -ne (
         $expectedIdentitySha256
     )
 ) 'catalog identity binds entry scheduling weight'
-$identityEntry.weight = [decimal]1.0
+$identityEntry.weight = $jsonWeightOne
 $identityEntry.target_environments = @('qa', 'stage')
 $identityManifest.target_environments = @('qa', 'stage')
 Assert-True (
