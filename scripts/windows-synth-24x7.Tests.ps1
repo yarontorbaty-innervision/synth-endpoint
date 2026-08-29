@@ -135,6 +135,18 @@ Assert-True (-not $source.Contains('target_environment_allowlist')) (
 Assert-True ($source.Contains('Select-DeterministicWeightedEntry')) (
     'rotation uses deterministic weighted selection'
 )
+Assert-True ($source.Contains('@($matching | Sort-Object StartTime, Id)[0]')) (
+    'Desktop process discovery selects the oldest stable Electron root'
+)
+Assert-True ($source.Contains('($null -eq $missingSince)')) (
+    'Desktop preflight allows only a bounded launcher-to-app PID handoff'
+)
+Assert-True ($source.Contains('$overallDeadline = $stableSince.AddSeconds($StabilitySeconds + 10)')) (
+    'Desktop preflight has a bounded overall stability deadline'
+)
+Assert-True (-not $source.Contains(
+    'Innervision Desktop exited during its process-stability preflight.'
+)) 'Desktop preflight no longer fails immediately on a normal PID handoff'
 
 foreach ($name in @(
     'ConvertTo-SanitizedMessage',

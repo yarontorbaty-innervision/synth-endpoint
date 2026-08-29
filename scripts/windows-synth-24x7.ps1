@@ -1021,9 +1021,11 @@ function Find-DesktopProcess {
     )
 
     $processName = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+    $matching = New-Object System.Collections.ArrayList
     foreach ($process in @(Get-Process -Name $processName -ErrorAction SilentlyContinue)) {
         try {
             if (
+                -not $process.HasExited -and
                 $process.SessionId -eq $SessionId -and
                 $process.Path -and
                 $process.Path.Equals(
@@ -1031,13 +1033,19 @@ function Find-DesktopProcess {
                     [System.StringComparison]::OrdinalIgnoreCase
                 )
             ) {
-                return $process
+                [void]$matching.Add($process)
             }
         } catch {
             continue
         }
     }
-    return $null
+    if ($matching.Count -eq 0) {
+        return $null
+    }
+    # Electron helpers share the product executable. The oldest live process
+    # is the stable application root; choosing an arbitrary helper can make a
+    # normal helper exit look like the Desktop app crashed.
+    return @($matching | Sort-Object StartTime, Id)[0]
 }
 
 function Start-DesktopProcess {
@@ -1108,16 +1116,28 @@ function Invoke-DesktopHealthPreflight {
         throw 'Innervision Desktop could not be launched for its health preflight.'
     }
 
-    $deadline = [datetime]::UtcNow.AddSeconds($StabilitySeconds)
-    do {
+    $stableSince = [datetime]::UtcNow
+    $missingSince = $null
+    $overallDeadline = $stableSince.AddSeconds($StabilitySeconds + 10)
+    while ([datetime]::UtcNow -lt $overallDeadline) {
         if (-not (Test-ProcessAlive -Process $process)) {
-            $process = Find-DesktopProcess -Path $Path -SessionId $SessionId
-        }
-        if (-not (Test-ProcessAlive -Process $process)) {
-            throw (
-                'Innervision Desktop exited during its process-stability ' +
-                'preflight.'
-            )
+            if ($null -eq $missingSince) {
+                $missingSince = [datetime]::UtcNow
+            }
+            $replacement = Find-DesktopProcess -Path $Path -SessionId $SessionId
+            if (Test-ProcessAlive -Process $replacement) {
+                $process = $replacement
+                $stableSince = [datetime]::UtcNow
+                $missingSince = $null
+            } elseif (([datetime]::UtcNow - $missingSince).TotalSeconds -ge 5) {
+                throw (
+                    'Innervision Desktop did not complete its bounded ' +
+                    'launcher-to-app process handoff.'
+                )
+            } else {
+                Start-Sleep -Milliseconds 250
+                continue
+            }
         }
         try {
             if ($process.SessionId -ne $SessionId) {
@@ -1129,17 +1149,17 @@ function Invoke-DesktopHealthPreflight {
                 'session.'
             )
         }
-        if ([datetime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 250
+        if (([datetime]::UtcNow - $stableSince).TotalSeconds -ge $StabilitySeconds) {
+            return [pscustomobject]@{
+                process = $process
+                processId = $process.Id
+                startedByPreflight = $startedByPreflight
+                stabilitySeconds = $StabilitySeconds
+            }
         }
-    } while ([datetime]::UtcNow -lt $deadline)
-
-    return [pscustomobject]@{
-        process = $process
-        processId = $process.Id
-        startedByPreflight = $startedByPreflight
-        stabilitySeconds = $StabilitySeconds
+        Start-Sleep -Milliseconds 250
     }
+    throw 'Innervision Desktop did not remain stable before the preflight deadline.'
 }
 
 function Convert-HexToBytes {
