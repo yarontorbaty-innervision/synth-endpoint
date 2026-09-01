@@ -53,6 +53,7 @@ class ControlConfig:
     bundle_root: Path
     electron_executable: Path
     desktop_executable: Path
+    desktop_recordings_root: Path
     target_environment: str
     public_origin: str
     worker_task_name: str = "Innervision Synth Worker"
@@ -90,6 +91,7 @@ class ControlConfig:
             "bundle_root",
             "electron_executable",
             "desktop_executable",
+            "desktop_recordings_root",
             "target_environment",
             "public_origin",
             "worker_task_name",
@@ -134,6 +136,7 @@ class ControlConfig:
             "bundle_root",
             "electron_executable",
             "desktop_executable",
+            "desktop_recordings_root",
         ):
             value = values.get(key)
             if not isinstance(value, str) or not value.strip():
@@ -192,6 +195,9 @@ class ControlConfig:
         for path in (self.registry_path, self.electron_executable, self.desktop_executable):
             if path.is_symlink() or not path.is_file():
                 raise ControlConfigError("control_required_file_missing")
+        if self.desktop_recordings_root.is_symlink():
+            raise ControlConfigError("control_desktop_recordings_link_forbidden")
+        self.desktop_recordings_root.mkdir(parents=True, exist_ok=True)
         if self.catalog_root.is_symlink() or not self.catalog_root.is_dir():
             raise ControlConfigError("control_catalog_missing")
         if (
@@ -411,6 +417,70 @@ def _scheduled_task_running(task_name: str) -> bool | None:
     return rows[0][2].strip().casefold() == "running"
 
 
+class DesktopRecordingController:
+    """Invoke the Desktop Agent's fixed singleton CLI and verify filesystem truth."""
+
+    def __init__(self, config: ControlConfig):
+        self.config = config
+        self._lock = threading.Lock()
+        self._last_action: str | None = None
+        self._last_message = "Ready"
+
+    def _active_stream_count(self) -> int:
+        active_root = self.config.desktop_recordings_root / "active"
+        if active_root.is_symlink() or not active_root.is_dir():
+            return 0
+        try:
+            entries = list(active_root.iterdir())
+        except OSError:
+            return 0
+        return sum(1 for entry in entries[:100] if entry.is_dir() and not entry.is_symlink())
+
+    def status(self) -> dict[str, object]:
+        count = self._active_stream_count()
+        return {
+            "state": "recording" if count else "stopped",
+            "active_stream_count": count,
+            "last_action": self._last_action,
+            "message": self._last_message,
+        }
+
+    def _wait_for_state(self, *, recording: bool, timeout_seconds: float = 20.0) -> bool:
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if (self._active_stream_count() > 0) is recording:
+                return True
+            time.sleep(0.25)
+        return (self._active_stream_count() > 0) is recording
+
+    def set_recording(self, *, recording: bool) -> dict[str, object]:
+        action = "start" if recording else "stop"
+        with self._lock:
+            if (self._active_stream_count() > 0) is recording:
+                self._last_action = action
+                self._last_message = (
+                    "Recording already active" if recording else "Recording already stopped"
+                )
+                return self.status()
+            result = _run_task(
+                [
+                    str(self.config.desktop_executable),
+                    f"--{action}-recording",
+                ]
+            )
+            if result.returncode != 0:
+                self._last_action = action
+                self._last_message = f"desktop_recording_{action}_command_failed"
+                raise FixtureRunError(self._last_message)
+            if not self._wait_for_state(recording=recording):
+                self._last_action = action
+                self._last_message = f"desktop_recording_{action}_not_observed"
+                raise FixtureRunError(self._last_message)
+            self._last_action = action
+            self._last_message = "Recording started" if recording else "Recording stopped"
+            return self.status()
+
+
 class FixtureCoordinator:
     """Serializes operator requests and coordinates the continuous worker."""
 
@@ -419,6 +489,7 @@ class FixtureCoordinator:
         self.worker_config = config.worker_config()
         self.registry = load_fixture_registry(config.registry_path)
         self.runner = ExactFixtureRunner(self.worker_config, config.registry_path)
+        self.desktop_recording = DesktopRecordingController(config)
         self._regular_run = _regular_catalog_record(
             config.resolved_regular_catalog_root / "manifest.json"
         )
@@ -464,6 +535,15 @@ class FixtureCoordinator:
                 if key in value
             }
         return result
+
+    def recording_status(self) -> dict[str, object]:
+        return self.desktop_recording.status()
+
+    def start_recording(self) -> dict[str, object]:
+        return self.desktop_recording.set_recording(recording=True)
+
+    def stop_recording(self) -> dict[str, object]:
+        return self.desktop_recording.set_recording(recording=False)
 
     def start(self, case_id: str, variant_ids: Sequence[str]) -> dict[str, object]:
         case = self.registry.get(case_id)
@@ -795,6 +875,8 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/status":
             self._json(HTTPStatus.OK, self.server.coordinator.status())
+        elif path == "/api/desktop/recording":
+            self._json(HTTPStatus.OK, self.server.coordinator.recording_status())
         else:
             self._error(HTTPStatus.NOT_FOUND, "not_found")
 
@@ -867,6 +949,20 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
                 self._json(
                     HTTPStatus.ACCEPTED,
                     self.server.coordinator.stop_regular(),
+                )
+            elif path == "/api/desktop/recording/start":
+                if body:
+                    raise FixtureRunError("request_body_must_be_empty")
+                self._json(
+                    HTTPStatus.OK,
+                    self.server.coordinator.start_recording(),
+                )
+            elif path == "/api/desktop/recording/stop":
+                if body:
+                    raise FixtureRunError("request_body_must_be_empty")
+                self._json(
+                    HTTPStatus.OK,
+                    self.server.coordinator.stop_recording(),
                 )
             else:
                 self._error(HTTPStatus.NOT_FOUND, "not_found")

@@ -147,6 +147,10 @@ $resolvedArchive = Resolve-RequiredFile $CaddyArchivePath 'Caddy archive'
 $resolvedPython = Resolve-RequiredFile $PythonExecutable 'Worker Python interpreter'
 $resolvedElectron = Resolve-RequiredFile $ElectronExecutable 'Electron executable'
 $resolvedDesktop = Resolve-RequiredFile $DesktopExecutable 'Desktop Agent executable'
+$desktopAppDataRoot = (Get-Item -LiteralPath $resolvedDesktop).Directory.Parent.Parent.Parent.FullName
+$desktopRecordingsRoot = Join-Path $desktopAppDataRoot (
+    'Roaming\Innervision Desktop\innervision-capture\recordings'
+)
 $resolvedSource = Resolve-RequiredDirectory $sourceRoot 'Analyzer source root'
 $resolvedCatalog = Resolve-RequiredDirectory $catalogRoot 'Verified catalog root'
 $resolvedRegistry = Resolve-RequiredFile $registryPath 'Fixture registry'
@@ -197,6 +201,7 @@ $controlPayload = [ordered]@{
     bundle_root = [System.IO.Path]::GetFullPath($bundleRoot)
     electron_executable = $resolvedElectron
     desktop_executable = $resolvedDesktop
+    desktop_recordings_root = [System.IO.Path]::GetFullPath($desktopRecordingsRoot)
     target_environment = 'stage'
     public_origin = $publicOrigin
     worker_task_name = $WorkerTaskName

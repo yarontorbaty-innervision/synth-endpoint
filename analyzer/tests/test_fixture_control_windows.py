@@ -12,6 +12,7 @@ def test_windows_control_installer_security_contract() -> None:
     assert "Encoding]::ASCII.GetBytes($Plaintext" in source
     assert "StandardInput.BaseStream.Write" in source
     assert "bind_host = '127.0.0.1'" in source
+    assert "desktop_recordings_root =" in source
     assert "[int]$MinDisplayWidth = 1600" in source
     assert "[int]$MinDisplayHeight = 900" in source
     assert "min_display_width = $MinDisplayWidth" in source

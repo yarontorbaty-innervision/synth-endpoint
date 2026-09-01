@@ -13,6 +13,7 @@ from analyzer.fixtures.control import (
     CONTROL_CONFIG_FORMAT,
     ControlConfig,
     ControlConfigError,
+    DesktopRecordingController,
     FixtureControlServer,
     FixtureCoordinator,
     RunState,
@@ -27,6 +28,8 @@ class FakeCoordinator:
     def __init__(self) -> None:
         self.regular_started = 0
         self.regular_stopped = 0
+        self.recording_started = 0
+        self.recording_stopped = 0
 
     def cases(self) -> list[dict[str, object]]:
         return [{"id": "M1", "title": "Exact twins", "supported": True}]
@@ -61,6 +64,32 @@ class FakeCoordinator:
         self.regular_stopped += 1
         return {"phase": "stopping", "mode": "regular"}
 
+    def recording_status(self) -> dict[str, object]:
+        return {
+            "state": "stopped",
+            "active_stream_count": 0,
+            "last_action": None,
+            "message": "Ready",
+        }
+
+    def start_recording(self) -> dict[str, object]:
+        self.recording_started += 1
+        return {
+            "state": "recording",
+            "active_stream_count": 1,
+            "last_action": "start",
+            "message": "Recording started",
+        }
+
+    def stop_recording(self) -> dict[str, object]:
+        self.recording_stopped += 1
+        return {
+            "state": "stopped",
+            "active_stream_count": 0,
+            "last_action": "stop",
+            "message": "Recording stopped",
+        }
+
 
 def _config(tmp_path: Path, *, bind_port: int = 0) -> ControlConfig:
     return ControlConfig(
@@ -70,6 +99,7 @@ def _config(tmp_path: Path, *, bind_port: int = 0) -> ControlConfig:
         bundle_root=tmp_path / "bundles",
         electron_executable=tmp_path / "electron.exe",
         desktop_executable=tmp_path / "desktop.exe",
+        desktop_recordings_root=tmp_path / "desktop-recordings",
         target_environment="stage",
         public_origin="https://fixture.example.test",
         bind_port=bind_port,
@@ -218,6 +248,7 @@ def test_config_loader_rejects_non_loopback_and_unknown_keys(tmp_path: Path) -> 
         "bundle_root": str(tmp_path / "bundles"),
         "electron_executable": str(electron),
         "desktop_executable": str(desktop),
+        "desktop_recordings_root": str(tmp_path / "desktop-recordings"),
         "target_environment": "stage",
         "public_origin": "https://fixture.example.test",
         "bind_host": "0.0.0.0",
@@ -383,6 +414,7 @@ def test_regular_mode_can_use_a_separate_catalog_task_and_stop_marker(
         bundle_root=tmp_path / "bundles",
         electron_executable=electron,
         desktop_executable=desktop,
+        desktop_recordings_root=tmp_path / "desktop-recordings",
         target_environment="stage",
         public_origin="https://fixture.example.test",
         regular_catalog_root=regular_catalog,
@@ -471,8 +503,76 @@ def test_ui_exposes_regular_mode_without_accepting_operator_commands(
         assert b"original Worker 02 rotation" in html
         assert b"/api/regular/start" in html
         assert b"/api/regular/stop" in html
+        assert b"/api/desktop/recording/start" in html
+        assert b"/api/desktop/recording/stop" in html
         assert b"shell_command" not in html
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_recording_endpoints_are_fixed_empty_actions(tmp_path: Path) -> None:
+    coordinator = FakeCoordinator()
+    server = FixtureControlServer(_config(tmp_path), coordinator)  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, payload = _request(server, "GET", "/api/desktop/recording")
+        assert status == 200
+        assert json.loads(payload)["state"] == "stopped"
+
+        status, payload = _request(
+            server,
+            "POST",
+            "/api/desktop/recording/start",
+            body="{}",
+            csrf=True,
+        )
+        assert status == 200
+        assert json.loads(payload)["state"] == "recording"
+        assert coordinator.recording_started == 1
+
+        status, payload = _request(
+            server,
+            "POST",
+            "/api/desktop/recording/stop",
+            body='{"command":"calc.exe"}',
+            csrf=True,
+        )
+        assert status == 400
+        assert coordinator.recording_stopped == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_recording_controller_invokes_only_fixed_desktop_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path)
+    active = False
+    commands: list[list[str]] = []
+
+    def run(command: list[str]) -> SimpleNamespace:
+        nonlocal active
+        commands.append(command)
+        active = command[-1] == "--start-recording"
+        return SimpleNamespace(returncode=0)
+
+    controller = DesktopRecordingController(config)
+    monkeypatch.setattr(
+        controller,
+        "_active_stream_count",
+        lambda: 1 if active else 0,
+    )
+    monkeypatch.setattr(control_module, "_run_task", run)
+
+    assert controller.set_recording(recording=True)["state"] == "recording"
+    assert controller.set_recording(recording=False)["state"] == "stopped"
+    assert commands == [
+        [str(config.desktop_executable), "--start-recording"],
+        [str(config.desktop_executable), "--stop-recording"],
+    ]
