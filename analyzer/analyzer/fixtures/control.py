@@ -33,8 +33,18 @@ CONTROL_CONFIG_FORMAT = "innervision-synth-fixture-control/v1"
 MAX_REQUEST_BYTES = 4096
 MAX_STATE_BYTES = 1024 * 1024
 MAX_CATALOG_SUMMARY_BYTES = 8 * 1024 * 1024
+MAX_DESKTOP_CAPTURE_STATE_BYTES = 16 * 1024
 _SAFE_TASK = re.compile(r"^[A-Za-z0-9 _.-]{1,128}$")
 _SAFE_REVISION = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_DESKTOP_CAPTURE_STATES = {
+    "STOPPED",
+    "STARTING",
+    "PAUSED",
+    "RECORDING",
+    "NEEDS_PERMISSION",
+    "DISCONNECTED",
+    "ERROR",
+}
 _SUPPORTED_PRIMITIVES = {
     CapturePrimitive.SINGLE_APP,
     CapturePrimitive.RECORD_ONLY,
@@ -238,6 +248,13 @@ class ControlConfig:
     def resolved_regular_worker_task_name(self) -> str:
         return self.regular_worker_task_name or self.worker_task_name
 
+    @property
+    def desktop_capture_state_path(self) -> Path:
+        # Desktop Agent stores capture-state.json in Electron's userData
+        # directory. The configured recordings root is
+        # <userData>/innervision-capture/recordings.
+        return self.desktop_recordings_root.parent.parent / "capture-state.json"
+
     def worker_config(self) -> WorkerConfig:
         exact_stop = self.output_root / "FIXTURE_STOP"
         return WorkerConfig(
@@ -418,7 +435,7 @@ def _scheduled_task_running(task_name: str) -> bool | None:
 
 
 class DesktopRecordingController:
-    """Invoke the Desktop Agent's fixed singleton CLI and verify filesystem truth."""
+    """Invoke the Desktop Agent's fixed singleton CLI and verify agent truth."""
 
     def __init__(self, config: ControlConfig):
         self.config = config
@@ -436,27 +453,47 @@ class DesktopRecordingController:
             return 0
         return sum(1 for entry in entries[:100] if entry.is_dir() and not entry.is_symlink())
 
+    def _capture_state(self) -> str | None:
+        state_path = self.config.desktop_capture_state_path
+        if state_path.is_symlink() or not state_path.is_file():
+            return None
+        try:
+            if state_path.stat().st_size > MAX_DESKTOP_CAPTURE_STATE_BYTES:
+                return None
+            payload = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        state = payload.get("lastKnownState")
+        if not isinstance(state, str) or state not in _DESKTOP_CAPTURE_STATES:
+            return None
+        return state
+
     def status(self) -> dict[str, object]:
+        capture_state = self._capture_state()
         count = self._active_stream_count()
         return {
-            "state": "recording" if count else "stopped",
+            "state": capture_state.casefold() if capture_state else "unknown",
             "active_stream_count": count,
             "last_action": self._last_action,
             "message": self._last_message,
         }
 
-    def _wait_for_state(self, *, recording: bool, timeout_seconds: float = 20.0) -> bool:
+    def _wait_for_state(self, *, recording: bool, timeout_seconds: float = 60.0) -> bool:
+        expected = "RECORDING" if recording else "STOPPED"
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
-            if (self._active_stream_count() > 0) is recording:
+            if self._capture_state() == expected:
                 return True
             time.sleep(0.25)
-        return (self._active_stream_count() > 0) is recording
+        return self._capture_state() == expected
 
     def set_recording(self, *, recording: bool) -> dict[str, object]:
         action = "start" if recording else "stop"
+        expected = "RECORDING" if recording else "STOPPED"
         with self._lock:
-            if (self._active_stream_count() > 0) is recording:
+            if self._capture_state() == expected:
                 self._last_action = action
                 self._last_message = (
                     "Recording already active" if recording else "Recording already stopped"

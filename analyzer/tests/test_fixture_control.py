@@ -99,7 +99,9 @@ def _config(tmp_path: Path, *, bind_port: int = 0) -> ControlConfig:
         bundle_root=tmp_path / "bundles",
         electron_executable=tmp_path / "electron.exe",
         desktop_executable=tmp_path / "desktop.exe",
-        desktop_recordings_root=tmp_path / "desktop-recordings",
+        desktop_recordings_root=(
+            tmp_path / "user-data" / "innervision-capture" / "recordings"
+        ),
         target_environment="stage",
         public_origin="https://fixture.example.test",
         bind_port=bind_port,
@@ -553,26 +555,55 @@ def test_recording_controller_invokes_only_fixed_desktop_flags(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _config(tmp_path)
-    active = False
+    config.desktop_recordings_root.mkdir(parents=True)
+    active_stream = config.desktop_recordings_root / "active" / "stream-existing"
+    active_stream.mkdir(parents=True)
+    capture_state_path = config.desktop_capture_state_path
+    capture_state_path.write_text(
+        json.dumps({"schemaVersion": 2, "lastKnownState": "STOPPED"}),
+        encoding="utf-8",
+    )
     commands: list[list[str]] = []
 
     def run(command: list[str]) -> SimpleNamespace:
-        nonlocal active
         commands.append(command)
-        active = command[-1] == "--start-recording"
+        capture_state_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "lastKnownState": (
+                        "RECORDING" if command[-1] == "--start-recording" else "STOPPED"
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
         return SimpleNamespace(returncode=0)
 
     controller = DesktopRecordingController(config)
-    monkeypatch.setattr(
-        controller,
-        "_active_stream_count",
-        lambda: 1 if active else 0,
-    )
     monkeypatch.setattr(control_module, "_run_task", run)
 
+    assert controller.status()["state"] == "stopped"
+    assert controller.status()["active_stream_count"] == 1
     assert controller.set_recording(recording=True)["state"] == "recording"
     assert controller.set_recording(recording=False)["state"] == "stopped"
     assert commands == [
         [str(config.desktop_executable), "--start-recording"],
         [str(config.desktop_executable), "--stop-recording"],
     ]
+
+
+def test_recording_controller_fails_closed_for_invalid_capture_state(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    config.desktop_recordings_root.mkdir(parents=True)
+    config.desktop_capture_state_path.write_text(
+        json.dumps({"lastKnownState": "../../RECORDING"}),
+        encoding="utf-8",
+    )
+
+    status = DesktopRecordingController(config).status()
+
+    assert status["state"] == "unknown"
+    assert status["active_stream_count"] == 0
