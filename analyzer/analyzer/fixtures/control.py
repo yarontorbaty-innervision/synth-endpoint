@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import hmac
 import json
 import os
@@ -23,10 +24,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from analyzer.preflight import PreflightConfig
-from analyzer.worker import FileInstanceLock, WorkerConfig, WorkerError
+from analyzer.worker import CatalogEntry, FileInstanceLock, WorkerConfig, WorkerError
 
 from .control_ui import CONTROL_UI
-from .runner import ExactFixtureRunner, FixtureRunError
+from .runner import ExactFixtureRunner, FixtureRunError, FixtureRunPlan
 from .schema import CapturePrimitive, FixtureCase, load_fixture_registry
 
 CONTROL_CONFIG_FORMAT = "innervision-synth-fixture-control/v1"
@@ -34,8 +35,15 @@ MAX_REQUEST_BYTES = 4096
 MAX_STATE_BYTES = 1024 * 1024
 MAX_CATALOG_SUMMARY_BYTES = 8 * 1024 * 1024
 MAX_DESKTOP_CAPTURE_STATE_BYTES = 16 * 1024
+MAX_RUN_RECORD_BYTES = 64 * 1024
+MAX_RUN_SOURCE_BYTES = 16 * 1024 * 1024
+MAX_WORKFLOW_SOURCE_BYTES = 4 * 1024 * 1024
+RUN_RECORD_FORMAT = "innervision-synth-control-run/v1"
+RUN_SOURCE_FORMAT = "innervision-synth-run-source/v1"
 _SAFE_TASK = re.compile(r"^[A-Za-z0-9 _.-]{1,128}$")
 _SAFE_REVISION = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_SAFE_REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
+_SAFE_STREAM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _DESKTOP_CAPTURE_STATES = {
     "STOPPED",
     "STARTING",
@@ -309,6 +317,9 @@ class RunState:
     stop_requested: bool = False
     bundle_path: str | None = None
     bundle_sha256: str | None = None
+    stream_id: str | None = None
+    source_url: str | None = None
+    source_sha256: str | None = None
     successful_executions: int = 0
     total_executions: int = 0
 
@@ -318,6 +329,134 @@ class RunState:
 
 def _timestamp() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _json_payload(value: object) -> bytes:
+    return (
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def _safe_run_root(bundle_root: Path, request_id: str, *, create: bool) -> Path:
+    if not _SAFE_REQUEST_ID.fullmatch(request_id):
+        raise FixtureRunError("fixture_request_id_invalid")
+    records_root = Path(bundle_root) / "control-runs"
+    if records_root.is_symlink():
+        raise FixtureRunError("fixture_run_records_link_forbidden")
+    if create:
+        records_root.mkdir(parents=True, exist_ok=True)
+    if not records_root.is_dir():
+        raise FixtureRunError("fixture_run_records_missing")
+    run_root = records_root / request_id
+    if run_root.is_symlink():
+        raise FixtureRunError("fixture_run_record_link_forbidden")
+    if create:
+        run_root.mkdir(exist_ok=True)
+    if not run_root.is_dir():
+        raise FixtureRunError("fixture_run_record_missing")
+    return run_root
+
+
+def _atomic_write(path: Path, payload: bytes, *, maximum_bytes: int) -> None:
+    if not payload or len(payload) > maximum_bytes:
+        raise FixtureRunError("fixture_run_artifact_size_invalid")
+    if path.is_symlink():
+        raise FixtureRunError("fixture_run_artifact_link_forbidden")
+    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        with temporary.open("xb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _run_source_payload(
+    *,
+    request_id: str,
+    plan: FixtureRunPlan,
+    entries: Sequence[CatalogEntry],
+    code_revision: str,
+) -> bytes:
+    """Serialize the exact verified workflow JSON that will drive a run."""
+
+    by_id = {entry.id: entry for entry in entries}
+    sources: list[dict[str, object]] = []
+    seen: set[str] = set()
+    total_source_bytes = 0
+    for item in plan.items:
+        if item.catalog_entry_id.startswith("record_only_"):
+            continue
+        if item.catalog_entry_id in seen:
+            continue
+        entry = by_id.get(item.catalog_entry_id)
+        if entry is None:
+            raise FixtureRunError("fixture_catalog_entry_missing")
+        path = entry.workflow_path
+        if path.is_symlink() or not path.is_file():
+            raise FixtureRunError("fixture_workflow_source_invalid")
+        size = path.stat().st_size
+        if size < 2 or size > MAX_WORKFLOW_SOURCE_BYTES:
+            raise FixtureRunError("fixture_workflow_source_size_invalid")
+        total_source_bytes += size
+        if total_source_bytes > MAX_RUN_SOURCE_BYTES:
+            raise FixtureRunError("fixture_run_source_too_large")
+        raw = path.read_bytes()
+        if _sha256_bytes(raw) != entry.workflow_sha256:
+            raise FixtureRunError("fixture_workflow_source_hash_mismatch")
+        try:
+            workflow = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            raise FixtureRunError("fixture_workflow_source_json_invalid") from None
+        if not isinstance(workflow, dict):
+            raise FixtureRunError("fixture_workflow_source_json_invalid")
+        sources.append(
+            {
+                "catalog_entry_id": entry.id,
+                "name": entry.name,
+                "workflow_sha256": entry.workflow_sha256,
+                "workflow": workflow,
+            }
+        )
+        seen.add(entry.id)
+
+    payload = _json_payload(
+        {
+            "format": RUN_SOURCE_FORMAT,
+            "request_id": request_id,
+            "case_id": plan.case.id,
+            "created_at": _timestamp(),
+            "code_revision": code_revision,
+            "source_revision": plan.case.source.revision,
+            "case_definition": plan.case.model_dump(mode="json"),
+            "execution_plan": [
+                {
+                    "variant_id": item.variant_id,
+                    "repetition": item.repetition,
+                    "segment_id": item.segment_id,
+                    "catalog_entry_id": item.catalog_entry_id,
+                }
+                for item in plan.items
+            ],
+            "software_sources": sources,
+        }
+    )
+    if len(payload) > MAX_RUN_SOURCE_BYTES:
+        raise FixtureRunError("fixture_run_source_too_large")
+    return payload
 
 
 def _last_state_record(state_path: Path) -> dict[str, object] | None:
@@ -458,15 +597,30 @@ class DesktopRecordingController:
         self._last_action: str | None = None
         self._last_message = "Ready"
 
-    def _active_stream_count(self) -> int:
+    def _active_stream_entries(self) -> tuple[Path, ...]:
         active_root = self.config.desktop_recordings_root / "active"
         if active_root.is_symlink() or not active_root.is_dir():
-            return 0
+            return ()
         try:
-            entries = list(active_root.iterdir())
+            entries = tuple(active_root.iterdir())
         except OSError:
-            return 0
-        return sum(1 for entry in entries[:100] if entry.is_dir() and not entry.is_symlink())
+            return ()
+        return tuple(
+            entry
+            for entry in entries[:100]
+            if entry.is_dir() and not entry.is_symlink()
+        )
+
+    def _active_stream_count(self) -> int:
+        return len(self._active_stream_entries())
+
+    def active_stream_ids(self) -> tuple[str, ...]:
+        identifiers: list[str] = []
+        for entry in self._active_stream_entries():
+            if not _SAFE_STREAM_ID.fullmatch(entry.name):
+                raise FixtureRunError("desktop_recording_stream_id_invalid")
+            identifiers.append(entry.name)
+        return tuple(sorted(identifiers))
 
     def _capture_truth(self) -> tuple[str | None, str | None]:
         state_path = self.config.desktop_capture_state_path
@@ -519,6 +673,22 @@ class DesktopRecordingController:
                 return True
             time.sleep(0.25)
         return self._matches_requested_state(recording=recording)
+
+    def wait_for_single_stream_id(self, *, timeout_seconds: float = 60.0) -> str:
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            identifiers = self.active_stream_ids()
+            if len(identifiers) == 1:
+                return identifiers[0]
+            if len(identifiers) > 1:
+                raise FixtureRunError("desktop_recording_stream_ambiguous")
+            time.sleep(0.25)
+        identifiers = self.active_stream_ids()
+        if len(identifiers) == 1:
+            return identifiers[0]
+        if len(identifiers) > 1:
+            raise FixtureRunError("desktop_recording_stream_ambiguous")
+        raise FixtureRunError("desktop_recording_stream_not_observed")
 
     def set_recording(self, *, recording: bool) -> dict[str, object]:
         action = "start" if recording else "stop"
@@ -615,10 +785,152 @@ class FixtureCoordinator:
         return self.desktop_recording.status()
 
     def start_recording(self) -> dict[str, object]:
+        self._ensure_manual_recording_allowed()
         return self.desktop_recording.set_recording(recording=True)
 
     def stop_recording(self) -> dict[str, object]:
+        self._ensure_manual_recording_allowed()
         return self.desktop_recording.set_recording(recording=False)
+
+    def _ensure_manual_recording_allowed(self) -> None:
+        with self._lock:
+            fixture_active = (
+                self._state.mode == "fixture"
+                and self._thread is not None
+                and self._thread.is_alive()
+            )
+        if fixture_active:
+            raise FixtureRunError("fixture_recording_managed_automatically")
+
+    def _persist_run_state(self, state: Mapping[str, object]) -> None:
+        if state.get("mode") != "fixture":
+            return
+        request_id = state.get("request_id")
+        if not isinstance(request_id, str):
+            return
+        run_root = _safe_run_root(self.config.bundle_root, request_id, create=True)
+        payload = _json_payload({"format": RUN_RECORD_FORMAT, **state})
+        _atomic_write(
+            run_root / "run.json",
+            payload,
+            maximum_bytes=MAX_RUN_RECORD_BYTES,
+        )
+
+    def _publish_source_truth(
+        self,
+        request_id: str,
+        plan: FixtureRunPlan,
+        entries: Sequence[CatalogEntry],
+    ) -> None:
+        payload = _run_source_payload(
+            request_id=request_id,
+            plan=plan,
+            entries=entries,
+            code_revision=self.config.code_revision,
+        )
+        run_root = _safe_run_root(self.config.bundle_root, request_id, create=True)
+        _atomic_write(
+            run_root / "source.json",
+            payload,
+            maximum_bytes=MAX_RUN_SOURCE_BYTES,
+        )
+        self._set_state(
+            source_url=f"/api/runs/{request_id}/source",
+            source_sha256=_sha256_bytes(payload),
+        )
+
+    def run_source(self, request_id: str) -> bytes:
+        run_root = _safe_run_root(self.config.bundle_root, request_id, create=False)
+        path = run_root / "source.json"
+        if path.is_symlink() or not path.is_file():
+            raise FixtureRunError("fixture_run_source_missing")
+        size = path.stat().st_size
+        if size < 2 or size > MAX_RUN_SOURCE_BYTES:
+            raise FixtureRunError("fixture_run_source_size_invalid")
+        payload = path.read_bytes()
+        try:
+            value = json.loads(payload.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            raise FixtureRunError("fixture_run_source_json_invalid") from None
+        if (
+            not isinstance(value, dict)
+            or value.get("format") != RUN_SOURCE_FORMAT
+            or value.get("request_id") != request_id
+        ):
+            raise FixtureRunError("fixture_run_source_json_invalid")
+        record_path = run_root / "run.json"
+        if record_path.is_symlink() or not record_path.is_file():
+            raise FixtureRunError("fixture_run_record_missing")
+        try:
+            if not 2 <= record_path.stat().st_size <= MAX_RUN_RECORD_BYTES:
+                raise FixtureRunError("fixture_run_record_size_invalid")
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise FixtureRunError("fixture_run_record_json_invalid") from None
+        if (
+            not isinstance(record, dict)
+            or record.get("format") != RUN_RECORD_FORMAT
+            or record.get("request_id") != request_id
+            or record.get("source_sha256") != _sha256_bytes(payload)
+        ):
+            raise FixtureRunError("fixture_run_source_hash_mismatch")
+        return payload
+
+    def recent_runs(self) -> list[dict[str, object]]:
+        records_root = self.config.bundle_root / "control-runs"
+        if records_root.is_symlink() or not records_root.is_dir():
+            return []
+        records: list[dict[str, object]] = []
+        try:
+            candidates = tuple(records_root.iterdir())
+        except OSError:
+            return []
+        for run_root in candidates[:1000]:
+            if (
+                run_root.is_symlink()
+                or not run_root.is_dir()
+                or not _SAFE_REQUEST_ID.fullmatch(run_root.name)
+            ):
+                continue
+            record_path = run_root / "run.json"
+            if record_path.is_symlink() or not record_path.is_file():
+                continue
+            try:
+                if not 2 <= record_path.stat().st_size <= MAX_RUN_RECORD_BYTES:
+                    continue
+                value = json.loads(record_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if (
+                not isinstance(value, dict)
+                or value.get("format") != RUN_RECORD_FORMAT
+                or value.get("request_id") != run_root.name
+                or value.get("mode") != "fixture"
+            ):
+                continue
+            record = {
+                key: value.get(key)
+                for key in (
+                    "request_id",
+                    "case_id",
+                    "phase",
+                    "message",
+                    "started_at",
+                    "ended_at",
+                    "stream_id",
+                    "source_url",
+                    "source_sha256",
+                    "bundle_sha256",
+                    "successful_executions",
+                    "total_executions",
+                )
+            }
+            if record["source_url"] != f"/api/runs/{run_root.name}/source":
+                record["source_url"] = None
+                record["source_sha256"] = None
+            records.append(record)
+        records.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+        return records[:20]
 
     def start(self, case_id: str, variant_ids: Sequence[str]) -> dict[str, object]:
         case = self.registry.get(case_id)
@@ -643,9 +955,10 @@ class FixtureCoordinator:
                 started_at=_timestamp(),
                 total_executions=execution_count,
             )
+            self._persist_run_state(self._state.public())
             self._thread = threading.Thread(
                 target=self._execute,
-                args=(case_id, tuple(variant_ids)),
+                args=(request_id, case_id, tuple(variant_ids)),
                 name=f"fixture-{case_id}-{request_id[:8]}",
                 daemon=True,
             )
@@ -717,6 +1030,8 @@ class FixtureCoordinator:
         with self._lock:
             for key, value in updates.items():
                 setattr(self._state, key, value)
+            snapshot = self._state.public()
+        self._persist_run_state(snapshot)
 
     def _pause_continuous_worker(self) -> None:
         continuous_stop = self.config.resolved_regular_stop_marker
@@ -811,27 +1126,56 @@ class FixtureCoordinator:
                 ended_at=_timestamp(),
             )
 
-    def _execute(self, case_id: str, variant_ids: Sequence[str]) -> None:
+    def _execute(
+        self,
+        request_id: str,
+        case_id: str,
+        variant_ids: Sequence[str],
+    ) -> None:
+        restore_recording = False
+        recording_transition_started = False
+        execution_completed = False
+        cleanup_errors: list[str] = []
         try:
             self.worker_config.resolved_stop_marker.unlink(missing_ok=True)
             self._pause_continuous_worker()
-            self._set_state(phase="running", message="Executing exact fixture plan")
+            recording_status = self.desktop_recording.status()
+            prior_intent = recording_status.get("intent")
+            if prior_intent == "paused":
+                raise FixtureRunError("desktop_recording_paused_unsupported")
+            restore_recording = prior_intent == "recording"
+            self._set_state(
+                phase="running",
+                message="Starting a dedicated Desktop Agent stream",
+            )
+            recording_transition_started = True
+            self.desktop_recording.set_recording(recording=False)
+            self.desktop_recording.set_recording(recording=True)
+            stream_id = self.desktop_recording.wait_for_single_stream_id()
+            self._set_state(
+                stream_id=stream_id,
+                message="Executing exact fixture plan",
+            )
             result = self.runner.run_and_bundle(
                 case_id,
                 bundle_root=self.config.bundle_root,
                 code_revision=self.config.code_revision,
                 agent_version=self.config.agent_version,
                 variant_ids=variant_ids or None,
+                on_prepared=lambda plan, entries: self._publish_source_truth(
+                    request_id,
+                    plan,
+                    entries,
+                ),
             )
             successes = sum(1 for outcome in result.outcomes if outcome.successful)
             self._set_state(
-                phase="completed",
-                message="Fixture bundle published",
-                ended_at=_timestamp(),
+                message="Finalizing the dedicated recording",
                 bundle_path=str(result.bundle.path),
                 bundle_sha256=result.bundle.sha256,
                 successful_executions=successes,
             )
+            execution_completed = True
         except WorkerError as error:
             reason = _worker_error_reason(
                 error,
@@ -857,10 +1201,37 @@ class FixtureCoordinator:
             )
         finally:
             self.worker_config.resolved_stop_marker.unlink(missing_ok=True)
+            if recording_transition_started:
+                try:
+                    self.desktop_recording.set_recording(recording=False)
+                except (FixtureRunError, OSError) as error:
+                    cleanup_errors.append(str(getattr(error, "reason", error))[:128])
+            if restore_recording and not cleanup_errors:
+                try:
+                    self.desktop_recording.set_recording(recording=True)
+                    self.desktop_recording.wait_for_single_stream_id()
+                except (FixtureRunError, OSError) as error:
+                    cleanup_errors.append(
+                        f"recording_restore_failed:{getattr(error, 'reason', error)}"[:128]
+                    )
             try:
                 self._resume_continuous_worker()
-            except (FixtureRunError, OSError):
-                self._set_state(message=f"{self.status()['message']}; worker resume failed")
+            except (FixtureRunError, OSError) as error:
+                cleanup_errors.append(str(getattr(error, "reason", error))[:128])
+
+        current_message = str(self.status().get("message") or "fixture_run_failed")
+        if cleanup_errors:
+            self._set_state(
+                phase="failed",
+                message=f"{current_message}; {'; '.join(cleanup_errors)}"[:256],
+                ended_at=_timestamp(),
+            )
+        elif execution_completed:
+            self._set_state(
+                phase="completed",
+                message="Fixture bundle and Desktop Agent stream published",
+                ended_at=_timestamp(),
+            )
 
 
 class FixtureControlServer(ThreadingHTTPServer):
@@ -901,6 +1272,9 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
 
     def _json(self, status: HTTPStatus, value: Mapping[str, object]) -> None:
         payload = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self._raw_json(status, payload)
+
+    def _raw_json(self, status: HTTPStatus, payload: bytes) -> None:
         self._headers(status, "application/json; charset=utf-8", len(payload))
         self.wfile.write(payload)
 
@@ -952,10 +1326,24 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/status":
             self._json(HTTPStatus.OK, self.server.coordinator.status())
+        elif path == "/api/runs":
+            self._json(
+                HTTPStatus.OK,
+                {"runs": self.server.coordinator.recent_runs()},
+            )
         elif path == "/api/desktop/recording":
             self._json(HTTPStatus.OK, self.server.coordinator.recording_status())
         else:
-            self._error(HTTPStatus.NOT_FOUND, "not_found")
+            match = re.fullmatch(r"/api/runs/([0-9a-f]{32})/source", path or "")
+            if match is None:
+                self._error(HTTPStatus.NOT_FOUND, "not_found")
+                return
+            try:
+                payload = self.server.coordinator.run_source(match.group(1))
+            except (FixtureRunError, OSError):
+                self._error(HTTPStatus.NOT_FOUND, "run_source_not_found")
+                return
+            self._raw_json(HTTPStatus.OK, payload)
 
     def _body(self) -> dict[str, object] | None:
         if self.headers.get_content_type() != "application/json":
@@ -1055,6 +1443,7 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
                 in {
                     "fixture_run_already_active",
                     "fixture_run_not_active",
+                    "fixture_recording_managed_automatically",
                 }
                 else HTTPStatus.BAD_REQUEST
             )

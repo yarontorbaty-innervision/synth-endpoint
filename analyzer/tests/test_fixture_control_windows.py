@@ -38,6 +38,12 @@ def test_windows_control_installer_security_contract() -> None:
     assert "Get-FileHash -LiteralPath $overlay -Algorithm SHA256" in deploy
     assert "Get-FileHash -LiteralPath $caddy -Algorithm SHA512" in deploy
     assert "Parser]::ParseFile" in deploy
+    hot_deploy = (
+        SCRIPTS / "windows-deploy-fixture-recording-control.ps1"
+    ).read_text(encoding="utf-8")
+    assert "[string]$RunnerSha256" in hot_deploy
+    assert 'Join-Path $SourceRoot "runner.py"' in hot_deploy
+    assert 'throw "Staged runner.py SHA256 mismatch"' in hot_deploy
 
 
 def test_windows_installer_does_not_accept_password_or_command_parameters() -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import threading
@@ -22,7 +23,11 @@ from analyzer.fixtures.control import (
     _regular_catalog_record,
     _worker_error_reason,
 )
-from analyzer.worker import WorkerError
+from analyzer.fixtures.runner import build_fixture_run_plan
+from analyzer.fixtures.schema import load_fixture_registry
+from analyzer.worker import CatalogEntry, WorkerError
+
+FIXTURE_PATH = Path(__file__).parents[1] / "analyzer" / "fixtures" / "matrix.yaml"
 
 
 class FakeCoordinator:
@@ -46,6 +51,20 @@ class FakeCoordinator:
 
     def status(self) -> dict[str, object]:
         return {"phase": "idle", "message": "Ready"}
+
+    def recent_runs(self) -> list[dict[str, object]]:
+        return []
+
+    def run_source(self, request_id: str) -> bytes:
+        if request_id != "a" * 32:
+            raise control_module.FixtureRunError("fixture_run_source_missing")
+        return json.dumps(
+            {
+                "format": control_module.RUN_SOURCE_FORMAT,
+                "request_id": request_id,
+                "software_sources": [],
+            }
+        ).encode("utf-8")
 
     def start(self, case_id: str, variant_ids: list[str]) -> dict[str, object]:
         return {"phase": "queued", "case_id": case_id, "variant_ids": variant_ids}
@@ -203,6 +222,29 @@ def test_rejected_post_closes_connection_without_leaving_body_bytes(
         assert json.loads(recovered.read())["state"] == "stopped"
     finally:
         connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_run_source_endpoint_is_fixed_and_does_not_accept_paths(tmp_path: Path) -> None:
+    server = FixtureControlServer(_config(tmp_path), FakeCoordinator())  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, payload = _request(server, "GET", f"/api/runs/{'a' * 32}/source")
+        assert status == 200
+        assert json.loads(payload)["request_id"] == "a" * 32
+
+        status, payload = _request(server, "GET", "/api/runs")
+        assert status == 200
+        assert json.loads(payload) == {"runs": []}
+
+        status, _ = _request(server, "GET", "/api/runs/../../etc/passwd/source")
+        assert status == 404
+        status, _ = _request(server, "GET", f"/api/runs/{'z' * 32}/source")
+        assert status == 404
+    finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
@@ -575,6 +617,9 @@ def test_ui_exposes_regular_mode_without_accepting_operator_commands(
         assert b"/api/regular/stop" in html
         assert b"/api/desktop/recording/start" in html
         assert b"/api/desktop/recording/stop" in html
+        assert b"Recent matrix runs" in html
+        assert b"View exact Synth source JSON" in html
+        assert b"Desktop stream" in html
         assert b"shell_command" not in html
     finally:
         server.shutdown()
@@ -810,3 +855,221 @@ def test_recording_controller_fails_closed_for_invalid_capture_state(
 
     assert status["state"] == "unknown"
     assert status["active_stream_count"] == 0
+
+
+def test_recording_controller_returns_the_agent_stream_directory_id(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    stream = config.desktop_recordings_root / "active" / "01K4EVALSTREAM517"
+    stream.mkdir(parents=True)
+    controller = DesktopRecordingController(config)
+
+    assert controller.active_stream_ids() == ("01K4EVALSTREAM517",)
+    assert controller.wait_for_single_stream_id(timeout_seconds=0.01) == (
+        "01K4EVALSTREAM517"
+    )
+
+    stream.rename(stream.parent / "..invalid")
+    with pytest.raises(control_module.FixtureRunError, match="stream_id_invalid"):
+        controller.wait_for_single_stream_id(timeout_seconds=0.01)
+
+
+def test_run_source_contains_exact_verified_workflow_json(tmp_path: Path) -> None:
+    workflow = {
+        "name": "Exact source",
+        "actions": [{"id": "action_001", "type": "click"}],
+    }
+    workflow_path = tmp_path / "workflow.json"
+    raw = (json.dumps(workflow, sort_keys=True) + "\n").encode("utf-8")
+    workflow_path.write_bytes(raw)
+    entry = CatalogEntry(
+        id="entry-0",
+        index=0,
+        name="Entry 0",
+        workflow_path=workflow_path,
+        app_path=tmp_path / "app",
+        workflow_sha256=hashlib.sha256(raw).hexdigest(),
+        app_sha256="1" * 64,
+        expected_duration_seconds=1.0,
+        weight=1.0,
+        target_environments=("stage",),
+        logical_action_ids=("action_001",),
+        logical_action_count=1,
+        workflow_iterations=1,
+    )
+    plan = build_fixture_run_plan(
+        load_fixture_registry(FIXTURE_PATH),
+        (entry,),
+        "M1",
+        variant_ids=("twin-a",),
+    )
+
+    payload = control_module._run_source_payload(
+        request_id="a" * 32,
+        plan=plan,
+        entries=(entry,),
+        code_revision="revision-1",
+    )
+    value = json.loads(payload)
+
+    assert value["format"] == control_module.RUN_SOURCE_FORMAT
+    assert value["request_id"] == "a" * 32
+    assert value["software_sources"] == [
+        {
+            "catalog_entry_id": "entry-0",
+            "name": "Entry 0",
+            "workflow_sha256": entry.workflow_sha256,
+            "workflow": workflow,
+        }
+    ]
+    assert len(value["execution_plan"]) == 2
+
+
+def test_published_run_source_is_hash_verified_on_read(tmp_path: Path) -> None:
+    request_id = "a" * 32
+    source = json.dumps(
+        {
+            "format": control_module.RUN_SOURCE_FORMAT,
+            "request_id": request_id,
+            "software_sources": [],
+        }
+    ).encode("utf-8")
+    coordinator = object.__new__(FixtureCoordinator)
+    coordinator.config = SimpleNamespace(bundle_root=tmp_path / "bundles")
+    coordinator._state = RunState(
+        mode="fixture",
+        request_id=request_id,
+        source_url=f"/api/runs/{request_id}/source",
+        source_sha256=hashlib.sha256(source).hexdigest(),
+    )
+    run_root = coordinator.config.bundle_root / "control-runs" / request_id
+    run_root.mkdir(parents=True)
+    (run_root / "source.json").write_bytes(source)
+    coordinator._persist_run_state(coordinator._state.public())
+
+    assert coordinator.run_source(request_id) == source
+
+    (run_root / "source.json").write_bytes(source + b" ")
+    with pytest.raises(control_module.FixtureRunError, match="source_hash_mismatch"):
+        coordinator.run_source(request_id)
+
+
+class _FakeDesktopRecording:
+    def __init__(self, *, prior_intent: str) -> None:
+        self.prior_intent = prior_intent
+        self.actions: list[bool] = []
+        self.start_count = 0
+        self.current_stream: str | None = "stream-before" if prior_intent == "recording" else None
+
+    def status(self) -> dict[str, object]:
+        return {"intent": self.prior_intent}
+
+    def set_recording(self, *, recording: bool) -> dict[str, object]:
+        self.actions.append(recording)
+        if recording:
+            self.start_count += 1
+            self.current_stream = (
+                "stream-eval" if self.start_count == 1 else "stream-restored"
+            )
+        else:
+            self.current_stream = None
+        return {"state": "recording" if recording else "stopped"}
+
+    def wait_for_single_stream_id(self) -> str:
+        assert self.current_stream is not None
+        return self.current_stream
+
+
+class _FakeFixtureRunner:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.prepared = 0
+
+    def run_and_bundle(self, _case_id: str, **kwargs: object) -> SimpleNamespace:
+        callback = kwargs["on_prepared"]
+        assert callable(callback)
+        callback(SimpleNamespace(), ())
+        self.prepared += 1
+        if self.fail:
+            raise control_module.FixtureRunError("fixture_execution_failed")
+        return SimpleNamespace(
+            outcomes=(SimpleNamespace(successful=True),),
+            bundle=SimpleNamespace(path=Path("bundle"), sha256="b" * 64),
+        )
+
+
+def _coordinator_for_execute(
+    tmp_path: Path,
+    *,
+    prior_intent: str,
+    fail: bool = False,
+) -> tuple[FixtureCoordinator, _FakeDesktopRecording, list[str]]:
+    coordinator = object.__new__(FixtureCoordinator)
+    coordinator.config = SimpleNamespace(
+        bundle_root=tmp_path / "bundles",
+        output_root=tmp_path / "output",
+        code_revision="revision-1",
+        agent_version="agent-1",
+    )
+    coordinator.worker_config = SimpleNamespace(
+        resolved_stop_marker=tmp_path / "FIXTURE_STOP",
+    )
+    coordinator.desktop_recording = _FakeDesktopRecording(prior_intent=prior_intent)
+    coordinator.runner = _FakeFixtureRunner(fail=fail)
+    coordinator._lock = threading.Lock()
+    coordinator._thread = None
+    coordinator._state = RunState(
+        phase="queued",
+        mode="fixture",
+        request_id="a" * 32,
+        case_id="M1",
+        started_at="2026-09-01T00:00:00+00:00",
+        total_executions=1,
+    )
+    resumed: list[str] = []
+    coordinator._pause_continuous_worker = lambda: None  # type: ignore[method-assign]
+    coordinator._resume_continuous_worker = lambda: resumed.append("resumed")  # type: ignore[method-assign]
+    coordinator._publish_source_truth = (  # type: ignore[method-assign]
+        lambda request_id, _plan, _entries: coordinator._set_state(
+            source_url=f"/api/runs/{request_id}/source",
+            source_sha256="c" * 64,
+        )
+    )
+    return coordinator, coordinator.desktop_recording, resumed
+
+
+def test_fixture_run_uses_dedicated_stream_and_restores_prior_recording(
+    tmp_path: Path,
+) -> None:
+    coordinator, desktop, resumed = _coordinator_for_execute(
+        tmp_path,
+        prior_intent="recording",
+    )
+
+    coordinator._execute("a" * 32, "M1", ())
+
+    status = coordinator.status()
+    assert desktop.actions == [False, True, False, True]
+    assert status["phase"] == "completed"
+    assert status["stream_id"] == "stream-eval"
+    assert status["source_url"] == f"/api/runs/{'a' * 32}/source"
+    assert resumed == ["resumed"]
+    assert coordinator.recent_runs()[0]["stream_id"] == "stream-eval"
+
+
+def test_fixture_failure_still_stops_stream_and_resumes_worker(tmp_path: Path) -> None:
+    coordinator, desktop, resumed = _coordinator_for_execute(
+        tmp_path,
+        prior_intent="stopped",
+        fail=True,
+    )
+
+    coordinator._execute("a" * 32, "M1", ())
+
+    status = coordinator.status()
+    assert desktop.actions == [False, True, False]
+    assert status["phase"] == "failed"
+    assert status["message"] == "fixture_execution_failed"
+    assert status["stream_id"] == "stream-eval"
+    assert resumed == ["resumed"]

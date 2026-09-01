@@ -18,6 +18,10 @@ param(
 
     [Parameter(Mandatory = $true)]
     [ValidatePattern("^[0-9a-f]{64}$")]
+    [string]$RunnerSha256,
+
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern("^[0-9a-f]{64}$")]
     [string]$DesktopSha256,
 
     [Parameter(Mandatory = $true)]
@@ -52,6 +56,7 @@ try {
     Copy-Item -LiteralPath $ConfigPath -Destination (Join-Path $backupRoot "control.json") -Force
     Copy-Item -LiteralPath (Join-Path $SourceRoot "control.py") -Destination (Join-Path $backupRoot "control.py") -Force
     Copy-Item -LiteralPath (Join-Path $SourceRoot "control_ui.py") -Destination (Join-Path $backupRoot "control_ui.py") -Force
+    Copy-Item -LiteralPath (Join-Path $SourceRoot "runner.py") -Destination (Join-Path $backupRoot "runner.py") -Force
     Export-ScheduledTask -TaskName $ControlTaskName |
         Set-Content -LiteralPath (Join-Path $backupRoot "fixture-control.xml") -Encoding UTF8
 
@@ -63,22 +68,29 @@ try {
     }
     $controlUri = "https://api.github.com/repos/InnervisionHQ/synth-endpoint/contents/analyzer/analyzer/fixtures/control.py?ref=$Revision"
     $controlUiUri = "https://api.github.com/repos/InnervisionHQ/synth-endpoint/contents/analyzer/analyzer/fixtures/control_ui.py?ref=$Revision"
+    $runnerUri = "https://api.github.com/repos/InnervisionHQ/synth-endpoint/contents/analyzer/analyzer/fixtures/runner.py?ref=$Revision"
     $desktopControlUri = "https://api.github.com/repos/InnervisionHQ/synth-endpoint/contents/scripts/windows-desktop-recording-control.ps1?ref=$Revision"
     $stagedControl = Join-Path $deployRoot "control.py"
     $stagedControlUi = Join-Path $deployRoot "control_ui.py"
+    $stagedRunner = Join-Path $deployRoot "runner.py"
     $stagedDesktopControl = Join-Path $deployRoot "windows-desktop-recording-control.ps1"
     Invoke-WebRequest -Uri $controlUri -Headers $headers -OutFile $stagedControl -UseBasicParsing
     Invoke-WebRequest -Uri $controlUiUri -Headers $headers -OutFile $stagedControlUi -UseBasicParsing
+    Invoke-WebRequest -Uri $runnerUri -Headers $headers -OutFile $stagedRunner -UseBasicParsing
     Invoke-WebRequest -Uri $desktopControlUri -Headers $headers -OutFile $stagedDesktopControl -UseBasicParsing
 
     $controlHash = (Get-FileHash -LiteralPath $stagedControl -Algorithm SHA256).Hash.ToLowerInvariant()
     $controlUiHash = (Get-FileHash -LiteralPath $stagedControlUi -Algorithm SHA256).Hash.ToLowerInvariant()
+    $runnerHash = (Get-FileHash -LiteralPath $stagedRunner -Algorithm SHA256).Hash.ToLowerInvariant()
     $desktopControlHash = (Get-FileHash -LiteralPath $stagedDesktopControl -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($controlHash -ne $ControlSha256) {
         throw "Staged control.py SHA256 mismatch"
     }
     if ($controlUiHash -ne $ControlUiSha256) {
         throw "Staged control_ui.py SHA256 mismatch"
+    }
+    if ($runnerHash -ne $RunnerSha256) {
+        throw "Staged runner.py SHA256 mismatch"
     }
     if ($desktopControlHash -ne $DesktopControlScriptSha256) {
         throw "Staged Desktop recording control script SHA256 mismatch"
@@ -121,6 +133,7 @@ try {
 
     Copy-Item -LiteralPath $stagedControl -Destination (Join-Path $SourceRoot "control.py") -Force
     Copy-Item -LiteralPath $stagedControlUi -Destination (Join-Path $SourceRoot "control_ui.py") -Force
+    Copy-Item -LiteralPath $stagedRunner -Destination (Join-Path $SourceRoot "runner.py") -Force
     $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
     $config.desktop_executable = $DesktopExecutable
     $config.agent_version = "0.3.7"
@@ -181,6 +194,7 @@ try {
         backup = $backupRoot
         control_sha256 = $controlHash
         control_ui_sha256 = $controlUiHash
+        runner_sha256 = $runnerHash
         desktop_control_sha256 = $desktopControlHash
         health = $health.StatusCode
         control_task = (Get-ScheduledTask -TaskName $ControlTaskName).State.ToString()

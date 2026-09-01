@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -180,12 +180,19 @@ class ExactFixtureRunner:
         code_revision: str,
         agent_version: str,
         variant_ids: Sequence[str] | None = None,
+        on_prepared: Callable[
+            [FixtureRunPlan, Sequence[CatalogEntry]],
+            None,
+        ]
+        | None = None,
     ) -> FixtureExecutionResult:
         from .bundle import write_fixture_bundle
         from .materialize import materialize_fixture_plan
 
         plan = self.plan(case_id, variant_ids=variant_ids)
         if plan.case.capture_primitive.value == "record_only":
+            if on_prepared is not None:
+                on_prepared(plan, ())
             durations = []
             variants = {variant.id: variant for variant in plan.case.variants}
             for item in plan.items:
@@ -216,6 +223,8 @@ class ExactFixtureRunner:
             source_entries=source_entries,
         )
         try:
+            if on_prepared is not None:
+                on_prepared(materialized.plan, materialized.entries)
             worker = Worker(materialized.config)
             outcomes = worker.run_exact(materialized.plan.catalog_entry_ids)
             bundle = write_fixture_bundle(
