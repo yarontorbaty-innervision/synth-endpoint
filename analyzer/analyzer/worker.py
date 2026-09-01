@@ -3201,6 +3201,118 @@ class Worker:
             raise WorkerError("stale_process_cleanup_failed")
         self._write_state("stale_processes_stopped", count=stopped)
 
+    def run_exact(self, scenario_ids: Sequence[str]) -> list[Outcome]:
+        """Run an ordered, allowlisted catalog sequence with no random selection.
+
+        Fixture mode intentionally reuses the production worker lock, preflight,
+        Desktop supervision, process validation, output validation, and teardown.
+        The caller may select only IDs from the verified catalog manifest; paths,
+        commands, and arbitrary Electron arguments are never accepted.
+        """
+
+        requested_ids = tuple(scenario_ids)
+        if not requested_ids or len(requested_ids) > 200:
+            raise ValueError("scenario_ids must contain between 1 and 200 entries")
+        if any(
+            not isinstance(scenario_id, str)
+            or not _SAFE_IDENTIFIER.fullmatch(scenario_id)
+            for scenario_id in requested_ids
+        ):
+            raise ValueError("scenario_ids must contain only safe identifiers")
+
+        self._validate_path_boundaries()
+        self.output_root.mkdir(parents=True, exist_ok=True)
+        self._validate_path_boundaries()
+        instance_lock = self.dependencies.acquire_instance_lock(self.lock_path)
+        outcomes: list[Outcome] = []
+
+        try:
+            self.runs_root.mkdir(parents=True, exist_ok=True)
+            self._worker_started = True
+            self._write_state(
+                "fixture_worker_started",
+                target_environment=self.config.target_environment,
+                requested_count=len(requested_ids),
+            )
+            if self._stop_requested():
+                self._write_state("fixture_stop_marker_observed")
+                return outcomes
+            self._validate_runtime()
+            self._prune_retention()
+            self._run_preflight()
+            entries = load_manifest(self.config)
+            by_id = {entry.id: entry for entry in entries}
+            unknown = sorted(set(requested_ids) - set(by_id))
+            if unknown:
+                self._write_state(
+                    "fixture_selection_rejected",
+                    reason="scenario_id_unknown",
+                    unknown_ids=unknown,
+                )
+                raise WorkerError("scenario_id_unknown")
+            checkpoint = load_checkpoint(self.checkpoint_path)
+            self._normalize_checkpoint(checkpoint, entries)
+            self._write_state(
+                "catalog_loaded",
+                catalog_count=len(entries),
+                target_environment=self.config.target_environment,
+                selection_mode="exact",
+            )
+            self._stop_stale_processes()
+
+            for position, scenario_id in enumerate(requested_ids, start=1):
+                if self._stop_requested():
+                    self._write_state("fixture_stop_marker_observed")
+                    break
+                entry = by_id[scenario_id]
+                checkpoint.rotation_counter += 1
+                rotation = checkpoint.rotation_counter
+                save_checkpoint(self.checkpoint_path, checkpoint)
+                self._write_state(
+                    "fixture_selected",
+                    rotation=rotation,
+                    scenario_id=entry.id,
+                    fixture_position=position,
+                    fixture_count=len(requested_ids),
+                )
+                self._active_run_directory = self.runs_root / f"{rotation:06d}-{entry.id}"
+                try:
+                    attempt_outcomes = self._run_entry(entry, rotation=rotation)
+                finally:
+                    self._active_run_directory = None
+                outcomes.extend(attempt_outcomes)
+                final_outcome = attempt_outcomes[-1] if attempt_outcomes else None
+                self._prune_retention()
+                if final_outcome is None or not final_outcome.successful:
+                    self._write_state(
+                        "fixture_sequence_stopped",
+                        rotation=rotation,
+                        scenario_id=entry.id,
+                        reason=(
+                            final_outcome.reason
+                            if final_outcome is not None
+                            else "attempt_missing"
+                        ),
+                    )
+                    break
+        except WorkerError as error:
+            self._write_state("fatal_error", reason=error.reason, detail=error.detail)
+            raise
+        except Exception as error:
+            detail = redact_message(error, self.dependencies.environ)
+            self._write_state("fatal_error", reason="internal_error", detail=detail)
+            raise WorkerError("internal_error", detail) from None
+        finally:
+            try:
+                if self._worker_started:
+                    self._write_state(
+                        "fixture_worker_stopped",
+                        stop_marker_present=self._stop_requested(),
+                    )
+            finally:
+                instance_lock.release()
+        return outcomes
+
     def run(self, *, max_rotations: int | None = None) -> list[Outcome]:
         """Run until STOP, the configured rotation limit, or a controlled fatal error."""
 
