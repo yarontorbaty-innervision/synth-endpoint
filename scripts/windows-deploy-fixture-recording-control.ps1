@@ -180,7 +180,7 @@ try {
         fullscreen_task = (Get-ScheduledTask -TaskName "Innervision Synth Fullscreen").State.ToString()
     } | ConvertTo-Json -Compress
 } finally {
-    $GitHubToken = $null
+    Remove-Variable -Name GitHubToken -Force -ErrorAction SilentlyContinue
     if ($dashboardStopped) {
         Start-ScheduledTask -TaskName $ControlTaskName -ErrorAction SilentlyContinue
     }
