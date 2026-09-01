@@ -95,7 +95,9 @@ class CatalogSelector(StrictModel):
             for value in (self.entry_id, self.index, self.same_as_variant)
         )
         if supplied != 1:
-            raise ValueError("catalog selector needs exactly one of entry_id, index, same_as_variant")
+            raise ValueError(
+                "catalog selector needs exactly one of entry_id, index, same_as_variant"
+            )
         return self
 
 
@@ -295,7 +297,10 @@ class FixtureRegistry(StrictModel):
         if set(ids) != expected:
             missing = sorted(expected - set(ids))
             extra = sorted(set(ids) - expected)
-            raise ValueError(f"registry must contain exactly the 14 matrix cells; missing={missing}, extra={extra}")
+            raise ValueError(
+                "registry must contain exactly the 14 matrix cells; "
+                f"missing={missing}, extra={extra}"
+            )
         return self
 
     def get(self, case_id: str) -> FixtureCase:

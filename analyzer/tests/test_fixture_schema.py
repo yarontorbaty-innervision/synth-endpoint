@@ -6,10 +6,10 @@ import pytest
 import yaml
 
 from analyzer.fixtures.schema import (
+    SOURCE_REVISION,
     CapturePrimitive,
     FixtureRegistry,
     FixtureSchemaError,
-    SOURCE_REVISION,
     TruthStatus,
     load_fixture_registry,
 )

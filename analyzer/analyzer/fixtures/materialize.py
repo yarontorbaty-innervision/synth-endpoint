@@ -7,9 +7,9 @@ import json
 import os
 import shutil
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Mapping, Sequence
 
 from analyzer.variation_catalog import ALGORITHM_VERSION, CATALOG_FORMAT
 from analyzer.worker import (
@@ -18,8 +18,8 @@ from analyzer.worker import (
     load_catalog_entries,
 )
 
-from .runner import FixtureRunError, FixtureRunItem, FixtureRunPlan
-from .schema import ExecutionSegment, FixtureVariant
+from .runner import FixtureRunError, FixtureRunPlan
+from .schema import ExecutionSegment
 
 
 def _canonical_hash(value: object) -> str:
@@ -99,7 +99,12 @@ def _transform_workflow(
         by_id[action["id"]] = action
 
     transform = segment.transform
-    for requested in (*transform.action_order, *transform.omit_actions, *transform.duplicate_actions):
+    requested_actions = (
+        *transform.action_order,
+        *transform.omit_actions,
+        *transform.duplicate_actions,
+    )
+    for requested in requested_actions:
         if requested not in by_id:
             raise FixtureRunError("fixture_transform_action_unknown")
     if transform.action_order:
@@ -156,7 +161,6 @@ def materialize_fixture_plan(
     """Create and cryptographically validate an ephemeral catalog for a case."""
 
     by_id = {entry.id: entry for entry in source_entries}
-    variants = {variant.id: variant for variant in plan.case.variants}
     segments = {
         (variant.id, segment.id): segment
         for variant in plan.case.variants

@@ -73,6 +73,43 @@ def _outcome(output_root: Path, rotation: int) -> Outcome:
     )
 
 
+def _record_only_outcome(output_root: Path, rotation: int, scenario_id: str) -> Outcome:
+    attempt_output = (
+        output_root
+        / "runs"
+        / f"{rotation:06d}-{scenario_id}"
+        / "attempt-001"
+        / "synth-output"
+    )
+    attempt_output.mkdir(parents=True)
+    (attempt_output / "capture_window.json").write_text(
+        json.dumps(
+            {
+                "format": "innervision-synth-record-only/v1",
+                "scenario_id": scenario_id,
+                "duration_seconds": 30.0,
+                "expected_action_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    now = datetime(2026, 8, 25, tzinfo=timezone.utc)
+    return Outcome(
+        rotation=rotation,
+        scenario_id=scenario_id,
+        attempt=1,
+        status=OutcomeStatus.SUCCESS,
+        reason="record_only_completed",
+        started_at=now,
+        ended_at=now,
+        duration_seconds=30.0,
+        process_exit_code=0,
+        session_log=None,
+        action_count=0,
+        screenshot_count=0,
+    )
+
+
 def test_bundle_is_portable_checksummed_and_keeps_repetitions(tmp_path: Path) -> None:
     entry = _entry(tmp_path)
     registry = load_fixture_registry(FIXTURE_PATH)
@@ -141,3 +178,32 @@ def test_bundle_does_not_collapse_retries(tmp_path: Path) -> None:
     )
 
     assert bundle.path.is_dir()
+
+
+def test_record_only_bundle_contains_capture_windows_without_catalog(
+    tmp_path: Path,
+) -> None:
+    registry = load_fixture_registry(FIXTURE_PATH)
+    plan = build_fixture_run_plan(registry, (), "D3")
+    output_root = tmp_path / "output"
+    outcomes = tuple(
+        _record_only_outcome(output_root, rotation, item.catalog_entry_id)
+        for rotation, item in enumerate(plan.items, start=1)
+    )
+
+    bundle = write_fixture_bundle(
+        plan=plan,
+        outcomes=outcomes,
+        entries=(),
+        output_root=output_root,
+        bundle_root=tmp_path / "bundles",
+        code_revision="deadbeef",
+        environment="stage",
+        agent_version="0.3.6",
+    )
+
+    markers = tuple(bundle.path.glob("variants/*/repetition-*/record-only/capture_window.json"))
+    assert len(markers) == 4
+    execution = json.loads((bundle.path / "execution.json").read_text(encoding="utf-8"))
+    assert {record["action_count"] for record in execution["executions"]} == {0}
+    assert {record["frame_count"] for record in execution["executions"]} == {0}
