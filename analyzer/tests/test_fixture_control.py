@@ -641,6 +641,8 @@ def test_recording_controller_invokes_only_fixed_desktop_flags(
 
     def run(command: list[str]) -> SimpleNamespace:
         commands.append(command)
+        if command[-1] == "--stop-recording":
+            active_stream.rmdir()
         capture_state_path.write_text(
             json.dumps(
                 {
@@ -715,6 +717,68 @@ def test_recording_controller_uses_only_fixed_interactive_tasks(
     assert controller.status()["state"] == "disconnected"
     assert controller.status()["intent"] == "recording"
     assert controller.set_recording(recording=False)["state"] == "stopped"
+    assert controller.set_recording(recording=True)["state"] == "recording"
+    assert commands == [
+        [
+            "schtasks.exe",
+            "/Run",
+            "/TN",
+            "Innervision Desktop Recording Stop",
+        ],
+        [
+            "schtasks.exe",
+            "/Run",
+            "/TN",
+            "Innervision Desktop Recording Start",
+        ],
+    ]
+
+
+def test_recording_controller_accepts_durable_stop_intent_when_agent_state_lags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = replace(
+        _config(tmp_path),
+        desktop_recording_start_task_name="Innervision Desktop Recording Start",
+        desktop_recording_stop_task_name="Innervision Desktop Recording Stop",
+    )
+    config.desktop_recordings_root.mkdir(parents=True)
+    capture_state_path = config.desktop_capture_state_path
+    capture_state_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "lastKnownState": "RECORDING",
+                "lastUserIntent": "RECORDING",
+            }
+        ),
+        encoding="utf-8",
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str]) -> SimpleNamespace:
+        commands.append(command)
+        starting = command[-1].endswith("Start")
+        capture_state_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "lastKnownState": "RECORDING",
+                    "lastUserIntent": "RECORDING" if starting else "STOPPED",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0)
+
+    controller = DesktopRecordingController(config)
+    monkeypatch.setattr(control_module, "_run_task", run)
+
+    stopped = controller.set_recording(recording=False)
+    assert stopped["state"] == "stopped"
+    assert stopped["agent_state"] == "recording"
+    assert stopped["intent"] == "stopped"
     assert controller.set_recording(recording=True)["state"] == "recording"
     assert commands == [
         [

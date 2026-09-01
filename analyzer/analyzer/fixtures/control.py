@@ -491,11 +491,21 @@ class DesktopRecordingController:
     def _capture_state(self) -> str | None:
         return self._capture_truth()[0]
 
+    def _matches_requested_state(self, *, recording: bool) -> bool:
+        capture_state, capture_intent = self._capture_truth()
+        if recording:
+            return capture_state == "RECORDING" and capture_intent == "RECORDING"
+        return capture_intent == "STOPPED" and self._active_stream_count() == 0
+
     def status(self) -> dict[str, object]:
         capture_state, capture_intent = self._capture_truth()
         count = self._active_stream_count()
+        effective_state = capture_state.casefold() if capture_state else "unknown"
+        if capture_intent == "STOPPED" and count == 0:
+            effective_state = "stopped"
         return {
-            "state": capture_state.casefold() if capture_state else "unknown",
+            "state": effective_state,
+            "agent_state": capture_state.casefold() if capture_state else "unknown",
             "intent": capture_intent.casefold() if capture_intent else None,
             "active_stream_count": count,
             "last_action": self._last_action,
@@ -503,19 +513,17 @@ class DesktopRecordingController:
         }
 
     def _wait_for_state(self, *, recording: bool, timeout_seconds: float = 60.0) -> bool:
-        expected = "RECORDING" if recording else "STOPPED"
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
-            if self._capture_state() == expected:
+            if self._matches_requested_state(recording=recording):
                 return True
             time.sleep(0.25)
-        return self._capture_state() == expected
+        return self._matches_requested_state(recording=recording)
 
     def set_recording(self, *, recording: bool) -> dict[str, object]:
         action = "start" if recording else "stop"
-        expected = "RECORDING" if recording else "STOPPED"
         with self._lock:
-            if self._capture_state() == expected:
+            if self._matches_requested_state(recording=recording):
                 self._last_action = action
                 self._last_message = (
                     "Recording already active" if recording else "Recording already stopped"
