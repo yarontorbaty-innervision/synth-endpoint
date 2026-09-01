@@ -20,6 +20,10 @@ param(
     [ValidatePattern("^[0-9a-f]{64}$")]
     [string]$DesktopSha256,
 
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern("^[0-9a-f]{64}$")]
+    [string]$DesktopControlScriptSha256,
+
     [string]$ConfigPath = "C:\qa\phase0-v3\fixture-control\control.json",
     [string]$SourceRoot = "C:\qa\phase0-v3\current\source\analyzer\analyzer\fixtures",
     [string]$DesktopExecutable = "C:\Users\qaadmin\AppData\Local\InnervisionDesktop\app-0.3.7\Innervision Desktop.exe",
@@ -59,18 +63,25 @@ try {
     }
     $controlUri = "https://api.github.com/repos/InnervisionHQ/synth-endpoint/contents/analyzer/analyzer/fixtures/control.py?ref=$Revision"
     $controlUiUri = "https://api.github.com/repos/InnervisionHQ/synth-endpoint/contents/analyzer/analyzer/fixtures/control_ui.py?ref=$Revision"
+    $desktopControlUri = "https://api.github.com/repos/InnervisionHQ/synth-endpoint/contents/scripts/windows-desktop-recording-control.ps1?ref=$Revision"
     $stagedControl = Join-Path $deployRoot "control.py"
     $stagedControlUi = Join-Path $deployRoot "control_ui.py"
+    $stagedDesktopControl = Join-Path $deployRoot "windows-desktop-recording-control.ps1"
     Invoke-WebRequest -Uri $controlUri -Headers $headers -OutFile $stagedControl -UseBasicParsing
     Invoke-WebRequest -Uri $controlUiUri -Headers $headers -OutFile $stagedControlUi -UseBasicParsing
+    Invoke-WebRequest -Uri $desktopControlUri -Headers $headers -OutFile $stagedDesktopControl -UseBasicParsing
 
     $controlHash = (Get-FileHash -LiteralPath $stagedControl -Algorithm SHA256).Hash.ToLowerInvariant()
     $controlUiHash = (Get-FileHash -LiteralPath $stagedControlUi -Algorithm SHA256).Hash.ToLowerInvariant()
+    $desktopControlHash = (Get-FileHash -LiteralPath $stagedDesktopControl -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($controlHash -ne $ControlSha256) {
         throw "Staged control.py SHA256 mismatch"
     }
     if ($controlUiHash -ne $ControlUiSha256) {
         throw "Staged control_ui.py SHA256 mismatch"
+    }
+    if ($desktopControlHash -ne $DesktopControlScriptSha256) {
+        throw "Staged Desktop recording control script SHA256 mismatch"
     }
     if ((Get-FileHash -LiteralPath $DesktopExecutable -Algorithm SHA256).Hash.ToLowerInvariant() -ne $DesktopSha256) {
         throw "Desktop executable SHA256 mismatch"
@@ -86,12 +97,12 @@ try {
         -ExecutionTimeLimit (New-TimeSpan -Minutes 2) `
         -MultipleInstances IgnoreNew
     $startAction = New-ScheduledTaskAction `
-        -Execute $DesktopExecutable `
-        -Argument "--start-recording" `
+        -Execute "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" `
+        -Argument "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$stagedDesktopControl`" -Action Start -DesktopExecutable `"$DesktopExecutable`"" `
         -WorkingDirectory $desktopDirectory
     $stopAction = New-ScheduledTaskAction `
-        -Execute $DesktopExecutable `
-        -Argument "--stop-recording" `
+        -Execute "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" `
+        -Argument "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$stagedDesktopControl`" -Action Stop -DesktopExecutable `"$DesktopExecutable`"" `
         -WorkingDirectory $desktopDirectory
     Register-ScheduledTask `
         -TaskName $StartRecordingTaskName `
@@ -170,6 +181,7 @@ try {
         backup = $backupRoot
         control_sha256 = $controlHash
         control_ui_sha256 = $controlUiHash
+        desktop_control_sha256 = $desktopControlHash
         health = $health.StatusCode
         control_task = (Get-ScheduledTask -TaskName $ControlTaskName).State.ToString()
         start_task_principal = $startTask.Principal.UserId

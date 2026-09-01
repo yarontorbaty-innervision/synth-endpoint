@@ -167,6 +167,47 @@ def test_server_is_loopback_only_and_rejects_post_without_csrf(tmp_path: Path) -
         thread.join(timeout=5)
 
 
+def test_rejected_post_closes_connection_without_leaving_body_bytes(
+    tmp_path: Path,
+) -> None:
+    server = FixtureControlServer(_config(tmp_path), FakeCoordinator())  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    connection = http.client.HTTPConnection(
+        "127.0.0.1",
+        server.server_port,
+        timeout=5,
+    )
+    try:
+        connection.request(
+            "POST",
+            "/api/desktop/recording/stop",
+            body="{}",
+            headers={
+                "Host": "fixture.example.test",
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        assert response.status == 403
+        assert response.getheader("Connection") == "close"
+        assert json.loads(response.read()) == {"error": "csrf_invalid"}
+
+        connection.request(
+            "GET",
+            "/api/desktop/recording",
+            headers={"Host": "fixture.example.test"},
+        )
+        recovered = connection.getresponse()
+        assert recovered.status == 200
+        assert json.loads(recovered.read())["state"] == "stopped"
+    finally:
+        connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_unknown_or_arbitrary_request_inputs_fail_closed(tmp_path: Path) -> None:
     server = FixtureControlServer(_config(tmp_path), FakeCoordinator())  # type: ignore[arg-type]
     thread = threading.Thread(target=server.serve_forever, daemon=True)

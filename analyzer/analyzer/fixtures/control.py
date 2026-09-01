@@ -879,6 +879,8 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -971,9 +973,11 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = self._request_path()
         if not self._host_allowed():
+            self.close_connection = True
             self._error(HTTPStatus.BAD_REQUEST, "host_not_allowed")
             return
         if not self._csrf_allowed():
+            self.close_connection = True
             self._error(HTTPStatus.FORBIDDEN, "csrf_invalid")
             return
         body = self._body()
