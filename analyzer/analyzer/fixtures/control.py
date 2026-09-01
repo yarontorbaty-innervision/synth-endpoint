@@ -45,6 +45,7 @@ _DESKTOP_CAPTURE_STATES = {
     "DISCONNECTED",
     "ERROR",
 }
+_DESKTOP_CAPTURE_INTENTS = {"RECORDING", "PAUSED", "STOPPED"}
 _SUPPORTED_PRIMITIVES = {
     CapturePrimitive.SINGLE_APP,
     CapturePrimitive.RECORD_ONLY,
@@ -71,6 +72,8 @@ class ControlConfig:
     regular_output_root: Path | None = None
     regular_stop_marker: Path | None = None
     regular_worker_task_name: str | None = None
+    desktop_recording_start_task_name: str | None = None
+    desktop_recording_stop_task_name: str | None = None
     code_revision: str = "unknown"
     agent_version: str = "unknown"
     bind_host: str = "127.0.0.1"
@@ -109,6 +112,8 @@ class ControlConfig:
             "regular_output_root",
             "regular_stop_marker",
             "regular_worker_task_name",
+            "desktop_recording_start_task_name",
+            "desktop_recording_stop_task_name",
             "code_revision",
             "agent_version",
             "bind_host",
@@ -126,6 +131,8 @@ class ControlConfig:
             "regular_output_root",
             "regular_stop_marker",
             "regular_worker_task_name",
+            "desktop_recording_start_task_name",
+            "desktop_recording_stop_task_name",
             "code_revision",
             "agent_version",
             "bind_host",
@@ -196,6 +203,14 @@ class ControlConfig:
             self.regular_worker_task_name
         ):
             raise ControlConfigError("control_regular_worker_task_invalid")
+        recording_tasks = (
+            self.desktop_recording_start_task_name,
+            self.desktop_recording_stop_task_name,
+        )
+        if (recording_tasks[0] is None) != (recording_tasks[1] is None):
+            raise ControlConfigError("control_desktop_recording_tasks_incomplete")
+        if any(task is not None and not _SAFE_TASK.fullmatch(task) for task in recording_tasks):
+            raise ControlConfigError("control_desktop_recording_task_invalid")
         if not _SAFE_REVISION.fullmatch(self.code_revision):
             raise ControlConfigError("control_code_revision_invalid")
         if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", self.target_environment):
@@ -453,28 +468,35 @@ class DesktopRecordingController:
             return 0
         return sum(1 for entry in entries[:100] if entry.is_dir() and not entry.is_symlink())
 
-    def _capture_state(self) -> str | None:
+    def _capture_truth(self) -> tuple[str | None, str | None]:
         state_path = self.config.desktop_capture_state_path
         if state_path.is_symlink() or not state_path.is_file():
-            return None
+            return None, None
         try:
             if state_path.stat().st_size > MAX_DESKTOP_CAPTURE_STATE_BYTES:
-                return None
+                return None, None
             payload = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError):
-            return None
+            return None, None
         if not isinstance(payload, dict):
-            return None
+            return None, None
         state = payload.get("lastKnownState")
         if not isinstance(state, str) or state not in _DESKTOP_CAPTURE_STATES:
-            return None
-        return state
+            state = None
+        intent = payload.get("lastUserIntent")
+        if not isinstance(intent, str) or intent not in _DESKTOP_CAPTURE_INTENTS:
+            intent = None
+        return state, intent
+
+    def _capture_state(self) -> str | None:
+        return self._capture_truth()[0]
 
     def status(self) -> dict[str, object]:
-        capture_state = self._capture_state()
+        capture_state, capture_intent = self._capture_truth()
         count = self._active_stream_count()
         return {
             "state": capture_state.casefold() if capture_state else "unknown",
+            "intent": capture_intent.casefold() if capture_intent else None,
             "active_stream_count": count,
             "last_action": self._last_action,
             "message": self._last_message,
@@ -499,12 +521,20 @@ class DesktopRecordingController:
                     "Recording already active" if recording else "Recording already stopped"
                 )
                 return self.status()
-            result = _run_task(
-                [
+            task_name = (
+                self.config.desktop_recording_start_task_name
+                if recording
+                else self.config.desktop_recording_stop_task_name
+            )
+            command = (
+                ["schtasks.exe", "/Run", "/TN", task_name]
+                if task_name is not None
+                else [
                     str(self.config.desktop_executable),
                     f"--{action}-recording",
                 ]
             )
+            result = _run_task(command)
             if result.returncode != 0:
                 self._last_action = action
                 self._last_message = f"desktop_recording_{action}_command_failed"

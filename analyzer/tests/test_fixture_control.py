@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import json
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -67,6 +68,7 @@ class FakeCoordinator:
     def recording_status(self) -> dict[str, object]:
         return {
             "state": "stopped",
+            "intent": "stopped",
             "active_stream_count": 0,
             "last_action": None,
             "message": "Ready",
@@ -76,6 +78,7 @@ class FakeCoordinator:
         self.recording_started += 1
         return {
             "state": "recording",
+            "intent": "recording",
             "active_stream_count": 1,
             "last_action": "start",
             "message": "Recording started",
@@ -85,6 +88,7 @@ class FakeCoordinator:
         self.recording_stopped += 1
         return {
             "state": "stopped",
+            "intent": "stopped",
             "active_stream_count": 0,
             "last_action": "stop",
             "message": "Recording stopped",
@@ -265,6 +269,29 @@ def test_config_loader_rejects_non_loopback_and_unknown_keys(tmp_path: Path) -> 
     config_path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ControlConfigError, match="control_config_unknown_key"):
         ControlConfig.load(config_path)
+
+
+def test_recording_task_config_requires_two_safe_fixed_names(tmp_path: Path) -> None:
+    incomplete = replace(
+        _config(tmp_path, bind_port=8765),
+        desktop_recording_start_task_name="Innervision Desktop Recording Start",
+    )
+    with pytest.raises(
+        ControlConfigError,
+        match="control_desktop_recording_tasks_incomplete",
+    ):
+        incomplete.validate()
+
+    unsafe = replace(
+        _config(tmp_path, bind_port=8765),
+        desktop_recording_start_task_name="Start & calc.exe",
+        desktop_recording_stop_task_name="Innervision Desktop Recording Stop",
+    )
+    with pytest.raises(
+        ControlConfigError,
+        match="control_desktop_recording_task_invalid",
+    ):
+        unsafe.validate()
 
 
 def test_preflight_failure_reports_only_allowlisted_probe_names(tmp_path: Path) -> None:
@@ -560,7 +587,13 @@ def test_recording_controller_invokes_only_fixed_desktop_flags(
     active_stream.mkdir(parents=True)
     capture_state_path = config.desktop_capture_state_path
     capture_state_path.write_text(
-        json.dumps({"schemaVersion": 2, "lastKnownState": "STOPPED"}),
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "lastKnownState": "STOPPED",
+                "lastUserIntent": "STOPPED",
+            }
+        ),
         encoding="utf-8",
     )
     commands: list[list[str]] = []
@@ -574,6 +607,9 @@ def test_recording_controller_invokes_only_fixed_desktop_flags(
                     "lastKnownState": (
                         "RECORDING" if command[-1] == "--start-recording" else "STOPPED"
                     ),
+                    "lastUserIntent": (
+                        "RECORDING" if command[-1] == "--start-recording" else "STOPPED"
+                    ),
                 }
             ),
             encoding="utf-8",
@@ -584,12 +620,74 @@ def test_recording_controller_invokes_only_fixed_desktop_flags(
     monkeypatch.setattr(control_module, "_run_task", run)
 
     assert controller.status()["state"] == "stopped"
+    assert controller.status()["intent"] == "stopped"
     assert controller.status()["active_stream_count"] == 1
     assert controller.set_recording(recording=True)["state"] == "recording"
     assert controller.set_recording(recording=False)["state"] == "stopped"
     assert commands == [
         [str(config.desktop_executable), "--start-recording"],
         [str(config.desktop_executable), "--stop-recording"],
+    ]
+
+
+def test_recording_controller_uses_only_fixed_interactive_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = replace(
+        _config(tmp_path),
+        desktop_recording_start_task_name="Innervision Desktop Recording Start",
+        desktop_recording_stop_task_name="Innervision Desktop Recording Stop",
+    )
+    config.desktop_recordings_root.mkdir(parents=True)
+    capture_state_path = config.desktop_capture_state_path
+    capture_state_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "lastKnownState": "DISCONNECTED",
+                "lastUserIntent": "RECORDING",
+            }
+        ),
+        encoding="utf-8",
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str]) -> SimpleNamespace:
+        commands.append(command)
+        starting = command[-1].endswith("Start")
+        capture_state_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "lastKnownState": "RECORDING" if starting else "STOPPED",
+                    "lastUserIntent": "RECORDING" if starting else "STOPPED",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0)
+
+    controller = DesktopRecordingController(config)
+    monkeypatch.setattr(control_module, "_run_task", run)
+
+    assert controller.status()["state"] == "disconnected"
+    assert controller.status()["intent"] == "recording"
+    assert controller.set_recording(recording=False)["state"] == "stopped"
+    assert controller.set_recording(recording=True)["state"] == "recording"
+    assert commands == [
+        [
+            "schtasks.exe",
+            "/Run",
+            "/TN",
+            "Innervision Desktop Recording Stop",
+        ],
+        [
+            "schtasks.exe",
+            "/Run",
+            "/TN",
+            "Innervision Desktop Recording Start",
+        ],
     ]
 
 
