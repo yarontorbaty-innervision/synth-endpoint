@@ -1,0 +1,36 @@
+from pathlib import Path
+
+SCRIPTS = Path(__file__).parents[2] / "scripts"
+
+
+def test_windows_control_installer_security_contract() -> None:
+    source = (SCRIPTS / "windows-fixture-control-install.ps1").read_text(encoding="utf-8")
+
+    assert "Get-FileHash -LiteralPath $resolvedArchive -Algorithm SHA512" in source
+    assert "Arguments = 'hash-password --algorithm argon2id'" in source
+    assert "RedirectStandardInput = $true" in source
+    assert "Encoding]::ASCII.GetBytes($Plaintext" in source
+    assert "StandardInput.BaseStream.Write" in source
+    assert "bind_host = '127.0.0.1'" in source
+    assert "reverse_proxy 127.0.0.1:$controlPort" in source
+    assert "basic_auth argon2id" in source
+    assert "New-StrongPassword" in source
+    assert "Set-RestrictedAcl" in source
+    assert "LocalPort $port" in source
+    assert "@($PythonExecutable, $ConfigPath)" in (
+        SCRIPTS / "windows-fixture-control-run.ps1"
+    ).read_text(encoding="utf-8")
+    deploy = (SCRIPTS / "windows-fixture-control-deploy.ps1").read_text(encoding="utf-8")
+    assert "Assert-SafeArchive" in deploy
+    assert "Get-FileHash -LiteralPath $overlay -Algorithm SHA256" in deploy
+    assert "Get-FileHash -LiteralPath $caddy -Algorithm SHA512" in deploy
+    assert "Parser]::ParseFile" in deploy
+
+
+def test_windows_installer_does_not_accept_password_or_command_parameters() -> None:
+    first_block = (
+        SCRIPTS / "windows-fixture-control-install.ps1"
+    ).read_text(encoding="utf-8").split("$ErrorActionPreference", maxsplit=1)[0]
+
+    assert "Password" not in first_block
+    assert "Command" not in first_block
