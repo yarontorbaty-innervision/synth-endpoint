@@ -169,20 +169,34 @@ class ExactFixtureRunner:
     ) -> FixtureExecutionResult:
         from .bundle import write_fixture_bundle
 
-        plan, outcomes = self.run(case_id, variant_ids=variant_ids)
-        entries = load_manifest(self.config)
-        bundle = write_fixture_bundle(
+        from .materialize import materialize_fixture_plan
+
+        plan = self.plan(case_id, variant_ids=variant_ids)
+        if plan.case.capture_primitive.value != "synth_single_app":
+            raise FixtureRunError("fixture_capture_primitive_not_supported")
+        source_entries = load_manifest(self.config)
+        materialized = materialize_fixture_plan(
+            config=self.config,
             plan=plan,
-            outcomes=outcomes,
-            entries=entries,
-            output_root=self.config.output_root,
-            bundle_root=bundle_root,
-            code_revision=code_revision,
-            environment=self.config.target_environment,
-            agent_version=agent_version,
+            source_entries=source_entries,
         )
-        return FixtureExecutionResult(
-            plan=plan,
-            outcomes=tuple(outcomes),
-            bundle=bundle,
-        )
+        try:
+            worker = Worker(materialized.config)
+            outcomes = worker.run_exact(materialized.plan.catalog_entry_ids)
+            bundle = write_fixture_bundle(
+                plan=materialized.plan,
+                outcomes=outcomes,
+                entries=materialized.entries,
+                output_root=self.config.output_root,
+                bundle_root=bundle_root,
+                code_revision=code_revision,
+                environment=self.config.target_environment,
+                agent_version=agent_version,
+            )
+            return FixtureExecutionResult(
+                plan=materialized.plan,
+                outcomes=tuple(outcomes),
+                bundle=bundle,
+            )
+        finally:
+            materialized.cleanup()
