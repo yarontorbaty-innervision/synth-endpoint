@@ -169,6 +169,34 @@ try {
         throw "Dashboard port 8765 did not become free"
     }
 
+    $existingControlTask = Get-ScheduledTask -TaskName $ControlTaskName
+    $existingControlAction = $existingControlTask.Actions[0]
+    $controlAction = New-ScheduledTaskAction `
+        -Execute $existingControlAction.Execute `
+        -Argument $existingControlAction.Arguments `
+        -WorkingDirectory $existingControlAction.WorkingDirectory
+    $controlTrigger = New-ScheduledTaskTrigger -AtLogOn -User $InteractiveUser
+    $controlPrincipal = New-ScheduledTaskPrincipal `
+        -UserId $InteractiveUser `
+        -LogonType Interactive `
+        -RunLevel Limited
+    $controlSettings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -ExecutionTimeLimit ([timespan]::Zero) `
+        -MultipleInstances IgnoreNew `
+        -RestartCount 999 `
+        -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask `
+        -TaskName $ControlTaskName `
+        -Action $controlAction `
+        -Trigger $controlTrigger `
+        -Principal $controlPrincipal `
+        -Settings $controlSettings `
+        -Description "Loopback-only workflow fixture operator control plane." `
+        -Force | Out-Null
+
     Start-ScheduledTask -TaskName $ControlTaskName
     $dashboardStopped = $false
     $healthDeadline = (Get-Date).AddSeconds(45)
@@ -198,6 +226,9 @@ try {
         desktop_control_sha256 = $desktopControlHash
         health = $health.StatusCode
         control_task = (Get-ScheduledTask -TaskName $ControlTaskName).State.ToString()
+        control_task_logon = (
+            Get-ScheduledTask -TaskName $ControlTaskName
+        ).Principal.LogonType.ToString()
         start_task_principal = $startTask.Principal.UserId
         start_task_logon = $startTask.Principal.LogonType.ToString()
         stop_task_principal = $stopTask.Principal.UserId

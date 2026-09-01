@@ -44,6 +44,10 @@ def test_windows_control_installer_security_contract() -> None:
     assert "[string]$RunnerSha256" in hot_deploy
     assert 'Join-Path $SourceRoot "runner.py"' in hot_deploy
     assert 'throw "Staged runner.py SHA256 mismatch"' in hot_deploy
+    assert "Get-ScheduledTask -TaskName $ControlTaskName" in hot_deploy
+    assert "$controlPrincipal = New-ScheduledTaskPrincipal" in hot_deploy
+    assert "-Principal $controlPrincipal" in hot_deploy
+    assert "control_task_logon" in hot_deploy
 
 
 def test_windows_installer_does_not_accept_password_or_command_parameters() -> None:
