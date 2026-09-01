@@ -144,6 +144,8 @@ try {
         Start-ScheduledTask -TaskName $RegularWorkerTaskName
     }
 
+    Remove-Item -LiteralPath $deployRoot -Recurse -Force
+
     [pscustomobject]@{
         deployed = $true
         artifact_id = $ArtifactId
@@ -153,6 +155,7 @@ try {
         app_asar_sha256 = $asarHash
         backup = if ($oldDirectoryMoved) { $backupDirectory } else { $null }
         regular_worker_restarted = $restartRegularWorker
+        staging_removed = -not (Test-Path -LiteralPath $deployRoot)
     } | ConvertTo-Json -Compress
 } catch {
     if ($newDirectoryInstalled -and (Test-Path -LiteralPath $targetDirectory)) {
