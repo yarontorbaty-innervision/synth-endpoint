@@ -1,0 +1,459 @@
+schema_version: innervision-synth-fixture-registry/v1
+source_revision: workflow-matching-matrix v1.0
+cases:
+  - schema_version: innervision-synth-fixture/v1
+    id: M1
+    title: Identical twins
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: raw_recordable
+    truth_status: ratified
+    expected_instance_count: 1
+    variants:
+      - id: twin-a
+        label: First logically identical capture
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: single_app
+          segments:
+            - id: core
+              app_instance_id: primary
+              catalog: {index: 0}
+        logical_steps:
+          - {logical_step_id: open-record, node_identity: 'primary:start', effect_signature: 'record:opened'}
+          - {logical_step_id: complete-record, node_identity: 'primary:complete', effect_signature: 'record:completed'}
+      - id: twin-b
+        label: Second logically identical capture
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: single_app
+          segments:
+            - id: core
+              app_instance_id: primary
+              catalog: {same_as_variant: twin-a}
+        logical_steps:
+          - {logical_step_id: open-record, node_identity: 'primary:start', effect_signature: 'record:opened'}
+          - {logical_step_id: complete-record, node_identity: 'primary:complete', effect_signature: 'record:completed'}
+    assertions:
+      - id: workflow-intent
+        kind: intent
+        scope: workflow
+        left: {variant: twin-a}
+        right: {variant: twin-b}
+        verdict: equivalent
+        deciding_evidence: Same authored logical path, node identities, effects, and seed.
+      - id: step-composition
+        kind: compositional
+        scope: step
+        left: {variant: twin-a, logical_step_ids: [open-record, complete-record]}
+        right: {variant: twin-b, logical_step_ids: [open-record, complete-record]}
+        verdict: equivalent
+        deciding_evidence: Every authored logical step corresponds across the two captures.
+
+  - schema_version: innervision-synth-fixture/v1
+    id: M2
+    title: Reordered independent steps
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: deterministic_fixture_work_required
+    truth_status: draft
+    expected_instance_count: 1
+    prerequisites: [The first two authored actions must be commutative on the selected catalog surface.]
+    variants:
+      - id: order-ab
+        label: Independent steps A then B
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: single_app
+          segments:
+            - id: core
+              app_instance_id: primary
+              catalog: {index: 0}
+              transform: {action_order: [action_001, action_002]}
+        logical_steps:
+          - {logical_step_id: independent-a, node_identity: 'primary:independent-a', effect_signature: 'field-a:set'}
+          - {logical_step_id: independent-b, node_identity: 'primary:independent-b', effect_signature: 'field-b:set'}
+      - id: order-ba
+        label: Independent steps B then A
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: single_app
+          segments:
+            - id: core
+              app_instance_id: primary
+              catalog: {same_as_variant: order-ab}
+              transform: {action_order: [action_002, action_001]}
+        logical_steps:
+          - {logical_step_id: independent-b, node_identity: 'primary:independent-b', effect_signature: 'field-b:set'}
+          - {logical_step_id: independent-a, node_identity: 'primary:independent-a', effect_signature: 'field-a:set'}
+    assertions:
+      - id: workflow-intent
+        kind: intent
+        scope: workflow
+        left: {variant: order-ab}
+        right: {variant: order-ba}
+        verdict: equivalent
+        deciding_evidence: Declared commutativity and equal terminal effect make order irrelevant to intent.
+      - id: workflow-composition
+        kind: compositional
+        scope: workflow
+        left: {variant: order-ab}
+        right: {variant: order-ba}
+        verdict: equivalent
+        deciding_evidence: Mohammad's current opinion; feature-owner ratification remains pending.
+        status: draft
+
+  - schema_version: innervision-synth-fixture/v1
+    id: M3
+    title: Different path, same goal
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: deterministic_fixture_work_required
+    truth_status: ratified
+    expected_instance_count: 1
+    variants:
+      - id: direct-path
+        label: Direct route to terminal effect
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: single_app
+          segments:
+            - {id: core, app_instance_id: primary, catalog: {index: 0}, transform: {omit_actions: [action_003]}}
+        logical_steps:
+          - {logical_step_id: shared-start, node_identity: 'primary:start', effect_signature: 'case:opened'}
+          - {logical_step_id: direct-route, node_identity: 'primary:direct', effect_signature: 'route:direct'}
+          - {logical_step_id: shared-end, node_identity: 'primary:complete', effect_signature: 'case:completed'}
+      - id: alternate-path
+        label: Alternate route to the same terminal effect
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: single_app
+          segments:
+            - {id: core, app_instance_id: primary, catalog: {same_as_variant: direct-path}}
+        logical_steps:
+          - {logical_step_id: shared-start, node_identity: 'primary:start', effect_signature: 'case:opened'}
+          - {logical_step_id: alternate-route, node_identity: 'primary:alternate', effect_signature: 'route:alternate'}
+          - {logical_step_id: shared-end, node_identity: 'primary:complete', effect_signature: 'case:completed'}
+    assertions:
+      - {id: workflow-intent, kind: intent, scope: workflow, left: {variant: direct-path}, right: {variant: alternate-path}, verdict: equivalent, deciding_evidence: Equal terminal effect despite different route nodes.}
+      - {id: divergence-localization, kind: compositional, scope: subgraph, left: {variant: direct-path, logical_step_ids: [direct-route]}, right: {variant: alternate-path, logical_step_ids: [alternate-route]}, verdict: not_equivalent, deciding_evidence: Named divergence span contains the route-specific nodes and effects.}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: M4
+    title: Volume variation
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: raw_recordable
+    truth_status: draft
+    expected_instance_count: 1
+    variants:
+      - id: volume-3
+        label: Three work items
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {index: 0}, transform: {iterations: 3}}]}
+        logical_steps: [{logical_step_id: repeated-item, node_identity: 'primary:item', effect_signature: 'item:completed'}]
+      - id: volume-30
+        label: Thirty work items
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {same_as_variant: volume-3}, transform: {iterations: 30}}]}
+        logical_steps: [{logical_step_id: repeated-item, node_identity: 'primary:item', effect_signature: 'item:completed'}]
+    assertions:
+      - {id: workflow-intent, kind: intent, scope: workflow, left: {variant: volume-3}, right: {variant: volume-30}, verdict: equivalent, deciding_evidence: The same item operation repeats at different volume.}
+      - {id: workflow-composition, kind: compositional, scope: workflow, left: {variant: volume-3}, right: {variant: volume-30}, verdict: equivalent, deciding_evidence: Draft feature-owner decision for three versus thirty repeats., status: draft}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: M5
+    title: Cross-user
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: multi_identity
+    readiness: deterministic_fixture_work_required
+    truth_status: ratified
+    expected_instance_count: 1
+    prerequisites: [Two genuine authenticated OS principals, Sanitized principal provenance excluded from matcher inputs]
+    variants:
+      - id: principal-a
+        label: First authenticated principal
+        seed: 517
+        repetitions: 2
+        principal_role: operator-a
+        plan: {mode: multi_identity, segments: [{id: core, app_instance_id: primary, catalog: {index: 0}}]}
+        logical_steps: [{logical_step_id: shared-work, node_identity: 'primary:work', effect_signature: 'case:completed'}]
+      - id: principal-b
+        label: Second authenticated principal
+        seed: 517
+        repetitions: 2
+        principal_role: operator-b
+        plan: {mode: multi_identity, segments: [{id: core, app_instance_id: primary, catalog: {same_as_variant: principal-a}}]}
+        logical_steps: [{logical_step_id: shared-work, node_identity: 'primary:work', effect_signature: 'case:completed'}]
+    assertions:
+      - {id: workflow-intent, kind: intent, scope: workflow, left: {variant: principal-a}, right: {variant: principal-b}, verdict: equivalent, deciding_evidence: Authenticated principal changes while authored work and terminal effect stay equal.}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: M6
+    title: Tool substitution
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_composite
+    readiness: runtime_not_implemented
+    truth_status: draft
+    expected_instance_count: 1
+    prerequisites: [Two retained live app states, Feature-owner ratification of deciding evidence]
+    variants:
+      - id: primary-tool
+        label: Step performed with the primary tool
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: composite
+          segments:
+            - {id: start, app_instance_id: core-app, catalog: {index: 0}, action_start: 0, action_end: 2}
+            - {id: substituted-step, app_instance_id: core-app, catalog: {same_as_variant: primary-tool}, action_start: 2, action_end: 3}
+            - {id: finish, app_instance_id: helper-app, catalog: {index: 1}, action_start: 3, action_end: 5}
+          interleave: [start, substituted-step, finish]
+        logical_steps:
+          - {logical_step_id: shared-start, node_identity: 'core:start', effect_signature: 'case:opened'}
+          - {logical_step_id: tool-step, node_identity: 'core:tool-step', effect_signature: 'value:transferred'}
+          - {logical_step_id: shared-end, node_identity: 'core:complete', effect_signature: 'case:completed'}
+      - id: substitute-tool
+        label: Same step performed with another tool
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: composite
+          segments:
+            - {id: start, app_instance_id: core-app, catalog: {same_as_variant: primary-tool}, action_start: 0, action_end: 2}
+            - {id: substituted-step, app_instance_id: helper-app, catalog: {index: 1}, action_start: 0, action_end: 1}
+            - {id: finish, app_instance_id: core-app, catalog: {same_as_variant: primary-tool}, action_start: 3, action_end: 5}
+          interleave: [start, substituted-step, finish]
+        logical_steps:
+          - {logical_step_id: shared-start, node_identity: 'core:start', effect_signature: 'case:opened'}
+          - {logical_step_id: tool-step, node_identity: 'helper:tool-step', effect_signature: 'value:transferred'}
+          - {logical_step_id: shared-end, node_identity: 'core:complete', effect_signature: 'case:completed'}
+    assertions:
+      - {id: workflow-intent, kind: intent, scope: workflow, left: {variant: primary-tool}, right: {variant: substitute-tool}, verdict: equivalent, deciding_evidence: Draft evidence rule; terminal effect is equal despite tool identity., status: draft}
+      - {id: substitution-localization, kind: compositional, scope: step, left: {variant: primary-tool, logical_step_ids: [tool-step]}, right: {variant: substitute-tool, logical_step_ids: [tool-step]}, verdict: not_equivalent, deciding_evidence: The named step has a different node identity with the same raw effect signature., status: draft}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: L1
+    title: Embedded distraction
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: deterministic_fixture_work_required
+    truth_status: ratified
+    expected_instance_count: 1
+    variants:
+      - id: clean
+        label: Clean workflow
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {index: 0}}]}
+        logical_steps:
+          - {logical_step_id: shared-start, node_identity: 'primary:start', effect_signature: 'case:opened'}
+          - {logical_step_id: shared-end, node_identity: 'primary:complete', effect_signature: 'case:completed'}
+      - id: excursion
+        label: Workflow with deterministic authored excursion
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: single_app
+          segments:
+            - {id: core-before, app_instance_id: primary, catalog: {same_as_variant: clean}, action_start: 0, action_end: 2}
+            - {id: excursion, app_instance_id: calculator, catalog: {index: 1}, action_start: 0, action_end: 1, identity_role: excursion}
+            - {id: core-after, app_instance_id: primary, catalog: {same_as_variant: clean}, action_start: 2, action_end: 5}
+        logical_steps:
+          - {logical_step_id: shared-start, node_identity: 'primary:start', effect_signature: 'case:opened'}
+          - {logical_step_id: excursion-step, node_identity: 'calculator:lookup', effect_signature: 'unrelated:lookup', identity_role: excursion}
+          - {logical_step_id: shared-end, node_identity: 'primary:complete', effect_signature: 'case:completed'}
+    assertions:
+      - {id: workflow-intent, kind: intent, scope: workflow, left: {variant: clean}, right: {variant: excursion}, verdict: equivalent, deciding_evidence: Core steps and terminal effect match after excluding the authored excursion.}
+      - {id: excursion-localization, kind: compositional, scope: step, left: {variant: clean}, right: {variant: excursion, logical_step_ids: [excursion-step]}, verdict: not_equivalent, deciding_evidence: The added node is explicitly role-tagged excursion and absent from the clean counterpart.}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: L2
+    title: Rework loop
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: deterministic_fixture_work_required
+    truth_status: ratified
+    expected_instance_count: 1
+    variants:
+      - id: clean
+        label: Successful first attempt
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {index: 0}}]}
+        logical_steps:
+          - {logical_step_id: submit, node_identity: 'primary:submit', effect_signature: 'submission:accepted'}
+      - id: rework
+        label: Error followed by retry
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {same_as_variant: clean}, transform: {duplicate_actions: [action_004]}}]}
+        logical_steps:
+          - {logical_step_id: submit, node_identity: 'primary:submit', effect_signature: 'submission:error'}
+          - {logical_step_id: submit-retry, node_identity: 'primary:submit', effect_signature: 'submission:accepted', rework_of: submit}
+    assertions:
+      - {id: workflow-intent, kind: intent, scope: workflow, left: {variant: clean}, right: {variant: rework}, verdict: equivalent, deciding_evidence: Both reach submission accepted.}
+      - {id: rework-localization, kind: compositional, scope: step, left: {variant: clean, logical_step_ids: [submit]}, right: {variant: rework, logical_step_ids: [submit, submit-retry]}, verdict: not_equivalent, deciding_evidence: Triggering error and rework_of lineage isolate the retry.}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: L3
+    title: Skipped step
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: deterministic_fixture_work_required
+    truth_status: ratified
+    expected_instance_count: 1
+    variants:
+      - id: complete
+        label: Full authored path
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {index: 0}}]}
+        logical_steps:
+          - {logical_step_id: optional-review, node_identity: 'primary:review', effect_signature: 'review:noted'}
+          - {logical_step_id: terminal, node_identity: 'primary:complete', effect_signature: 'case:completed'}
+      - id: omitted
+        label: One step omitted with unchanged terminal effect
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {same_as_variant: complete}, transform: {omit_actions: [action_004]}}]}
+        logical_steps:
+          - {logical_step_id: terminal, node_identity: 'primary:complete', effect_signature: 'case:completed'}
+    assertions:
+      - {id: workflow-intent, kind: intent, scope: workflow, left: {variant: complete}, right: {variant: omitted}, verdict: equivalent, deciding_evidence: Terminal effect remains case completed.}
+      - {id: omission-localization, kind: compositional, scope: step, left: {variant: complete, logical_step_ids: [optional-review]}, right: {variant: omitted}, verdict: not_equivalent, deciding_evidence: The shared ID space identifies the absent optional-review step.}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: G1
+    title: Interleaved workflows
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_composite
+    readiness: runtime_not_implemented
+    truth_status: ratified
+    expected_instance_count: 2
+    prerequisites: [Two simultaneously live app states]
+    variants:
+      - id: interleaved
+        label: Two jobs alternate in one capture
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: composite
+          segments:
+            - {id: job-a-1, app_instance_id: job-a, catalog: {index: 0}, action_start: 0, action_end: 2}
+            - {id: job-b-1, app_instance_id: job-b, catalog: {index: 1}, action_start: 0, action_end: 2}
+            - {id: job-a-2, app_instance_id: job-a, catalog: {index: 0}, action_start: 2, action_end: 5}
+            - {id: job-b-2, app_instance_id: job-b, catalog: {index: 1}, action_start: 2, action_end: 5}
+          interleave: [job-a-1, job-b-1, job-a-2, job-b-2]
+        logical_steps:
+          - {logical_step_id: job-a, node_identity: 'job-a:workflow', effect_signature: 'job-a:completed'}
+          - {logical_step_id: job-b, node_identity: 'job-b:workflow', effect_signature: 'job-b:completed'}
+    assertions:
+      - {id: two-instances, kind: compositional, scope: workflow, left: {variant: interleaved, logical_step_ids: [job-a]}, right: {variant: interleaved, logical_step_ids: [job-b]}, verdict: not_equivalent, deciding_evidence: Operation membership and distinct terminal effects define two instances on one shared timeline.}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: G2
+    title: Split and resumed
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: deterministic_fixture_work_required
+    truth_status: ratified
+    expected_instance_count: 1
+    variants:
+      - id: contiguous
+        label: Continuous execution
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {index: 0}}]}
+        logical_steps: [{logical_step_id: shared-instance, node_identity: 'primary:workflow', effect_signature: 'case:completed'}]
+      - id: resumed
+        label: Interrupted and resumed execution
+        seed: 517
+        repetitions: 2
+        plan:
+          mode: single_app
+          segments:
+            - {id: before-interruption, app_instance_id: primary, catalog: {same_as_variant: contiguous}, action_start: 0, action_end: 2, pause_after_seconds: 10}
+            - {id: after-resume, app_instance_id: primary, catalog: {same_as_variant: contiguous}, action_start: 2, action_end: 5}
+        logical_steps: [{logical_step_id: shared-instance, node_identity: 'primary:workflow', effect_signature: 'case:completed'}]
+    assertions:
+      - {id: one-instance, kind: intent, scope: workflow, left: {variant: contiguous}, right: {variant: resumed}, verdict: equivalent, deciding_evidence: Shared instance ID plus interruption/resume edge preserves one non-contiguous job.}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: D1
+    title: Same surface, different objective
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: deterministic_fixture_work_required
+    truth_status: ratified
+    expected_instance_count: 1
+    variants:
+      - id: create
+        label: Create objective
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {index: 0}, transform: {omit_actions: [action_005]}}]}
+        logical_steps: [{logical_step_id: objective, node_identity: 'primary:shared-surface', effect_signature: 'record:created'}]
+      - id: approve
+        label: Approve objective
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: primary, catalog: {same_as_variant: create}, transform: {omit_actions: [action_004]}}]}
+        logical_steps: [{logical_step_id: objective, node_identity: 'primary:shared-surface', effect_signature: 'record:approved'}]
+    assertions:
+      - {id: different-intent, kind: intent, scope: workflow, left: {variant: create}, right: {variant: approve}, verdict: not_equivalent, deciding_evidence: Byte-equivalent node identity sequence has different authored objective and terminal effect.}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: D2
+    title: Same authored label, different work
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: synth_single_app
+    readiness: deterministic_fixture_work_required
+    truth_status: ratified
+    expected_instance_count: 1
+    variants:
+      - id: work-a
+        label: Colliding source label
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: first, catalog: {index: 0}, transform: {label_override: Colliding source label}}]}
+        logical_steps: [{logical_step_id: work, node_identity: 'first:workflow', effect_signature: 'effect:a'}]
+      - id: work-b
+        label: Colliding source label
+        seed: 517
+        repetitions: 2
+        plan: {mode: single_app, segments: [{id: core, app_instance_id: second, catalog: {index: 1}, transform: {label_override: Colliding source label}}]}
+        logical_steps: [{logical_step_id: work, node_identity: 'second:workflow', effect_signature: 'effect:b'}]
+    assertions:
+      - {id: name-not-evidence, kind: intent, scope: workflow, left: {variant: work-a}, right: {variant: work-b}, verdict: not_equivalent, deciding_evidence: The authored source labels are byte-equal while node and effect truth differ.}
+
+  - schema_version: innervision-synth-fixture/v1
+    id: D3
+    title: Idle or no workflow
+    source: {revision: workflow-matching-matrix v1.0, published: '2026-08-18', url: 'https://app.notion.com/p/3c0fb4126d0d81169e8ac6f9a458be98'}
+    capture_primitive: record_only
+    readiness: manual_or_agent_only_today
+    truth_status: ratified
+    expected_instance_count: 0
+    prerequisites: [Desktop Agent running and record-only capture support]
+    variants:
+      - id: idle-a
+        label: First purposeful inactivity capture
+        seed: 517
+        repetitions: 2
+        plan: {mode: record_only, idle_seconds: 30}
+      - id: idle-b
+        label: Second purposeful inactivity capture
+        seed: 517
+        repetitions: 2
+        plan: {mode: record_only, idle_seconds: 30}
+    assertions:
+      - {id: no-instance, kind: intent, scope: workflow, left: {variant: idle-a}, right: {variant: idle-b}, verdict: equivalent, deciding_evidence: Both captures contain no purposeful action and expect zero workflow instances.}
