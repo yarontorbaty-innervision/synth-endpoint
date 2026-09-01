@@ -35,18 +35,25 @@ $resolvedLog = [System.IO.Path]::GetFullPath($LogPath)
 
 $env:PYTHONPATH = $resolvedSource
 $env:PYTHONUTF8 = '1'
+$errorLog = $resolvedLog + '.error'
 
 while ($true) {
-    & $resolvedPython `
-        '-m' `
-        'analyzer.fixtures.control' `
-        '--config' `
-        $resolvedConfig `
-        1>> $resolvedLog `
-        2>&1
-    $exitCode = $LASTEXITCODE
-    Add-Content -LiteralPath $resolvedLog -Encoding utf8 -Value (
-        "fixture control exited with code $exitCode; restarting in 5 seconds"
-    )
+    try {
+        & $resolvedPython `
+            '-m' `
+            'analyzer.fixtures.control' `
+            '--config' `
+            $resolvedConfig `
+            1>> $resolvedLog `
+            2>> $errorLog
+        $exitCode = $LASTEXITCODE
+        Add-Content -LiteralPath $resolvedLog -Encoding utf8 -Value (
+            "fixture control exited with code $exitCode; restarting in 5 seconds"
+        )
+    } catch {
+        Add-Content -LiteralPath $errorLog -Encoding utf8 -Value (
+            "fixture control launcher error type: " + $_.Exception.GetType().Name
+        )
+    }
     Start-Sleep -Seconds 5
 }

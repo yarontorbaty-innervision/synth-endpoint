@@ -17,9 +17,15 @@ def test_windows_control_installer_security_contract() -> None:
     assert "New-StrongPassword" in source
     assert "Set-RestrictedAcl" in source
     assert "LocalPort $port" in source
+    assert "analyzer.fixtures.control" in source
+    assert "Get-NetTCPConnection -State Listen -LocalPort $controlPort" in source
+    assert 'Uri "http://127.0.0.1:$controlPort/healthz"' in source
     assert "@($PythonExecutable, $ConfigPath)" in (
         SCRIPTS / "windows-fixture-control-run.ps1"
     ).read_text(encoding="utf-8")
+    launcher = (SCRIPTS / "windows-fixture-control-run.ps1").read_text(encoding="utf-8")
+    assert "while ($true)" in launcher
+    assert "2>> $errorLog" in launcher
     deploy = (SCRIPTS / "windows-fixture-control-deploy.ps1").read_text(encoding="utf-8")
     assert "Assert-SafeArchive" in deploy
     assert "Get-FileHash -LiteralPath $overlay -Algorithm SHA256" in deploy
