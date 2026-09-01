@@ -30,7 +30,11 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$')]
     [string]$CodeRevision = 'unknown',
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
-    [string]$AgentVersion = 'unknown'
+    [string]$AgentVersion = 'unknown',
+    [ValidateRange(1280, 7680)]
+    [int]$MinDisplayWidth = 1600,
+    [ValidateRange(720, 4320)]
+    [int]$MinDisplayHeight = 900
 )
 
 $ErrorActionPreference = 'Stop'
@@ -143,6 +147,10 @@ $resolvedArchive = Resolve-RequiredFile $CaddyArchivePath 'Caddy archive'
 $resolvedPython = Resolve-RequiredFile $PythonExecutable 'Worker Python interpreter'
 $resolvedElectron = Resolve-RequiredFile $ElectronExecutable 'Electron executable'
 $resolvedDesktop = Resolve-RequiredFile $DesktopExecutable 'Desktop Agent executable'
+$desktopAppDataRoot = (Get-Item -LiteralPath $resolvedDesktop).Directory.Parent.Parent.Parent.FullName
+$desktopRecordingsRoot = Join-Path $desktopAppDataRoot (
+    'Roaming\Innervision Desktop\innervision-capture\recordings'
+)
 $resolvedSource = Resolve-RequiredDirectory $sourceRoot 'Analyzer source root'
 $resolvedCatalog = Resolve-RequiredDirectory $catalogRoot 'Verified catalog root'
 $resolvedRegistry = Resolve-RequiredFile $registryPath 'Fixture registry'
@@ -193,6 +201,7 @@ $controlPayload = [ordered]@{
     bundle_root = [System.IO.Path]::GetFullPath($bundleRoot)
     electron_executable = $resolvedElectron
     desktop_executable = $resolvedDesktop
+    desktop_recordings_root = [System.IO.Path]::GetFullPath($desktopRecordingsRoot)
     target_environment = 'stage'
     public_origin = $publicOrigin
     worker_task_name = $WorkerTaskName
@@ -200,6 +209,8 @@ $controlPayload = [ordered]@{
     agent_version = $AgentVersion
     bind_host = '127.0.0.1'
     bind_port = $controlPort
+    min_display_width = $MinDisplayWidth
+    min_display_height = $MinDisplayHeight
 }
 [System.IO.File]::WriteAllText(
     $controlConfig,
@@ -289,7 +300,21 @@ foreach ($listener in $controlListeners) {
     ) {
         throw 'Control port is owned by an unexpected process.'
     }
-    Stop-Process -Id $listener.OwningProcess -Force
+}
+$controlProcesses = @(Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -match '^python(?:\.exe)?$' -and
+    $null -ne $_.CommandLine -and
+    $_.CommandLine.IndexOf(
+        'analyzer.fixtures.control',
+        [System.StringComparison]::OrdinalIgnoreCase
+    ) -ge 0 -and
+    $_.CommandLine.IndexOf(
+        $controlConfig,
+        [System.StringComparison]::OrdinalIgnoreCase
+    ) -ge 0
+})
+foreach ($controlProcess in $controlProcesses) {
+    Stop-Process -Id $controlProcess.ProcessId -Force
 }
 $controlAction = New-ScheduledTaskAction `
     -Execute $powerShellExecutable `

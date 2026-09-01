@@ -3,6 +3,9 @@ param(
     [ValidateNotNullOrEmpty()]
     [string]$ElectronExecutable = 'C:\qa\electron\electron.exe',
 
+    [ValidateSet('synth-worker', 'synth-rotator')]
+    [string]$ProcessMarker = 'synth-worker',
+
     [ValidateRange(640, 16384)]
     [int]$VisibleWidth = 1920,
 
@@ -155,6 +158,9 @@ public static class InnervisionSynthFullscreenWindow {
 $resolvedElectron = Resolve-RequiredFile `
     -Path $ElectronExecutable `
     -Description 'Electron executable'
+$processMarkerPattern = (
+    '(?:^|\s)--' + [regex]::Escape($ProcessMarker) + '(?:\s|$)'
+)
 $script:ResolvedLogPath = Initialize-LogPath -Path $LogPath
 $sessionId = (Get-Process -Id $PID).SessionId
 $windowHeight = $VisibleHeight + $CropBottomPixels
@@ -176,15 +182,13 @@ while ($true) {
                 ) -and
                 [int]$_.SessionId -eq $sessionId -and
                 $_.CommandLine -and
-                $_.CommandLine -match '(?:^|\s)--synth-worker(?:\s|$)'
+                $_.CommandLine -match $processMarkerPattern
             }
     )
     foreach ($candidate in $candidates) {
         $candidateId = [int]$candidate.ProcessId
         $live[$candidateId] = $true
-        if ($applied.ContainsKey($candidateId)) {
-            continue
-        }
+        $firstApplication = -not $applied.ContainsKey($candidateId)
         try {
             $process = Get-Process -Id $candidateId -ErrorAction Stop
             $window = $process.MainWindowHandle
@@ -217,7 +221,9 @@ while ($true) {
                 $windowHeight,
                 $frameChangedAndShow
             )
-            [void][InnervisionSynthFullscreenWindow]::SetForegroundWindow($window)
+            if ($firstApplication) {
+                [void][InnervisionSynthFullscreenWindow]::SetForegroundWindow($window)
+            }
             $rectangle = New-Object InnervisionSynthFullscreenWindow+RECT
             $measured = [InnervisionSynthFullscreenWindow]::GetWindowRect(
                 $window,
@@ -231,26 +237,32 @@ while ($true) {
                 ($rectangle.Right - $rectangle.Left) -ne $VisibleWidth -or
                 ($rectangle.Bottom - $rectangle.Top) -ne $windowHeight
             ) {
+                if ($firstApplication) {
+                    Write-FullscreenRecord `
+                        -Event 'window_update_failed' `
+                        -ProcessId $candidateId `
+                        -SessionId $sessionId
+                }
+                continue
+            }
+            if ($firstApplication) {
+                $applied[$candidateId] = $true
+                Write-FullscreenRecord `
+                    -Event 'window_updated' `
+                    -ProcessId $candidateId `
+                    -SessionId $sessionId `
+                    -Detail (
+                        "visible=${VisibleWidth}x${VisibleHeight};" +
+                        "window=${VisibleWidth}x${windowHeight};menu=removed"
+                    )
+            }
+        } catch {
+            if ($firstApplication) {
                 Write-FullscreenRecord `
                     -Event 'window_update_failed' `
                     -ProcessId $candidateId `
                     -SessionId $sessionId
-                continue
             }
-            $applied[$candidateId] = $true
-            Write-FullscreenRecord `
-                -Event 'window_updated' `
-                -ProcessId $candidateId `
-                -SessionId $sessionId `
-                -Detail (
-                    "visible=${VisibleWidth}x${VisibleHeight};" +
-                    "window=${VisibleWidth}x${windowHeight};menu=removed"
-                )
-        } catch {
-            Write-FullscreenRecord `
-                -Event 'window_update_failed' `
-                -ProcessId $candidateId `
-                -SessionId $sessionId
         }
     }
     foreach ($knownProcessId in @($applied.Keys)) {

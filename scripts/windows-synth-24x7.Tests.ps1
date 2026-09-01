@@ -65,6 +65,7 @@ $requiredParameters = @(
     'MaximumDisplayDpi',
     'DesktopStabilitySeconds',
     'PreflightHttpTimeoutSeconds',
+    'PythonExecutable',
     'TargetAuthProbeUrl',
     'TargetAuthTokenEnvironmentVariable',
     'TargetEnvironment',
@@ -135,6 +136,30 @@ Assert-True (-not $source.Contains('target_environment_allowlist')) (
 Assert-True ($source.Contains('Select-DeterministicWeightedEntry')) (
     'rotation uses deterministic weighted selection'
 )
+Assert-True ($source.Contains('@($matching | Sort-Object StartTime, Id)[0]')) (
+    'Desktop process discovery selects the oldest stable Electron root'
+)
+Assert-True ($source.Contains('($null -eq $missingSince)')) (
+    'Desktop preflight allows only a bounded launcher-to-app PID handoff'
+)
+Assert-True ($source.Contains('$overallDeadline = $stableSince.AddSeconds($StabilitySeconds + 10)')) (
+    'Desktop preflight has a bounded overall stability deadline'
+)
+Assert-True (-not $source.Contains(
+    'Innervision Desktop exited during its process-stability preflight.'
+)) 'Desktop preflight no longer fails immediately on a normal PID handoff'
+Assert-True (-not $source.Contains('return ,$allowlist.ToArray()')) (
+    'catalog allowlist helpers return flat arrays on Windows PowerShell 5.1'
+)
+Assert-True ($source.Contains(
+    '$env:SYNTH_PYTHON_EXECUTABLE = $PythonExecutable'
+)) 'generated apps inherit only the prevalidated Synth Python executable'
+Assert-True ($source.Contains(
+    '-PythonExecutable $resolvedPythonExecutable'
+)) 'legacy worker passes the resolved Python runtime into each Synth process'
+Assert-True ($source.Contains(
+    "Remove-Item -LiteralPath 'Env:SYNTH_PYTHON_EXECUTABLE'"
+)) 'temporary Synth Python override is removed after process creation'
 
 foreach ($name in @(
     'ConvertTo-SanitizedMessage',
@@ -358,12 +383,16 @@ Assert-True (-not (
         -Expected $manifestAllowlist
 )) 'allowlist order is part of the exact v3 contract'
 
+$jsonWeightOne = ('{"value":1.0}' | ConvertFrom-Json).value
+$jsonWeightTwo = ('{"value":2.0}' | ConvertFrom-Json).value
 $identityEntry = [pscustomobject]@{
     app_sha256 = ('a' * 64)
     expected_duration_seconds = 12
     id = 'alpha'
     target_environments = @('stage', 'qa')
-    weight = 1.0
+    # Preserve the platform's production ConvertFrom-Json numeric type and
+    # decimal scale in the canonical-hash fixture.
+    weight = $jsonWeightOne
     workflow_sha256 = ('b' * 64)
 }
 $identityManifest = [pscustomobject]@{
@@ -395,13 +424,13 @@ try {
 Assert-True $missingManifestAllowlistRejected (
     'catalog identity requires the exact v3 target_environments field'
 )
-$identityEntry.weight = 2.0
+$identityEntry.weight = $jsonWeightTwo
 Assert-True (
     (Get-CatalogIdentitySha256 -Manifest $identityManifest) -ne (
         $expectedIdentitySha256
     )
 ) 'catalog identity binds entry scheduling weight'
-$identityEntry.weight = 1.0
+$identityEntry.weight = $jsonWeightOne
 $identityEntry.target_environments = @('qa', 'stage')
 $identityManifest.target_environments = @('qa', 'stage')
 Assert-True (

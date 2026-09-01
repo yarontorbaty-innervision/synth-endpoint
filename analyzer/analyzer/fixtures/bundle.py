@@ -9,7 +9,7 @@ import shutil
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -138,8 +138,8 @@ def _copy_leaf(
             "catalog_app_sha256": None,
             "rotation": outcome.rotation,
             "attempt": outcome.attempt,
-            "started_at": outcome.started_at.astimezone(timezone.utc).isoformat(),
-            "ended_at": outcome.ended_at.astimezone(timezone.utc).isoformat(),
+            "started_at": outcome.started_at.astimezone(UTC).isoformat(),
+            "ended_at": outcome.ended_at.astimezone(UTC).isoformat(),
             "action_count": 0,
             "frame_count": 0,
             "leaf_path": destination.as_posix(),
@@ -175,8 +175,8 @@ def _copy_leaf(
         "catalog_app_sha256": entry.app_sha256,
         "rotation": outcome.rotation,
         "attempt": outcome.attempt,
-        "started_at": outcome.started_at.astimezone(timezone.utc).isoformat(),
-        "ended_at": outcome.ended_at.astimezone(timezone.utc).isoformat(),
+        "started_at": outcome.started_at.astimezone(UTC).isoformat(),
+        "ended_at": outcome.ended_at.astimezone(UTC).isoformat(),
         "action_count": outcome.action_count,
         "frame_count": len(frame_sources),
         "leaf_path": destination.as_posix(),
@@ -219,7 +219,7 @@ def write_fixture_bundle(
     root.mkdir(parents=True, exist_ok=True)
     case_root = root / plan.case.id
     case_root.mkdir(parents=True, exist_ok=True)
-    run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex}"
+    run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex}"
     staging = root / f".staging-{run_id}"
     target = case_root / run_id
     if staging.exists() or target.exists():
@@ -270,7 +270,7 @@ def write_fixture_bundle(
                 "code_revision": safe_revision,
                 "environment": environment,
                 "agent_version": agent_version,
-                "created_at": datetime.now(timezone.utc).isoformat(),
+                "created_at": datetime.now(UTC).isoformat(),
                 "executions": execution_records,
             },
         )

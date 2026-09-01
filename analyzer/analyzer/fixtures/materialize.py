@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from analyzer.generator import PythonAppGenerator
 from analyzer.variation_catalog import ALGORITHM_VERSION, CATALOG_FORMAT, sha256_tree
 from analyzer.worker import (
     CatalogEntry,
@@ -162,7 +163,7 @@ def materialize_fixture_plan(
         for segment in variant.plan.segments
     }
     token = uuid.uuid4().hex
-    root = config.output_root / "fixture-catalogs" / plan.case.id / token
+    root = config.output_root.parent / "fixture-catalogs" / plan.case.id / token
     if root.exists() or root.is_symlink():
         raise FixtureRunError("fixture_materialization_target_invalid")
     root.mkdir(parents=True)
@@ -206,6 +207,7 @@ def materialize_fixture_plan(
             if not embedded.is_file() or embedded.is_symlink():
                 raise FixtureRunError("fixture_embedded_workflow_missing")
             _write_json(embedded, workflow)
+            PythonAppGenerator(workflow, destination_app).refresh_runtime_main()
             action_count = len(workflow["actions"])
             iterations = int(workflow.get("iterations", 1))
             duration_ratio = max(0.05, action_count / max(1, source.logical_action_count))

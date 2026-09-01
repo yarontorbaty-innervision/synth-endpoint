@@ -335,24 +335,100 @@ def probe_free_disk(
     return _pass("free_disk", "Free disk space meets the required minimum.", details)
 
 
+def _windows_session_is_interactive(
+    *,
+    session_id: int,
+    window_station_visible: bool,
+    thread_desktop_present: bool,
+    session_name: str,
+) -> bool:
+    """Recognize a usable per-session desktop without requiring global input focus."""
+
+    return (
+        session_id > 0
+        and window_station_visible
+        and thread_desktop_present
+        and session_name.strip().casefold() != "services"
+    )
+
+
 def _read_windows_display_info() -> DisplayInfo:
     win_dll: Any = getattr(ctypes, "WinDLL")
     user32: Any = win_dll("user32", use_last_error=True)
+    kernel32: Any = win_dll("kernel32", use_last_error=True)
+    gdi32: Any = win_dll("gdi32", use_last_error=True)
+
+    class UserObjectFlags(ctypes.Structure):
+        _fields_ = (
+            ("inherit", ctypes.c_int),
+            ("reserved", ctypes.c_int),
+            ("flags", ctypes.c_uint),
+        )
+
+    user32.GetProcessWindowStation.restype = ctypes.c_void_p
+    user32.GetThreadDesktop.argtypes = (ctypes.c_uint,)
+    user32.GetThreadDesktop.restype = ctypes.c_void_p
+    user32.GetUserObjectInformationW.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.POINTER(ctypes.c_uint),
+    )
+    user32.GetUserObjectInformationW.restype = ctypes.c_int
+    kernel32.ProcessIdToSessionId.argtypes = (
+        ctypes.c_uint,
+        ctypes.POINTER(ctypes.c_uint),
+    )
+    kernel32.ProcessIdToSessionId.restype = ctypes.c_int
+    user32.GetDC.argtypes = (ctypes.c_void_p,)
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.ReleaseDC.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    gdi32.GetDeviceCaps.argtypes = (ctypes.c_void_p, ctypes.c_int)
+
+    window_station = user32.GetProcessWindowStation()
+    flags = UserObjectFlags()
+    needed = ctypes.c_uint()
+    flags_read = bool(
+        window_station
+        and user32.GetUserObjectInformationW(
+            window_station,
+            1,  # UOI_FLAGS
+            ctypes.byref(flags),
+            ctypes.sizeof(flags),
+            ctypes.byref(needed),
+        )
+    )
+    window_station_visible = flags_read and bool(flags.flags & 0x0001)
+    thread_desktop_present = bool(
+        user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+    )
+    session_id = ctypes.c_uint()
+    session_known = bool(
+        kernel32.ProcessIdToSessionId(
+            kernel32.GetCurrentProcessId(),
+            ctypes.byref(session_id),
+        )
+    )
+    interactive = _windows_session_is_interactive(
+        session_id=int(session_id.value) if session_known else 0,
+        window_station_visible=window_station_visible,
+        thread_desktop_present=thread_desktop_present,
+        session_name=os.environ.get("SESSIONNAME", ""),
+    )
+
     width = int(user32.GetSystemMetrics(0))
     height = int(user32.GetSystemMetrics(1))
-
-    desktop_read_objects = 0x0001
-    desktop_switch_desktop = 0x0100
-    desktop = user32.OpenInputDesktop(
-        0,
-        False,
-        desktop_read_objects | desktop_switch_desktop,
-    )
-    interactive = bool(desktop)
-    if desktop:
-        user32.CloseDesktop(desktop)
-    if os.environ.get("SESSIONNAME", "").strip().lower() == "services":
-        interactive = False
+    device_context = user32.GetDC(None)
+    if device_context:
+        try:
+            physical_width = int(gdi32.GetDeviceCaps(device_context, 118))
+            physical_height = int(gdi32.GetDeviceCaps(device_context, 117))
+            if physical_width > 0 and physical_height > 0:
+                width = physical_width
+                height = physical_height
+        finally:
+            user32.ReleaseDC(None, device_context)
 
     dpi: int | None = None
     if hasattr(user32, "GetDpiForSystem"):

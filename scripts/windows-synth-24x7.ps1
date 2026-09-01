@@ -5,6 +5,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')]
     [string]$TargetEnvironment = 'stage',
     [string]$ElectronExe = $env:SYNTH_ELECTRON_EXE,
+    [string]$PythonExecutable = '',
     [string]$OutputRoot = '',
     [string]$DesktopExe = (
         Join-Path $env:LOCALAPPDATA (
@@ -806,6 +807,7 @@ function Start-SynthProcess {
         [string]$StandardOutputPath,
         [Parameter(Mandatory = $true)]
         [string]$StandardErrorPath,
+        [string]$PythonExecutable = '',
         [string[]]$AllowedSensitiveEnvironmentVariables = @(),
         [string[]]$AdditionalSensitiveEnvironmentVariables = @()
     )
@@ -821,8 +823,13 @@ function Start-SynthProcess {
     $savedVariables = Suspend-SensitiveEnvironment `
         -AllowedNames $AllowedSensitiveEnvironmentVariables `
         -AdditionalSensitiveNames $AdditionalSensitiveEnvironmentVariables
+    $hadPythonOverride = Test-Path -LiteralPath 'Env:SYNTH_PYTHON_EXECUTABLE'
+    $previousPythonOverride = $env:SYNTH_PYTHON_EXECUTABLE
 
     try {
+        if (-not [string]::IsNullOrWhiteSpace($PythonExecutable)) {
+            $env:SYNTH_PYTHON_EXECUTABLE = $PythonExecutable
+        }
         return Start-Process `
             -FilePath $FilePath `
             -ArgumentList $argumentLine `
@@ -831,6 +838,11 @@ function Start-SynthProcess {
             -RedirectStandardOutput $StandardOutputPath `
             -RedirectStandardError $StandardErrorPath
     } finally {
+        if ($hadPythonOverride) {
+            $env:SYNTH_PYTHON_EXECUTABLE = $previousPythonOverride
+        } else {
+            Remove-Item -LiteralPath 'Env:SYNTH_PYTHON_EXECUTABLE' -ErrorAction SilentlyContinue
+        }
         Restore-SensitiveEnvironment -SavedVariables $savedVariables
     }
 }
@@ -1021,9 +1033,11 @@ function Find-DesktopProcess {
     )
 
     $processName = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+    $matching = New-Object System.Collections.ArrayList
     foreach ($process in @(Get-Process -Name $processName -ErrorAction SilentlyContinue)) {
         try {
             if (
+                -not $process.HasExited -and
                 $process.SessionId -eq $SessionId -and
                 $process.Path -and
                 $process.Path.Equals(
@@ -1031,13 +1045,19 @@ function Find-DesktopProcess {
                     [System.StringComparison]::OrdinalIgnoreCase
                 )
             ) {
-                return $process
+                [void]$matching.Add($process)
             }
         } catch {
             continue
         }
     }
-    return $null
+    if ($matching.Count -eq 0) {
+        return $null
+    }
+    # Electron helpers share the product executable. The oldest live process
+    # is the stable application root; choosing an arbitrary helper can make a
+    # normal helper exit look like the Desktop app crashed.
+    return @($matching | Sort-Object StartTime, Id)[0]
 }
 
 function Start-DesktopProcess {
@@ -1108,16 +1128,28 @@ function Invoke-DesktopHealthPreflight {
         throw 'Innervision Desktop could not be launched for its health preflight.'
     }
 
-    $deadline = [datetime]::UtcNow.AddSeconds($StabilitySeconds)
-    do {
+    $stableSince = [datetime]::UtcNow
+    $missingSince = $null
+    $overallDeadline = $stableSince.AddSeconds($StabilitySeconds + 10)
+    while ([datetime]::UtcNow -lt $overallDeadline) {
         if (-not (Test-ProcessAlive -Process $process)) {
-            $process = Find-DesktopProcess -Path $Path -SessionId $SessionId
-        }
-        if (-not (Test-ProcessAlive -Process $process)) {
-            throw (
-                'Innervision Desktop exited during its process-stability ' +
-                'preflight.'
-            )
+            if ($null -eq $missingSince) {
+                $missingSince = [datetime]::UtcNow
+            }
+            $replacement = Find-DesktopProcess -Path $Path -SessionId $SessionId
+            if (Test-ProcessAlive -Process $replacement) {
+                $process = $replacement
+                $stableSince = [datetime]::UtcNow
+                $missingSince = $null
+            } elseif (([datetime]::UtcNow - $missingSince).TotalSeconds -ge 5) {
+                throw (
+                    'Innervision Desktop did not complete its bounded ' +
+                    'launcher-to-app process handoff.'
+                )
+            } else {
+                Start-Sleep -Milliseconds 250
+                continue
+            }
         }
         try {
             if ($process.SessionId -ne $SessionId) {
@@ -1129,17 +1161,17 @@ function Invoke-DesktopHealthPreflight {
                 'session.'
             )
         }
-        if ([datetime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 250
+        if (([datetime]::UtcNow - $stableSince).TotalSeconds -ge $StabilitySeconds) {
+            return [pscustomobject]@{
+                process = $process
+                processId = $process.Id
+                startedByPreflight = $startedByPreflight
+                stabilitySeconds = $StabilitySeconds
+            }
         }
-    } while ([datetime]::UtcNow -lt $deadline)
-
-    return [pscustomobject]@{
-        process = $process
-        processId = $process.Id
-        startedByPreflight = $startedByPreflight
-        stabilitySeconds = $StabilitySeconds
+        Start-Sleep -Milliseconds 250
     }
+    throw 'Innervision Desktop did not remain stable before the preflight deadline.'
 }
 
 function Convert-HexToBytes {
@@ -1327,7 +1359,7 @@ function Get-EntryTargetEnvironments {
         }
         [void]$allowlist.Add([string]$environment)
     }
-    return ,$allowlist.ToArray()
+    return $allowlist.ToArray()
 }
 
 function Get-ManifestTargetEnvironments {
@@ -1360,7 +1392,7 @@ function Get-ManifestTargetEnvironments {
         }
         [void]$allowlist.Add([string]$environment)
     }
-    return ,$allowlist.ToArray()
+    return $allowlist.ToArray()
 }
 
 function Test-ExactTargetEnvironments {
@@ -2126,6 +2158,17 @@ try {
     $script:ResolvedElectronExe = Resolve-ElectronExecutable `
         -RequestedPath $ElectronExe `
         -ResolvedCatalogRoot $script:ResolvedCatalogRoot
+    $resolvedPythonExecutable = ''
+    if (-not [string]::IsNullOrWhiteSpace($PythonExecutable)) {
+        $pythonItem = Get-Item -LiteralPath $PythonExecutable -Force -ErrorAction SilentlyContinue
+        if ($null -eq $pythonItem -or $pythonItem.PSIsContainer) {
+            throw 'Configured Synth Python executable does not exist.'
+        }
+        if (($pythonItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Configured Synth Python executable cannot be a reparse point.'
+        }
+        $resolvedPythonExecutable = $pythonItem.FullName
+    }
     $resolvedDesktopExe = [System.IO.Path]::GetFullPath($DesktopExe)
     $desktopVersionMeasurement = Assert-DesktopExecutable `
         -Path $resolvedDesktopExe `
@@ -2403,6 +2446,7 @@ try {
                             -Arguments $arguments `
                             -StandardOutputPath $stdout `
                             -StandardErrorPath $stderr `
+                            -PythonExecutable $resolvedPythonExecutable `
                             -AllowedSensitiveEnvironmentVariables (
                                 $runtimeSecretAllowlist
                             ) `

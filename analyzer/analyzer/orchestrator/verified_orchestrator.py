@@ -848,7 +848,11 @@ class VerifiedOrchestrator:
                 
                 ground_truth_text = await self.get_screen_text()
                 elements = state.get('elements', {})
-                screen_screenshot, _ = _capture_screenshot(self.screenshots_dir, screen_id)
+                screen_screenshot, _ = _capture_screenshot(
+                    self.screenshots_dir,
+                    screen_id,
+                    getattr(self, "app_url", None),
+                )
                 self.session_log.append({
                     "timestamp": datetime.now().isoformat(),
                     "event": "screen",
@@ -977,4 +981,3 @@ class VerifiedOrchestrator:
                 pass
         if removed:
             print(f"   🧹 Cleaned up {removed} screenshots")
-

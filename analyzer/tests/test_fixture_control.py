@@ -3,21 +3,46 @@ from __future__ import annotations
 import http.client
 import json
 import threading
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from analyzer.fixtures import control as control_module
 from analyzer.fixtures.control import (
     CONTROL_CONFIG_FORMAT,
     ControlConfig,
     ControlConfigError,
+    DesktopRecordingController,
     FixtureControlServer,
+    FixtureCoordinator,
+    RunState,
+    _last_state_record,
+    _regular_catalog_record,
+    _worker_error_reason,
 )
+from analyzer.worker import WorkerError
 
 
 class FakeCoordinator:
+    def __init__(self) -> None:
+        self.regular_started = 0
+        self.regular_stopped = 0
+        self.recording_started = 0
+        self.recording_stopped = 0
+
     def cases(self) -> list[dict[str, object]]:
         return [{"id": "M1", "title": "Exact twins", "supported": True}]
+
+    def regular_run(self) -> dict[str, object]:
+        return {
+            "id": "regular",
+            "title": "Regular worker rotation",
+            "supported": True,
+            "application_count": 5,
+            "variant_count": 300,
+        }
 
     def status(self) -> dict[str, object]:
         return {"phase": "idle", "message": "Ready"}
@@ -28,6 +53,47 @@ class FakeCoordinator:
     def stop(self) -> dict[str, object]:
         return {"phase": "stopping"}
 
+    def start_regular(self) -> dict[str, object]:
+        self.regular_started += 1
+        return {
+            "phase": "regular",
+            "mode": "regular",
+            "message": "Regular rotation running: 5 applications / 300 variants",
+        }
+
+    def stop_regular(self) -> dict[str, object]:
+        self.regular_stopped += 1
+        return {"phase": "stopping", "mode": "regular"}
+
+    def recording_status(self) -> dict[str, object]:
+        return {
+            "state": "stopped",
+            "intent": "stopped",
+            "active_stream_count": 0,
+            "last_action": None,
+            "message": "Ready",
+        }
+
+    def start_recording(self) -> dict[str, object]:
+        self.recording_started += 1
+        return {
+            "state": "recording",
+            "intent": "recording",
+            "active_stream_count": 1,
+            "last_action": "start",
+            "message": "Recording started",
+        }
+
+    def stop_recording(self) -> dict[str, object]:
+        self.recording_stopped += 1
+        return {
+            "state": "stopped",
+            "intent": "stopped",
+            "active_stream_count": 0,
+            "last_action": "stop",
+            "message": "Recording stopped",
+        }
+
 
 def _config(tmp_path: Path, *, bind_port: int = 0) -> ControlConfig:
     return ControlConfig(
@@ -37,6 +103,9 @@ def _config(tmp_path: Path, *, bind_port: int = 0) -> ControlConfig:
         bundle_root=tmp_path / "bundles",
         electron_executable=tmp_path / "electron.exe",
         desktop_executable=tmp_path / "desktop.exe",
+        desktop_recordings_root=(
+            tmp_path / "user-data" / "innervision-capture" / "recordings"
+        ),
         target_environment="stage",
         public_origin="https://fixture.example.test",
         bind_port=bind_port,
@@ -66,7 +135,8 @@ def _request(
 
 
 def test_server_is_loopback_only_and_rejects_post_without_csrf(tmp_path: Path) -> None:
-    server = FixtureControlServer(_config(tmp_path), FakeCoordinator())  # type: ignore[arg-type]
+    coordinator = FakeCoordinator()
+    server = FixtureControlServer(_config(tmp_path), coordinator)  # type: ignore[arg-type]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -87,7 +157,52 @@ def test_server_is_loopback_only_and_rejects_post_without_csrf(tmp_path: Path) -
         )
         assert status == 202
         assert json.loads(payload)["case_id"] == "M1"
+
+        status, payload = _request(server, "GET", "/api/cases")
+        assert status == 200
+        assert json.loads(payload)["regular"] == coordinator.regular_run()
     finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_rejected_post_closes_connection_without_leaving_body_bytes(
+    tmp_path: Path,
+) -> None:
+    server = FixtureControlServer(_config(tmp_path), FakeCoordinator())  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    connection = http.client.HTTPConnection(
+        "127.0.0.1",
+        server.server_port,
+        timeout=5,
+    )
+    try:
+        connection.request(
+            "POST",
+            "/api/desktop/recording/stop",
+            body="{}",
+            headers={
+                "Host": "fixture.example.test",
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        assert response.status == 403
+        assert response.getheader("Connection") == "close"
+        assert json.loads(response.read()) == {"error": "csrf_invalid"}
+
+        connection.request(
+            "GET",
+            "/api/desktop/recording",
+            headers={"Host": "fixture.example.test"},
+        )
+        recovered = connection.getresponse()
+        assert recovered.status == 200
+        assert json.loads(recovered.read())["state"] == "stopped"
+    finally:
+        connection.close()
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
@@ -106,6 +221,15 @@ def test_unknown_or_arbitrary_request_inputs_fail_closed(tmp_path: Path) -> None
             csrf=True,
         )
         assert status == 400
+
+        status, _ = _request(
+            server,
+            "POST",
+            "/api/regular/start",
+            body='{"command":"calc.exe"}',
+            csrf=True,
+        )
+        assert status == 400
         status, _ = _request(
             server,
             "POST",
@@ -114,6 +238,41 @@ def test_unknown_or_arbitrary_request_inputs_fail_closed(tmp_path: Path) -> None
             csrf=True,
         )
         assert status == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_regular_catalog_endpoints_accept_only_empty_allowlisted_actions(
+    tmp_path: Path,
+) -> None:
+    coordinator = FakeCoordinator()
+    server = FixtureControlServer(_config(tmp_path), coordinator)  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, payload = _request(
+            server,
+            "POST",
+            "/api/regular/start",
+            body="{}",
+            csrf=True,
+        )
+        assert status == 202
+        assert json.loads(payload)["mode"] == "regular"
+        assert coordinator.regular_started == 1
+
+        status, payload = _request(
+            server,
+            "POST",
+            "/api/regular/stop",
+            body="{}",
+            csrf=True,
+        )
+        assert status == 202
+        assert json.loads(payload) == {"mode": "regular", "phase": "stopping"}
+        assert coordinator.regular_stopped == 1
     finally:
         server.shutdown()
         server.server_close()
@@ -136,6 +295,7 @@ def test_config_loader_rejects_non_loopback_and_unknown_keys(tmp_path: Path) -> 
         "bundle_root": str(tmp_path / "bundles"),
         "electron_executable": str(electron),
         "desktop_executable": str(desktop),
+        "desktop_recordings_root": str(tmp_path / "desktop-recordings"),
         "target_environment": "stage",
         "public_origin": "https://fixture.example.test",
         "bind_host": "0.0.0.0",
@@ -150,3 +310,503 @@ def test_config_loader_rejects_non_loopback_and_unknown_keys(tmp_path: Path) -> 
     config_path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ControlConfigError, match="control_config_unknown_key"):
         ControlConfig.load(config_path)
+
+
+def test_recording_task_config_requires_two_safe_fixed_names(tmp_path: Path) -> None:
+    incomplete = replace(
+        _config(tmp_path, bind_port=8765),
+        desktop_recording_start_task_name="Innervision Desktop Recording Start",
+    )
+    with pytest.raises(
+        ControlConfigError,
+        match="control_desktop_recording_tasks_incomplete",
+    ):
+        incomplete.validate()
+
+    unsafe = replace(
+        _config(tmp_path, bind_port=8765),
+        desktop_recording_start_task_name="Start & calc.exe",
+        desktop_recording_stop_task_name="Innervision Desktop Recording Stop",
+    )
+    with pytest.raises(
+        ControlConfigError,
+        match="control_desktop_recording_task_invalid",
+    ):
+        unsafe.validate()
+
+
+def test_preflight_failure_reports_only_allowlisted_probe_names(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.jsonl"
+    state_path.write_text(
+        json.dumps(
+            {
+                "state": "preflight_failed",
+                "failures": ["gui_display", "free_disk", "bad:detail"],
+                "detail": "must never be returned",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reason = _worker_error_reason(WorkerError("preflight_failed"), state_path)
+
+    assert reason == "preflight_failed:free_disk,gui_display"
+
+    reason = _worker_error_reason(
+        WorkerError("preflight_failed", "gui_display,free_disk"),
+        tmp_path / "missing.jsonl",
+    )
+    assert reason == "preflight_failed:free_disk,gui_display"
+
+
+def test_last_state_record_uses_latest_complete_jsonl_record(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.jsonl"
+    state_path.write_text(
+        '{"event":"preflight_passed"}\n{"event":"preflight_failed","failures":["gui_display"]}\n',
+        encoding="utf-8",
+    )
+
+    assert _last_state_record(state_path) == {
+        "event": "preflight_failed",
+        "failures": ["gui_display"],
+    }
+
+
+def test_regular_catalog_summary_exposes_only_counts(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "count": 300,
+                "entries": [
+                    {
+                        "business_profile": f"application-{index % 5}",
+                        "secret": "not returned",
+                    }
+                    for index in range(300)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert _regular_catalog_record(manifest) == {
+        "id": "regular",
+        "title": "Regular worker rotation",
+        "supported": True,
+        "application_count": 5,
+        "variant_count": 300,
+        "support_reason": "Ready for continuous catalog rotation",
+    }
+
+
+def test_regular_catalog_summary_fails_closed_for_invalid_metadata(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "count": 300,
+                "entries": [{"business_profile": "../../arbitrary"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = _regular_catalog_record(manifest)
+
+    assert result["supported"] is False
+    assert result["application_count"] is None
+    assert result["variant_count"] is None
+
+
+def test_regular_mode_starts_and_stops_only_the_configured_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = object.__new__(FixtureCoordinator)
+    coordinator.config = SimpleNamespace(
+        output_root=tmp_path,
+        resolved_regular_stop_marker=tmp_path / "REGULAR_STOP",
+    )
+    coordinator.worker_config = SimpleNamespace(resolved_stop_marker=tmp_path / "FIXTURE_STOP")
+    coordinator._regular_run = {
+        "supported": True,
+        "application_count": 5,
+        "variant_count": 300,
+    }
+    coordinator._lock = threading.Lock()
+    coordinator._state = RunState()
+    coordinator._thread = None
+    resumed: list[bool] = []
+    paused: list[bool] = []
+    monkeypatch.setattr(
+        coordinator,
+        "_resume_continuous_worker",
+        lambda: resumed.append(True),
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "_pause_continuous_worker",
+        lambda: paused.append(True),
+    )
+
+    started = coordinator.start_regular()
+
+    assert resumed == [True]
+    assert started["phase"] == "regular"
+    assert started["mode"] == "regular"
+    assert started["message"] == ("Regular rotation running: 5 applications / 300 variants")
+
+    stopping = coordinator.stop_regular()
+    assert stopping["phase"] == "stopping"
+    assert stopping["mode"] == "regular"
+    coordinator._thread.join(timeout=5)
+    assert paused == [True]
+    assert coordinator.status()["phase"] == "stopped"
+
+
+def test_regular_mode_can_use_a_separate_catalog_task_and_stop_marker(
+    tmp_path: Path,
+) -> None:
+    registry = tmp_path / "matrix.yaml"
+    electron = tmp_path / "electron.exe"
+    desktop = tmp_path / "desktop.exe"
+    for path in (registry, electron, desktop):
+        path.write_text("placeholder", encoding="utf-8")
+    fixture_catalog = tmp_path / "fixture-catalog"
+    regular_catalog = tmp_path / "regular-catalog"
+    fixture_catalog.mkdir()
+    regular_catalog.mkdir()
+    config = ControlConfig(
+        registry_path=registry,
+        catalog_root=fixture_catalog,
+        output_root=tmp_path / "fixture-output",
+        bundle_root=tmp_path / "bundles",
+        electron_executable=electron,
+        desktop_executable=desktop,
+        desktop_recordings_root=tmp_path / "desktop-recordings",
+        target_environment="stage",
+        public_origin="https://fixture.example.test",
+        regular_catalog_root=regular_catalog,
+        regular_output_root=tmp_path / "regular-output",
+        regular_stop_marker=tmp_path / "regular-output" / "STOP",
+        regular_worker_task_name="InnervisionSynth24x7",
+    )
+
+    config.validate()
+
+    assert config.resolved_regular_catalog_root == regular_catalog
+    assert config.resolved_regular_output_root == tmp_path / "regular-output"
+    assert config.resolved_regular_stop_marker == tmp_path / "regular-output" / "STOP"
+    assert config.resolved_regular_worker_task_name == "InnervisionSynth24x7"
+
+
+def test_regular_mode_resumes_only_the_separate_allowlisted_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = object.__new__(FixtureCoordinator)
+    stop_marker = tmp_path / "regular" / "STOP"
+    stop_marker.parent.mkdir()
+    stop_marker.touch()
+    coordinator.config = SimpleNamespace(
+        resolved_regular_stop_marker=stop_marker,
+        resolved_regular_worker_task_name="InnervisionSynth24x7",
+    )
+    commands: list[list[str]] = []
+    monkeypatch.setattr(control_module.os, "name", "nt")
+    monkeypatch.setattr(
+        control_module,
+        "_run_task",
+        lambda command: commands.append(list(command)) or SimpleNamespace(returncode=0),
+    )
+
+    coordinator._resume_continuous_worker()
+
+    assert not stop_marker.exists()
+    assert commands == [
+        ["schtasks.exe", "/Run", "/TN", "InnervisionSynth24x7"]
+    ]
+
+
+def test_regular_mode_waits_for_the_separate_task_to_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = object.__new__(FixtureCoordinator)
+    regular_output = tmp_path / "regular"
+    regular_output.mkdir()
+    coordinator.config = SimpleNamespace(
+        output_root=tmp_path / "fixtures",
+        worker_task_name="Innervision Synth Worker",
+        pause_timeout_seconds=5.0,
+        resolved_regular_output_root=regular_output,
+        resolved_regular_stop_marker=regular_output / "STOP",
+        resolved_regular_worker_task_name="InnervisionSynth24x7",
+    )
+    states = iter((True, False))
+    queried: list[str] = []
+    monkeypatch.setattr(control_module.os, "name", "nt")
+    monkeypatch.setattr(control_module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        control_module,
+        "_scheduled_task_running",
+        lambda task_name: queried.append(task_name) or next(states),
+    )
+
+    coordinator._pause_continuous_worker()
+
+    assert coordinator.config.resolved_regular_stop_marker.exists()
+    assert queried == ["InnervisionSynth24x7", "InnervisionSynth24x7"]
+
+
+def test_ui_exposes_regular_mode_without_accepting_operator_commands(
+    tmp_path: Path,
+) -> None:
+    server = FixtureControlServer(_config(tmp_path), FakeCoordinator())  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, html = _request(server, "GET", "/")
+        assert status == 200
+        assert b"Worker modes" in html
+        assert b"original Worker 02 rotation" in html
+        assert b"/api/regular/start" in html
+        assert b"/api/regular/stop" in html
+        assert b"/api/desktop/recording/start" in html
+        assert b"/api/desktop/recording/stop" in html
+        assert b"shell_command" not in html
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_recording_endpoints_are_fixed_empty_actions(tmp_path: Path) -> None:
+    coordinator = FakeCoordinator()
+    server = FixtureControlServer(_config(tmp_path), coordinator)  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, payload = _request(server, "GET", "/api/desktop/recording")
+        assert status == 200
+        assert json.loads(payload)["state"] == "stopped"
+
+        status, payload = _request(
+            server,
+            "POST",
+            "/api/desktop/recording/start",
+            body="{}",
+            csrf=True,
+        )
+        assert status == 200
+        assert json.loads(payload)["state"] == "recording"
+        assert coordinator.recording_started == 1
+
+        status, payload = _request(
+            server,
+            "POST",
+            "/api/desktop/recording/stop",
+            body='{"command":"calc.exe"}',
+            csrf=True,
+        )
+        assert status == 400
+        assert coordinator.recording_stopped == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_recording_controller_invokes_only_fixed_desktop_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path)
+    config.desktop_recordings_root.mkdir(parents=True)
+    active_stream = config.desktop_recordings_root / "active" / "stream-existing"
+    active_stream.mkdir(parents=True)
+    capture_state_path = config.desktop_capture_state_path
+    capture_state_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "lastKnownState": "STOPPED",
+                "lastUserIntent": "STOPPED",
+            }
+        ),
+        encoding="utf-8",
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str]) -> SimpleNamespace:
+        commands.append(command)
+        if command[-1] == "--stop-recording":
+            active_stream.rmdir()
+        capture_state_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "lastKnownState": (
+                        "RECORDING" if command[-1] == "--start-recording" else "STOPPED"
+                    ),
+                    "lastUserIntent": (
+                        "RECORDING" if command[-1] == "--start-recording" else "STOPPED"
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0)
+
+    controller = DesktopRecordingController(config)
+    monkeypatch.setattr(control_module, "_run_task", run)
+
+    assert controller.status()["state"] == "stopped"
+    assert controller.status()["intent"] == "stopped"
+    assert controller.status()["active_stream_count"] == 1
+    assert controller.set_recording(recording=True)["state"] == "recording"
+    assert controller.set_recording(recording=False)["state"] == "stopped"
+    assert commands == [
+        [str(config.desktop_executable), "--start-recording"],
+        [str(config.desktop_executable), "--stop-recording"],
+    ]
+
+
+def test_recording_controller_uses_only_fixed_interactive_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = replace(
+        _config(tmp_path),
+        desktop_recording_start_task_name="Innervision Desktop Recording Start",
+        desktop_recording_stop_task_name="Innervision Desktop Recording Stop",
+    )
+    config.desktop_recordings_root.mkdir(parents=True)
+    capture_state_path = config.desktop_capture_state_path
+    capture_state_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "lastKnownState": "DISCONNECTED",
+                "lastUserIntent": "RECORDING",
+            }
+        ),
+        encoding="utf-8",
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str]) -> SimpleNamespace:
+        commands.append(command)
+        starting = command[-1].endswith("Start")
+        capture_state_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "lastKnownState": "RECORDING" if starting else "STOPPED",
+                    "lastUserIntent": "RECORDING" if starting else "STOPPED",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0)
+
+    controller = DesktopRecordingController(config)
+    monkeypatch.setattr(control_module, "_run_task", run)
+
+    assert controller.status()["state"] == "disconnected"
+    assert controller.status()["intent"] == "recording"
+    assert controller.set_recording(recording=False)["state"] == "stopped"
+    assert controller.set_recording(recording=True)["state"] == "recording"
+    assert commands == [
+        [
+            "schtasks.exe",
+            "/Run",
+            "/TN",
+            "Innervision Desktop Recording Stop",
+        ],
+        [
+            "schtasks.exe",
+            "/Run",
+            "/TN",
+            "Innervision Desktop Recording Start",
+        ],
+    ]
+
+
+def test_recording_controller_accepts_durable_stop_intent_when_agent_state_lags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = replace(
+        _config(tmp_path),
+        desktop_recording_start_task_name="Innervision Desktop Recording Start",
+        desktop_recording_stop_task_name="Innervision Desktop Recording Stop",
+    )
+    config.desktop_recordings_root.mkdir(parents=True)
+    capture_state_path = config.desktop_capture_state_path
+    capture_state_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "lastKnownState": "RECORDING",
+                "lastUserIntent": "RECORDING",
+            }
+        ),
+        encoding="utf-8",
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str]) -> SimpleNamespace:
+        commands.append(command)
+        starting = command[-1].endswith("Start")
+        capture_state_path.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "lastKnownState": "RECORDING",
+                    "lastUserIntent": "RECORDING" if starting else "STOPPED",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0)
+
+    controller = DesktopRecordingController(config)
+    monkeypatch.setattr(control_module, "_run_task", run)
+
+    stopped = controller.set_recording(recording=False)
+    assert stopped["state"] == "stopped"
+    assert stopped["agent_state"] == "recording"
+    assert stopped["intent"] == "stopped"
+    assert controller.set_recording(recording=True)["state"] == "recording"
+    assert commands == [
+        [
+            "schtasks.exe",
+            "/Run",
+            "/TN",
+            "Innervision Desktop Recording Stop",
+        ],
+        [
+            "schtasks.exe",
+            "/Run",
+            "/TN",
+            "Innervision Desktop Recording Start",
+        ],
+    ]
+
+
+def test_recording_controller_fails_closed_for_invalid_capture_state(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    config.desktop_recordings_root.mkdir(parents=True)
+    config.desktop_capture_state_path.write_text(
+        json.dumps({"lastKnownState": "../../RECORDING"}),
+        encoding="utf-8",
+    )
+
+    status = DesktopRecordingController(config).status()
+
+    assert status["state"] == "unknown"
+    assert status["active_stream_count"] == 0

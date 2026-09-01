@@ -12,6 +12,11 @@ def test_windows_control_installer_security_contract() -> None:
     assert "Encoding]::ASCII.GetBytes($Plaintext" in source
     assert "StandardInput.BaseStream.Write" in source
     assert "bind_host = '127.0.0.1'" in source
+    assert "desktop_recordings_root =" in source
+    assert "[int]$MinDisplayWidth = 1600" in source
+    assert "[int]$MinDisplayHeight = 900" in source
+    assert "min_display_width = $MinDisplayWidth" in source
+    assert "min_display_height = $MinDisplayHeight" in source
     assert "reverse_proxy 127.0.0.1:$controlPort" in source
     assert "basic_auth argon2id" in source
     assert "New-StrongPassword" in source
@@ -19,6 +24,8 @@ def test_windows_control_installer_security_contract() -> None:
     assert "LocalPort $port" in source
     assert "analyzer.fixtures.control" in source
     assert "Get-NetTCPConnection -State Listen -LocalPort $controlPort" in source
+    assert "$controlProcesses = @(Get-CimInstance Win32_Process" in source
+    assert "Stop-Process -Id $controlProcess.ProcessId -Force" in source
     assert 'Uri "http://127.0.0.1:$controlPort/healthz"' in source
     assert "@($PythonExecutable, $ConfigPath)" in (
         SCRIPTS / "windows-fixture-control-run.ps1"

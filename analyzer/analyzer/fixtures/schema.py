@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -83,10 +83,10 @@ class SourceReference(StrictModel):
 class CatalogSelector(StrictModel):
     """Deterministic selection from a cryptographically verified worker catalog."""
 
-    entry_id: Optional[SafeId] = None
-    index: Optional[int] = Field(default=None, ge=0)
-    same_as_variant: Optional[SafeId] = None
-    business_profile: Optional[SafeId] = None
+    entry_id: SafeId | None = None
+    index: int | None = Field(default=None, ge=0)
+    same_as_variant: SafeId | None = None
+    business_profile: SafeId | None = None
 
     @model_validator(mode="after")
     def exactly_one_primary_selector(self) -> CatalogSelector:
@@ -104,13 +104,13 @@ class CatalogSelector(StrictModel):
 class WorkflowTransform(StrictModel):
     """Allowlisted logical transformations applied to a copied catalog workflow."""
 
-    iterations: Optional[int] = Field(default=None, ge=1, le=100)
+    iterations: int | None = Field(default=None, ge=1, le=100)
     action_order: tuple[SafeId, ...] = ()
     omit_actions: tuple[SafeId, ...] = ()
     duplicate_actions: tuple[SafeId, ...] = ()
-    label_override: Optional[
-        Annotated[str, StringConstraints(min_length=1, max_length=200)]
-    ] = None
+    label_override: (
+        Annotated[str, StringConstraints(min_length=1, max_length=200)] | None
+    ) = None
 
     @model_validator(mode="after")
     def distinct_transform_actions(self) -> WorkflowTransform:
@@ -131,8 +131,8 @@ class ExecutionSegment(StrictModel):
     app_instance_id: SafeId
     catalog: CatalogSelector
     transform: WorkflowTransform = Field(default_factory=WorkflowTransform)
-    action_start: Optional[int] = Field(default=None, ge=0)
-    action_end: Optional[int] = Field(default=None, ge=1)
+    action_start: int | None = Field(default=None, ge=0)
+    action_end: int | None = Field(default=None, ge=1)
     pause_before_seconds: float = Field(default=0.0, ge=0.0, le=300.0)
     pause_after_seconds: float = Field(default=0.0, ge=0.0, le=300.0)
     identity_role: IdentityRole = IdentityRole.CORE
@@ -177,7 +177,7 @@ class LogicalStep(StrictModel):
     node_identity: Annotated[str, StringConstraints(min_length=1, max_length=512)]
     effect_signature: Annotated[str, StringConstraints(min_length=1, max_length=1024)]
     identity_role: IdentityRole = IdentityRole.CORE
-    rework_of: Optional[SafeId] = None
+    rework_of: SafeId | None = None
 
 
 class FixtureVariant(StrictModel):
@@ -185,7 +185,7 @@ class FixtureVariant(StrictModel):
     label: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     seed: int = Field(ge=0, le=2**31 - 1)
     repetitions: int = Field(default=2, ge=2, le=20)
-    principal_role: Optional[SafeId] = None
+    principal_role: SafeId | None = None
     plan: ExecutionPlan
     logical_steps: tuple[LogicalStep, ...] = ()
 

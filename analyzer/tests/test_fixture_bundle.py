@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from analyzer.fixtures.bundle import write_fixture_bundle
@@ -56,7 +56,7 @@ def _outcome(output_root: Path, rotation: int) -> Outcome:
         encoding="utf-8",
     )
     (attempt_output / "screenshot_001.png").write_bytes(b"not-a-real-png-but-captured")
-    now = datetime(2026, 8, 25, tzinfo=timezone.utc)
+    now = datetime(2026, 8, 25, tzinfo=UTC)
     return Outcome(
         rotation=rotation,
         scenario_id="entry-0",
@@ -93,7 +93,7 @@ def _record_only_outcome(output_root: Path, rotation: int, scenario_id: str) -> 
         ),
         encoding="utf-8",
     )
-    now = datetime(2026, 8, 25, tzinfo=timezone.utc)
+    now = datetime(2026, 8, 25, tzinfo=UTC)
     return Outcome(
         rotation=rotation,
         scenario_id=scenario_id,

@@ -2164,8 +2164,9 @@ def test_preflight_failure_stops_before_manifest_or_gui(tmp_path: Path) -> None:
         ),
     )
 
-    with pytest.raises(WorkerError, match="preflight_failed"):
+    with pytest.raises(WorkerError, match="preflight_failed") as captured:
         worker.run(max_rotations=1)
+    assert captured.value.detail == "free_disk"
     assert launcher.commands == []
     events = _jsonl(config.output_root / "state.jsonl")
     assert [event["event"] for event in events] == [

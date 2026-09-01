@@ -143,7 +143,50 @@ def _normalize_element_bbox(elem: dict, window_offset: tuple, title_bar_height: 
     }
 
 
-def _capture_screenshot(screenshots_dir: str, name: str) -> tuple[Optional[str], Optional["Image.Image"]]:
+def _screenshot_path(screenshots_dir: str, name: str) -> str:
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("._")[:64]
+    if not safe_name:
+        safe_name = "screen"
+    ts = datetime.now().strftime("%H%M%S_%f")
+    return os.path.join(screenshots_dir, f"{ts}_{safe_name}.png")
+
+
+def _capture_renderer_screenshot(
+    screenshots_dir: str,
+    name: str,
+    app_url: str,
+) -> tuple[Optional[str], Optional["Image.Image"]]:
+    """Capture the generated Electron renderer without relying on OS screen grab APIs."""
+    try:
+        request = urllib.request.Request(
+            f"{app_url.rstrip('/')}/screenshot",
+            headers={"Accept": "image/png"},
+        )
+        with urllib.request.urlopen(request, timeout=5.0) as response:
+            if response.status != 200:
+                raise ValueError("renderer_screenshot_status")
+            content_type = response.headers.get_content_type()
+            if content_type != "image/png":
+                raise ValueError("renderer_screenshot_content_type")
+            payload = response.read(MAX_SCREENSHOT_BYTES + 1)
+        if not payload or len(payload) > MAX_SCREENSHOT_BYTES:
+            raise ValueError("renderer_screenshot_size")
+        with Image.open(io.BytesIO(payload)) as source:
+            source.load()
+            screenshot = source.convert("RGB")
+        path = _screenshot_path(screenshots_dir, name)
+        screenshot.save(path, format="PNG")
+        return path, screenshot
+    except Exception as error:
+        print(f"   ⚠️  Renderer screenshot failed: {type(error).__name__}")
+        return None, None
+
+
+def _capture_screenshot(
+    screenshots_dir: str,
+    name: str,
+    app_url: Optional[str] = None,
+) -> tuple[Optional[str], Optional["Image.Image"]]:
     """Capture a screenshot and save to *screenshots_dir*.
 
     Returns ``(saved_path, pil_image)``.  Both are ``None`` when Screen
@@ -151,10 +194,11 @@ def _capture_screenshot(screenshots_dir: str, name: str) -> tuple[Optional[str],
     """
     try:
         screenshot = pyautogui.screenshot()
-        ts = datetime.now().strftime("%H%M%S")
-        path = os.path.join(screenshots_dir, f"{ts}_{name}.png")
+        path = _screenshot_path(screenshots_dir, name)
         screenshot.save(path)
         return path, screenshot
-    except Exception as e:
-        print(f"   ⚠️  Screenshot failed (grant Screen Recording permission): {e}")
-        return None, None
+    except Exception as error:
+        print(f"   ⚠️  OS screenshot failed: {type(error).__name__}")
+    if app_url:
+        return _capture_renderer_screenshot(screenshots_dir, name, app_url)
+    return None, None

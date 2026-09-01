@@ -926,8 +926,13 @@ function Register-FullscreenTask {
         -Execute $PowerShellExecutable `
         -Argument $actionArgumentLine `
         -WorkingDirectory (Split-Path -Parent $FullscreenScript)
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName
-    $trigger.Delay = 'PT10S'
+    $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $UserName
+    $logonTrigger.Delay = 'PT10S'
+    $recoveryTrigger = New-ScheduledTaskTrigger `
+        -Once `
+        -At ((Get-Date).AddMinutes(1)) `
+        -RepetitionInterval (New-TimeSpan -Minutes 1) `
+        -RepetitionDuration (New-TimeSpan -Days 3650)
     $principal = New-ScheduledTaskPrincipal `
         -UserId $UserName `
         -LogonType Interactive `
@@ -942,7 +947,7 @@ function Register-FullscreenTask {
         -MultipleInstances IgnoreNew
     $task = New-ScheduledTask `
         -Action $action `
-        -Trigger $trigger `
+        -Trigger @($logonTrigger, $recoveryTrigger) `
         -Principal $principal `
         -Settings $settings `
         -Description (

@@ -574,6 +574,12 @@ Assert-True ($bootstrapSource.Contains(
 Assert-True ($bootstrapSource.Contains(
     'Start-AndVerifyFullscreenTask -Name $FullscreenTaskName'
 )) 'bootstrap starts and verifies the fullscreen watcher'
+Assert-True ($bootstrapSource.Contains(
+    '-RepetitionInterval (New-TimeSpan -Minutes 1)'
+)) 'bootstrap schedules fullscreen watcher recovery every minute'
+Assert-True ($bootstrapSource.Contains(
+    '-Trigger @($logonTrigger, $recoveryTrigger)'
+)) 'bootstrap registers both logon and recovery fullscreen triggers'
 $displayRegistrationCall = $bootstrapSource.IndexOf('Register-DisplayRecoveryTask `')
 $displayStartCall = $bootstrapSource.IndexOf(
     'Start-AndVerifyDisplayRecoveryTask',
@@ -674,6 +680,7 @@ Assert-True ($rollbackSource.Contains(
 $fullscreenSource = $fullscreen.Source
 foreach ($name in @(
     'ElectronExecutable',
+    'ProcessMarker',
     'VisibleWidth',
     'VisibleHeight',
     'CropBottomPixels',
@@ -694,8 +701,17 @@ Assert-True ($fullscreenSource.Contains(
     '[int]$_.SessionId -eq $sessionId'
 )) 'fullscreen watcher requires the same interactive session'
 Assert-True ($fullscreenSource.Contains(
-    "'(?:^|\s)--synth-worker(?:\s|$)'"
-)) 'fullscreen watcher requires the exact Synth worker marker'
+    "[ValidateSet('synth-worker', 'synth-rotator')]"
+)) 'fullscreen watcher allowlists canonical and regular markers'
+Assert-True ($fullscreenSource.Contains(
+    '[regex]::Escape($ProcessMarker)'
+)) 'fullscreen watcher escapes the configured process marker'
+Assert-True ($fullscreenSource.Contains(
+    '-match $processMarkerPattern'
+)) 'fullscreen watcher requires the configured exact Synth marker'
+Assert-True ($fullscreenSource.Contains(
+    '$firstApplication = -not $applied.ContainsKey($candidateId)'
+)) 'fullscreen watcher continuously enforces an already-seen window'
 Assert-True ($fullscreenSource.Contains(
     '::SetMenu('
 )) 'fullscreen watcher removes the native Electron menu'
