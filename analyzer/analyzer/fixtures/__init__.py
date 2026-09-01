@@ -14,11 +14,13 @@ from .schema import (
 )
 from .runner import (
     ExactFixtureRunner,
+    FixtureExecutionResult,
     FixtureRunError,
     FixtureRunItem,
     FixtureRunPlan,
     build_fixture_run_plan,
 )
+from .bundle import FixtureBundle, write_fixture_bundle
 
 __all__ = [
     "Assertion",
@@ -29,11 +31,14 @@ __all__ = [
     "FixtureRegistry",
     "FixtureSchemaError",
     "ExactFixtureRunner",
+    "FixtureExecutionResult",
     "FixtureRunError",
     "FixtureRunItem",
     "FixtureRunPlan",
+    "FixtureBundle",
     "TruthStatus",
     "Verdict",
     "build_fixture_run_plan",
     "load_fixture_registry",
+    "write_fixture_bundle",
 ]
